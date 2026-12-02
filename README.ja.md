@@ -28,6 +28,8 @@ LLMクライアント <──(実名に復元)── mask gateway <──(疑似
 
 English README: [README.md](README.md) ／ 公式サイト: **https://mask.branchead.com/**
 
+**branchead** シリーズの一員です — シリーズの認証ポリシー: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
+
 ## 三つの入口、一つの保証
 
 どの入口から入っても、マスク層・リークゲート・インジケータは同じ経路で効きます。
