@@ -481,7 +481,7 @@ Dictionary types: `person` / `org` / `location` / `address` / `phone` / `email` 
 ## Tests
 
 ```sh
-cargo test          # 195 tests
+cargo test          # 252 tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```

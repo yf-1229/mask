@@ -457,7 +457,7 @@ status_public = false        # /status インジケータの公開 (数字のみ
 ## テスト
 
 ```sh
-cargo test          # 195 テスト
+cargo test          # 252 テスト
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```

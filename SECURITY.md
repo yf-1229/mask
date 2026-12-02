@@ -145,7 +145,7 @@ machine, or a provider that misuses what it receives.
   loopback; comparison is constant-time
 - Keep `leak_gate = "block"` (the default). `"warn"` logs and sends
 - Keep `admin_allow_remote = false` unless you genuinely need remote handoff
-- Keep `status_public = false` unless you want the website widget to read
+- Keep `status_public = false` unless you want a dashboard or script to read
   `/status`; the snapshot contains numbers only, but it is still posture
   information
 - Keep `handoff_ttl_seconds` short and share passphrases over a different channel
