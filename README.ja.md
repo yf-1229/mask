@@ -287,7 +287,7 @@ Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した
 
 ## セットアップ
 
-入り口は3つ。上の2つはツールチェーン不要です。
+入り口は4つ。上の2つはツールチェーン不要です。
 
 ### Debian / Ubuntu — ファイル1つ
 
@@ -338,6 +338,17 @@ sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 Windows x86_64 と素の `mask-<target>` も同じリリースに添付しています。
+
+### Rust — `cargo install`
+
+```sh
+cargo install mask-gateway   # -> ~/.cargo/bin/mask
+mask --version
+```
+
+crates.io の `mask` は別プロジェクトなのでパッケージ名は `mask-gateway` です。
+入るバイナリは `mask` のままです。必要なのは
+[Rust ツールチェーン](https://rustup.rs) (1.82+) だけ。
 
 ### ソースから
 
