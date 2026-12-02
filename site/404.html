@@ -7,13 +7,28 @@
 <title>404 — mask</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230a0a0a'/%3E%3Crect x='9' y='14' width='14' height='4' rx='2' fill='%23fafafa'/%3E%3Ccircle cx='24' cy='8' r='2' fill='%23e7000b'/%3E%3C/svg%3E">
 <style>
+  /* 系列トークン: branchead リポジトリ series/tokens.css（コピー）
+     正本: https://github.com/yf-1229/branchead/blob/main/series/tokens.css
+     説明: https://github.com/yf-1229/branchead/blob/main/series/DESIGN.md
+     値の変更は正本 → 各リポジトリの順。ここで先に変えない。
+
+       --bg    → --bh-canvas   #f5f5f5  ページ背景
+       --paper → --bh-paper    #ffffff  カード・面
+       --ink   → --bh-ink      #0a0a0a  本文・見出し
+       --soft  → --bh-ink-soft #171717  補助本文（旧 #2a2a2a は逸脱値）
+       --mid   → --bh-mid      #737373  ミュート本文
+       --line  → --bh-hairline #e5e5e5  罫線（旧 #e3e3e3 は逸脱値）
+     直書き: #fafafa は塗りボタンの文字とインライン SVG のバー、
+     #171717 は hover 背景、インライン SVG の #0a0a0a / #e7000b は
+     --bh-ink / --bh-ember。一覧外の色は tests/design_tokens.rs が失敗させる。
+  */
   :root {
     --bg: #f5f5f5;
     --paper: #ffffff;
     --ink: #0a0a0a;
-    --soft: #2a2a2a;
+    --soft: #171717;
     --mid: #737373;
-    --line: #e3e3e3;
+    --line: #e5e5e5;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
       "Liberation Mono", monospace;
     --sans: system-ui, -apple-system, "Segoe UI", "Hiragino Sans",
@@ -85,11 +100,13 @@
     padding: 10px 20px;
     border-radius: 999px;
     background: var(--ink);
-    color: #fff;
+    /* 正本値: 塗りボタンの文字は #fafafa（DESIGN.md Primary Filled Button）。 */
+    color: #fafafa;
     font-size: 15px;
     text-decoration: none;
   }
-  .btn:hover { background: #262626; }
+  /* 正本値: hover は --bh-ink-soft #171717（primary action）。 */
+  .btn:hover { background: #171717; }
 
   .link {
     align-self: center;

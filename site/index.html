@@ -26,13 +26,39 @@
 <meta name="twitter:description" content="送る前に置き換え、返ってきたら元に戻す。それだけのローカルサーバーです。">
 <meta name="twitter:image" content="https://mask.branchead.com/og.png">
 <style>
+  /* 系列トークン: branchead リポジトリ series/tokens.css（コピー）
+     正本: https://github.com/yf-1229/branchead/blob/main/series/tokens.css
+     説明: https://github.com/yf-1229/branchead/blob/main/series/DESIGN.md
+     値の変更は正本 → 各リポジトリの順。ここで先に変えない。
+
+     mask の変数 → 正本トークン:
+       --bg    → --bh-canvas   #f5f5f5  ページ背景
+       --paper → --bh-paper    #ffffff  カード・面
+       --ink   → --bh-ink      #0a0a0a  本文・見出し
+       --soft  → --bh-ink-soft #171717  補助本文。「明るい面の補助テキスト」の
+                 役割なので正本の --bh-ink-soft に合わせた（--bh-mid ではない）。
+                 旧 #2a2a2a は正本にない逸脱値。
+       --mid   → --bh-mid      #737373  ミュート本文
+       --line  → --bh-hairline #e5e5e5  罫線。DESIGN.md が mask の旧 #e3e3e3 を
+                 逸脱と明記しているため正本値へ。
+       --ember → --bh-ember    #e7000b  ロゴの装飾赤。ステータス色ではない。
+
+     変数にせず正本値を直書きしている箇所:
+       #fafafa  塗りボタンの文字（DESIGN.md Primary Filled Button）と
+                インライン SVG アイコンのバー
+       #171717  塗りボタンの hover 背景（--bh-ink-soft / primary action）
+       #f5f5f5  インラインコードの地（--bh-canvas の muted surface fill）
+       #737373  コード内コメント・補助行（--bh-mid）
+     インライン SVG アイコンの #0a0a0a と #e7000b は --bh-ink / --bh-ember。
+     一覧外の色は tests/design_tokens.rs が失敗させる。
+  */
   :root {
     --bg: #f5f5f5;
     --paper: #ffffff;
     --ink: #0a0a0a;
-    --soft: #2a2a2a;
+    --soft: #171717;
     --mid: #737373;
-    --line: #e3e3e3;
+    --line: #e5e5e5;
     --ember: #e7000b;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
       "Liberation Mono", monospace;
@@ -178,7 +204,7 @@
 
   .tok {
     font-family: var(--mono);
-    background: #f0f0f0;
+    background: var(--bg);
     border-radius: 5px;
     padding: 1px 5px;
     white-space: nowrap;
@@ -210,12 +236,14 @@
     padding: 11px 20px;
     border-radius: 999px;
     background: var(--ink);
-    color: #fff;
+    /* 正本値: 塗りボタンの文字は #fafafa（DESIGN.md Primary Filled Button）。 */
+    color: #fafafa;
     font-size: 15px;
     font-weight: 500;
     text-decoration: none;
   }
-  .btn:hover { background: #262626; }
+  /* 正本値: hover は --bh-ink-soft #171717（primary action）。 */
+  .btn:hover { background: #171717; }
 
   .link {
     font-size: 15px;
@@ -305,7 +333,7 @@
     tab-size: 2;
   }
   pre code { font-size: inherit; }
-  pre .c { color: #767676; }
+  pre .c { color: var(--mid); }
 
   /* ----------------------------------------------------------------- lists */
 
@@ -341,7 +369,7 @@
   ul.plain span {
     display: block;
     margin-top: 2px;
-    color: #555;
+    color: var(--mid);
   }
 
   /* ------------------------------------------------------- section blocks */
