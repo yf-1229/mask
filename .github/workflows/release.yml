@@ -188,14 +188,19 @@ jobs:
         # Debian names a package with its version (mask_1.0.0_amd64.deb), which
         # is right for apt and useless in a README. A second copy under
         # mask_amd64.deb gives /releases/latest/download/ a URL that survives
-        # version bumps; the versioned file is still what apt records.
+        # version bumps; the versioned file is still what apt records. The
+        # Architecture field is the authority — parsing it out of the filename
+        # gets it wrong as soon as the version has a dot.
         run: |
           set -euo pipefail
           cd dist
           for deb in mask_*_*.deb; do
-            arch=${deb%_*.deb}
-            arch=${arch##*_}
+            arch=$(dpkg-deb -f "$deb" Architecture)
+            [ -n "$arch" ] || { echo "::error::$deb has no Architecture"; exit 1; }
             cp "$deb" "mask_$arch.deb"
+          done
+          for arch in amd64 arm64; do
+            [ -f "mask_$arch.deb" ] || { echo "::error::missing mask_$arch.deb"; exit 1; }
           done
           ls -l
 

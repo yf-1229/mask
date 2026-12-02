@@ -2,7 +2,7 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
-## 1.0.0 — unreleased
+## 1.0.0 — 2026-12-02
 
 First public release. The Rust rewrite ships as a single native binary for
 Windows, macOS and Linux.
@@ -77,7 +77,7 @@ Windows, macOS and Linux.
   executable in command position, not as a substring of the line. A checkout
   named `mask` followed by `git status` is repo work, not `mask status`, while
   `~/.local/bin/mask status` and `sh -c "mask serve"` are still refused. The
-  self-test grows to 47 cases and runs in CI
+  self-test grows to 50 cases and runs in CI
 
 ### Dictionary work without a restart
 
@@ -216,6 +216,11 @@ Windows, macOS and Linux.
 
 - `mask check` (detection dry run, no network), `mask chat` (one round trip
   through a running gateway), `mask status`, `mask serve`
+- `mask session` shows what the running gateway has masked: each token, its
+  occurrence count and a sha256 prefix of the value (`--values` prints the raw
+  values to local stdout only). It reads `GET /admin/session`, behind the same
+  loopback and operator-token gates as export/import; `--json` is the same
+  snapshot for `jq`, and the pool left is the one a full session fails against
 - Install docs say out loud that `cargo build` leaves the binary in `target/`,
   and that `cargo install --path . --root "$HOME/.local"` is what makes
   `mask …` work. A first-run table maps every message this tool can print —
@@ -225,10 +230,10 @@ Windows, macOS and Linux.
 
 ### Website
 
-- The landing page is one short page now: what mask does, the three setup steps,
-  what is guaranteed, and what is not. No JavaScript, no CDN, no embedded
-  webfont; the CSP no longer allows scripts at all (`default-src 'none'`, no
-  `script-src`)
+- `site/index.html`: static, single file, no external requests. The landing page
+  is one short page now: what mask does, the three setup steps, what is
+  guaranteed, and what is not. No JavaScript, no CDN, no embedded webfont; the
+  CSP no longer allows scripts at all (`default-src 'none'`, no `script-src`)
 - The live `/status` widget is gone from the published page. A page served over
   https cannot read `http://127.0.0.1` anyway, and the numbers are one command
   away in `mask status` (the `X-Mask-*` headers stay as they were)
@@ -239,21 +244,18 @@ Windows, macOS and Linux.
   number it is; the address is the Imperial Palace's public location
   (`東京都千代田区千代田1-1`), and the figure caption says so
 - The footer ends with a `branchead.com` credit line
-
-### Tests
-
-- 135 tests across eight integration binaries, including a canary suite
-  asserting that no known PII appears in any byte a mock upstream received
-- The CLI is tested against a live gateway too: `mask status`, `mask status
-  --json`, `mask chat` round trip, and the `--no-color` contract
-
-### Website
-
-- `site/index.html`: static, single file, no external requests
 - Published at <https://mask.branchead.com/> as an assets-only Cloudflare Worker
   on its own subdomain (`wrangler.jsonc`); the site moved off the
   `branchead.com/mask/` path route, so internal links, canonical and OGP URLs are
   root-relative or on the new host
+
+### Tests
+
+- 252 tests across the unit suite and 14 integration binaries, including a
+  canary suite asserting that no known PII appears in any byte a mock upstream
+  received
+- The CLI is tested against a live gateway too: `mask status`, `mask status
+  --json`, `mask session`, `mask chat` round trip, and the `--no-color` contract
 
 ### Known limitations
 
