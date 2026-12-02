@@ -299,7 +299,7 @@ passphrase strength and short TTLs are what bound that.
 
 ## Install
 
-Three ways in. The first two need no toolchain.
+Four ways in. The first two need no toolchain.
 
 ### Debian / Ubuntu — one file
 
@@ -355,6 +355,17 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 Bare `mask-<target>` binaries (Windows x86_64 included) are attached to the same
 release.
+
+### Rust — `cargo install`
+
+```sh
+cargo install mask-gateway   # -> ~/.cargo/bin/mask
+mask --version
+```
+
+The package is `mask-gateway` because crates.io's `mask` belongs to another
+project; the installed binary is still `mask`. Needs the
+[Rust toolchain](https://rustup.rs) (1.82+).
 
 ### From source
 

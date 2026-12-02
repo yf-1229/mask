@@ -227,3 +227,38 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  crates-io:
+    name: publish to crates.io
+    # Tag-only: a manual dispatch may be a rehearsal, and a registry publish
+    # cannot be taken back. The package is `mask-gateway` because crates.io's
+    # `mask` is another project; the installed binary is still `mask`.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Preflight
+        # Packages and builds the crate the way the registry will, so a missing
+        # file or a broken manifest fails here, before anything is uploaded.
+        run: cargo publish --dry-run --locked
+
+      - name: Publish
+        # The token belongs to a human. Without it, skip with a line in the log:
+        # a missing secret must not fail a release whose binaries already shipped.
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN is not set; skipping cargo publish (release assets are unaffected)."
+            exit 0
+          fi
+          cargo publish --locked
