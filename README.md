@@ -30,6 +30,8 @@ LLM client <──(restored)── mask gateway <──(pseudonyms)────�
 
 Website: **https://mask.branchead.com/** (static, single file, zero external requests)
 
+Part of the **branchead** series — series auth policy: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
+
 ## Three entrances, one guarantee
 
 Every entrance passes through the same masking layer, leak gate and indicators.
