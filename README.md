@@ -499,8 +499,11 @@ CI runs it on Linux, macOS and Windows.
 ## Website
 
 `site/index.html` — one static, self-contained page: what mask does, the three
-setup steps, and an honest list of what it cannot do. No JavaScript, no CDN, no
-external font; `site/_headers` enforces that with `default-src 'none'`.
+setup steps, and an honest list of what it cannot do. `site/en/index.html` is the
+same page in English at **https://mask.branchead.com/en/**; the two carry
+`hreflang` alternates and a header switch, so each is a single file with no
+shared asset to build. No JavaScript, no CDN, no external font; `site/_headers`
+enforces that with `default-src 'none'`.
 
 The OGP card (`site/og.png`) is generated from `docs/og-card.html`:
 

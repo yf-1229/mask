@@ -6,6 +6,9 @@
 <meta name="description" content="mask は手元で動く小さな中継サーバーです。実名や電話番号を送る前に記号へ置き換え、返ってきた答えを元に戻します。">
 <title>mask — 実名は、LLM に渡らない</title>
 <link rel="canonical" href="https://mask.branchead.com/">
+<link rel="alternate" hreflang="ja" href="https://mask.branchead.com/">
+<link rel="alternate" hreflang="en" href="https://mask.branchead.com/en/">
+<link rel="alternate" hreflang="x-default" href="https://mask.branchead.com/">
 <meta name="theme-color" content="#f5f5f5">
 <meta name="color-scheme" content="light">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230a0a0a'/%3E%3Crect x='9' y='14' width='14' height='4' rx='2' fill='%23fafafa'/%3E%3Ccircle cx='24' cy='8' r='2' fill='%23e7000b'/%3E%3C/svg%3E">
@@ -99,6 +102,9 @@
   }
   .head nav a { text-decoration: none; }
   .head nav a:hover { color: var(--ink); }
+
+  .lang { display: inline-flex; align-items: baseline; gap: 4px; }
+  .lang [aria-current] { color: var(--ink); }
 
   /* ------------------------------------------------------------------ hero */
 
@@ -455,6 +461,11 @@
       <a href="#examples">例</a>
       <a href="#mechanism">仕組み</a>
       <a href="https://github.com/yf-1229/mask" rel="noopener">GitHub ↗</a>
+      <span class="lang" role="group" aria-label="言語 / Language">
+        <span lang="ja" aria-current="page">JA</span>
+        <span aria-hidden="true">/</span>
+        <a href="en/" hreflang="en" lang="en">EN</a>
+      </span>
     </nav>
   </header>
 
@@ -660,7 +671,7 @@ X-Mask-Leak-Gate: block</code></pre>
           <li><b>一度も検出できなかった値は止められません。</b><span>それを見つけるのが検出層の仕事で、カナリアテストが回帰を防ぎます。<code>mask audit</code> は手元の文書の取りこぼし候補（敬称前にある未マスクの名前）を行番号で示します。</span></li>
           <li><b>人名検出は辞書ベースです。</b><span>統計モデルではありません。珍しい名前は <code>mask dict add 山田太郎</code> で登録してください。稼働中のゲートウェイは再起動なしで追加分を反映します（削除の反映だけは再起動まで待ちます）。</span></li>
           <li><b>base URL を変えられないサービスは対象外です。</b><span>ChatGPT の web 版など、間に立てないものは通りません。</span></li>
-          <li><b>ストリーミングは最後にまとめて返します。</b><span>正確さを優先し、上流の応答を復元してから送り出します。</span></li>
+          <li><b>許可リストに足した経路は、マスクされずに通過します。</b><span>リークゲートは効いたままです。PII を運びうるスキーマ（embeddings など）を足すときは注意してください。</span></li>
         </ul>
       </div>
 
