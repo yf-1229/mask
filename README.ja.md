@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yf-1229/mask/actions/workflows/ci.yml/badge.svg)](https://github.com/yf-1229/mask/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/LICENSE)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
 [![Windows · macOS · Linux](https://img.shields.io/badge/native-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-35d0ba.svg)](#セットアップ)
 
 **実名は、LLMに渡らない。mask が帰り道も保証する。**
@@ -351,7 +351,7 @@ mask --version
 
 crates.io の `mask` は別プロジェクトなのでパッケージ名は `mask-gateway` です。
 入るバイナリは `mask` のままです。必要なのは
-[Rust ツールチェーン](https://rustup.rs) (1.82+) だけ。
+[Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。
 
 ### ソースから
 
@@ -367,7 +367,7 @@ $EDITOR ~/.config/mask/mask.toml   # upstream.base_url / upstream.api_key
 ./target/release/mask serve        # 自分のターミナルで
 ```
 
-必要なのは [Rust ツールチェーン](https://rustup.rs) (1.82+) だけ。TLS は rustls、
+必要なのは [Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。TLS は rustls、
 暗号は pure Rust、release プロファイルは LTO + strip 済み (約7MB)。
 
 ビルドしても `mask` は `PATH` に入りません — バイナリは `target/` に残ります。

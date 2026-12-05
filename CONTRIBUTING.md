@@ -17,7 +17,7 @@ cargo build --release && sh scripts/install-test.sh
                        # the .deb and install.sh, against a local mirror
 ```
 
-The [Rust toolchain](https://rustup.rs) (1.82+) is all you need: no C compiler
+The [Rust toolchain](https://rustup.rs) (1.88+) is all you need: no C compiler
 step, no OpenSSL, no model download. The suite is a real loopback mock upstream,
 so it needs no network and no credentials.
 
