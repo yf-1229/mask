@@ -43,6 +43,13 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
   `~/.cargo/bin/mask` が既に存在する場合（旧版、あるいは crates.io の別プロジェクト
   `mask` 由来）cargo は「already installed / use --force」で置き換えを拒む。
   `.deb` で `/usr/bin` に入れた場合の PATH の影 (shadowing) もある。
+  **実環境で再現済み（2026-12-05）**: `~/.local/bin/mask` に 1.0.0 が残り
+  （`cargo install --path . --root "$HOME/.local"` の産物）、PATH の先頭にあるため
+  パス指定で叩いた 1.0.1 と bare `mask` でバージョンが割れる。
+- 上流プロキシ: reqwest 0.12 は system proxy が既定で有効（feature 不問）で、
+  `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 環境変数を
+  `mask serve` の環境から読む。`mask.toml` にプロキシ設定キーはない
+  （`GatewayConfig` の reqwest クライアントは `Client::builder()` の既定のまま）。
 - セットアップの現状: `mask.toml.example` を手で `~/.config/mask/` にコピーし、
   mode 600 にし、上流キーをエディタで書き、`dictionary.tsv` を作る。
   これを1コマンドにする `mask setup` は存在しない。
@@ -90,6 +97,10 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
 
 - [ ] **Task 1.1: `mask update` サブコマンド（照会）**
   - Files: `src/cli.rs`, `tests/cli.rs`
+  - **PATH 診断を最初に**: PATH 上のすべての `mask` 実行可能ファイルを列挙し
+    （`which -a mask` 相当を自力で行う）、それぞれのバージョンと解決順位を表示
+    する。「1.0.0 が `~/.local/bin` に残って 1.0.1 を隠している」のような実環境で
+    再現済みの失敗モードは、これで1コマンドで見える。
   - crates.io API（`https://crates.io/api/v1/crates/mask-gateway`）へ reqwest で
     latest バージョンを問い合わせ、自己バージョン（`env!("CARGO_PKG_VERSION")`）
     と比較する。差があれば、環境に応じた更新コマンドを**文字列で**案内する:
@@ -134,8 +145,17 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
     5. その他の項目は `mask.toml.example` の既定をそのまま書き出し
     6. ファイルは mode 600 で**原子的に**作成（tmp + rename、`dict add` と同じ作法）
     7. `dictionary.tsv` が設定参照先に存在しなければ空ファイル（コメント行のみ）を作成
+  - **上流プロキシは環境変数経路のまま setup に「見せる」だけにする**:
+    `mask serve` の環境に `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
+    `NO_PROXY` があるかを検出し、**set / unset のみ**（URL 本体は出さない —
+    プロキシ URL は資格情報を含みうる）を表示。reqwest の system proxy は
+    既定で有効なので、`mask.toml` に `[upstream] proxy` キーを新設しない
+    （シークレットを抱く設定面を増やさない、fail-closed の精神）。
   - 書き出し後、次の一手を表示: `mask serve`、Claude Code / OpenAI 系 harness の
     base URL 設定例（README の「Three entrances」表から引用）。
+    `--print-env` を付けると harness 向けの export 行
+    （`ANTHROPIC_BASE_URL=...` 等）を stdout に出す（コピペ用。**設定ファイルの
+    自動編集はしない** — クライアント側の設定は利用者のもの）。
   - 既存の mask.toml / dictionary.tsv があったら「触らない」旨と `--force` の
     案内のみ（fail-closed: 既定では何も書かない）。
 - [ ] **Task 2.2: `mask setup` のエージェントガード**
