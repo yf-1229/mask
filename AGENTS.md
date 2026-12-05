@@ -3,6 +3,9 @@
 This file is a contract for any AI agent (Vibe, Claude Code, Codex, Cursor,
 Copilot, …) working in this repository. Read it before your first tool call.
 
+This file is the public contract. If `AGENTS.local.md` exists in this checkout,
+read and follow it too — it is machine-local and never committed.
+
 `mask` is a PII pseudonymization gateway. A human runs one instance on this
 machine — `mask serve` on `127.0.0.1:8080` by default — and that process is the
 one place where real names, the live pseudonym table and the upstream API key
