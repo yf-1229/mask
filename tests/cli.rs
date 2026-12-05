@@ -80,6 +80,34 @@ fn render_status_shows_live_dictionary_reloads() {
 }
 
 #[test]
+fn render_status_flags_unmasked_paths() {
+    let shipped = json!({
+        "posture": {
+            "passthrough_allowlist": ["/v1/models"],
+            "passthrough_widened": false,
+        },
+        "counts": {"tokens_unresolved": 0},
+    });
+    let text = render_status(&shipped, false);
+    assert!(text.contains("unmasked paths"), "{text}");
+    assert!(text.contains("/v1/models"), "{text}");
+    assert!(text.contains("(default)"), "{text}");
+
+    // widened: the extra paths are named and the lamp turns amber
+    let widened = json!({
+        "posture": {
+            "passthrough_allowlist": ["/v1/models", "/v1/embeddings"],
+            "passthrough_widened": true,
+        },
+        "counts": {"passthrough_forwards": 3, "tokens_unresolved": 0},
+    });
+    let text = render_status(&widened, false);
+    assert!(text.contains("/v1/embeddings"), "{text}");
+    assert!(text.contains("forwarded without masking"), "{text}");
+    assert!(text.contains("unmasked forwards"), "{text}");
+}
+
+#[test]
 fn render_status_colorizes_on_request() {
     let snapshot = json!({
         "posture": {"leak_gate": "block", "leak_gate_active": true},

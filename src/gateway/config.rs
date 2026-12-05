@@ -490,6 +490,26 @@ impl GatewayConfig {
     pub fn upstream_url(&self, path: &str) -> String {
         format!("{}/{}", self.upstream_base(), path.trim_start_matches('/'))
     }
+
+    /// Allowlisted paths mask does not ship with, sorted for stable reporting.
+    ///
+    /// `passthrough_allowlist` is the one setting that turns "no weaker path"
+    /// into a policy statement: an allowlisted route reaches the upstream
+    /// without passing the masking layer (the outbound leak gate still runs, so
+    /// a *detected* value is refused, not rewritten). An empty result means the
+    /// operator widened nothing. The startup warning, the `/status` posture, the
+    /// `mask status` lamp and the per-request `X-Mask-Unmasked` header all read
+    /// this one answer, so "is a weak path open?" has a single definition.
+    pub fn widened_passthrough(&self) -> Vec<&str> {
+        let mut widened: Vec<&str> = self
+            .passthrough_allowlist
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !DEFAULT_PASSTHROUGH_ALLOWLIST.contains(path))
+            .collect();
+        widened.sort_unstable();
+        widened
+    }
 }
 
 fn env_bool(value: &str) -> bool {

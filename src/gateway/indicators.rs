@@ -43,10 +43,11 @@ pub enum Count {
     HandoffConsumed,
     AdminGateRefusals,
     DictionaryReloads,
+    PassthroughForwards,
 }
 
 impl Count {
-    pub const ALL: [Count; 19] = [
+    pub const ALL: [Count; 20] = [
         Count::RequestsTotal,
         Count::RequestsBlocked,
         Count::EntitiesMasked,
@@ -66,6 +67,7 @@ impl Count {
         Count::HandoffConsumed,
         Count::AdminGateRefusals,
         Count::DictionaryReloads,
+        Count::PassthroughForwards,
     ];
 
     pub fn key(self) -> &'static str {
@@ -89,6 +91,7 @@ impl Count {
             Count::HandoffConsumed => "handoff_consumed",
             Count::AdminGateRefusals => "admin_gate_refusals",
             Count::DictionaryReloads => "dictionary_reloads",
+            Count::PassthroughForwards => "passthrough_forwards",
         }
     }
 
@@ -104,7 +107,7 @@ impl Count {
 #[derive(Debug)]
 pub struct Indicators {
     started_at: Instant,
-    values: [AtomicU64; 19],
+    values: [AtomicU64; 20],
 }
 
 impl Default for Indicators {
@@ -190,6 +193,12 @@ pub fn build_posture(
         "admin_channel": admin_channel(config),
         "agent_host_guard": config.agent_host_guard,
         "upstream": config.upstream_base_url,
+        // Client route names, never payload field paths: "which requests may
+        // skip the masking layer" is exactly the posture a reader needs to see,
+        // and `passthrough_widened` answers it without them having to diff the
+        // list against the default.
+        "passthrough_allowlist": config.passthrough_allowlist,
+        "passthrough_widened": !config.widened_passthrough().is_empty(),
     })
 }
 

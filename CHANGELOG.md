@@ -2,6 +2,25 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
+## Unreleased
+
+Widening `gateway.passthrough_allowlist` is the one setting that forwards a
+request without passing the masking layer, so it is now reported instead of
+being only a line in a config file.
+
+- A startup WARN names the paths beyond the shipped default (`/v1/models`), and
+  `/status` carries `posture.passthrough_widened` plus
+  `posture.passthrough_allowlist`, so a panel or a dashboard reads the same fact
+- The status panel shows an amber `unmasked paths` lamp, and a new
+  `passthrough_forwards` counter reports how often a request actually bypassed
+  masking
+- Responses served from a passthrough route carry `X-Mask-Unmasked: true`:
+  `X-Mask-Masked: 0` ("nothing to mask") was confusable with "masking never ran"
+- README (both languages) and SECURITY.md state what a second client, model or
+  provider on one gateway costs — one upstream, one mapping table, one id pool
+  and one leak-gate target set per process, while the masking itself does not
+  depend on who the upstream is
+
 ## 1.0.1 — 2026-12-05
 
 The crate is on crates.io: `cargo install mask-gateway` installs a `mask`

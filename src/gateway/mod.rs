@@ -1690,6 +1690,7 @@ async fn passthrough(State(state): State<AppState>, request: Request) -> Respons
 
     let forward = route.strip_prefix("/v1/").unwrap_or(&route).to_string();
     let url = state.config.upstream_url(&forward);
+    state.indicators.incr(Count::PassthroughForwards);
     let upstream = match send_upstream(&state, method, &url, &headers, None, Some(body)).await {
         Ok(response) => response,
         Err(response) => return response,
@@ -1717,7 +1718,14 @@ async fn passthrough(State(state): State<AppState>, request: Request) -> Respons
         }
     };
     let response = body_response(status, bytes, None);
-    with_headers(response, &out_headers)
+    let response = with_headers(response, &out_headers);
+    // The one entrance that can skip the masking layer says so, per response:
+    // `X-Mask-Masked: 0` alone reads as "nothing to mask", which is a different
+    // fact from "masking never ran". Set after the upstream headers so a
+    // compromised upstream cannot answer with its own `X-Mask-*` values.
+    let mut indicators = request_headers(&RequestMeasure::default(), &state.config, &forward);
+    indicators.push(("X-Mask-Unmasked".to_string(), "true".to_string()));
+    with_headers(response, &indicators)
 }
 
 // --- streaming ---------------------------------------------------------------
@@ -2152,6 +2160,24 @@ async fn proxy_streaming(
 // --- server ------------------------------------------------------------------
 
 /// Run the gateway until Ctrl-C.
+/// Say it once, at startup, when the config opens a path the masking layer never
+/// sees. The operator changed one setting; the guarantee changed with it, so the
+/// warning names the paths and what still holds on them.
+fn warn_on_widened_passthrough(config: &GatewayConfig) {
+    let widened = config.widened_passthrough();
+    if widened.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        paths = %widened.join(", "),
+        "gateway.passthrough_allowlist forwards these paths without masking: requests on them \
+         reach the upstream as sent (the outbound leak gate still refuses a detected value, but \
+         nothing in them is rewritten). Every other entrance is unchanged. Keep the list at its \
+         default ({}) unless the schema genuinely cannot carry PII",
+        config::DEFAULT_PASSTHROUGH_ALLOWLIST.join(", ")
+    );
+}
+
 pub async fn serve(mut config: GatewayConfig) -> anyhow::Result<()> {
     crate::install_crypto_provider();
     // Bind before announcing anything: a token printed for a gateway that then
@@ -2176,6 +2202,7 @@ pub async fn serve(mut config: GatewayConfig) -> anyhow::Result<()> {
             ),
         }
     }
+    warn_on_widened_passthrough(&config);
     let app = create_app(config.clone(), None);
     let bound = listener.local_addr().unwrap_or_else(|_| {
         addr.parse()
@@ -2275,5 +2302,39 @@ mod tests {
 
         let capacity = state.with_session(|session| session.pseudonyms.len());
         assert_eq!(capacity, 0);
+    }
+
+    fn warn_with(config: &GatewayConfig) -> String {
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(log.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || warn_on_widened_passthrough(config));
+        let logged = log.0.lock().unwrap().clone();
+        String::from_utf8(logged).unwrap()
+    }
+
+    /// The one setting that opens a weaker path is announced once at startup,
+    /// naming the paths and what still holds on them.
+    #[test]
+    fn widened_passthrough_is_warned_about_at_startup() {
+        let config = GatewayConfig {
+            passthrough_allowlist: vec!["/v1/models".to_string(), "/v1/embeddings".to_string()],
+            ..GatewayConfig::default()
+        };
+        let logged = warn_with(&config);
+        assert!(logged.contains("/v1/embeddings"), "{logged}");
+        assert!(logged.contains("without masking"), "{logged}");
+        assert!(logged.contains("leak gate"), "{logged}");
+    }
+
+    /// The shipped allowlist is not a widening: warning there would train the
+    /// operator to ignore the warning that matters.
+    #[test]
+    fn default_passthrough_is_silent_at_startup() {
+        let logged = warn_with(&GatewayConfig::default());
+        assert!(logged.is_empty(), "{logged}");
     }
 }

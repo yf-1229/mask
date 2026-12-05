@@ -391,6 +391,21 @@ fn get_bool(snapshot: &Value, section: &str, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn get_list(snapshot: &Value, section: &str, key: &str) -> Vec<String> {
+    snapshot
+        .get(section)
+        .and_then(|s| s.get(key))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Indicator panel for `mask status` and the website widget (pure).
 pub fn render_status(snapshot: &Value, colorize: bool) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -471,6 +486,31 @@ pub fn render_status(snapshot: &Value, colorize: bool) -> String {
         }
     ));
 
+    // Unmasked paths: the one posture that can put a request on a route the
+    // masking layer never saw. Amber as soon as the allowlist carries a path
+    // mask does not ship with; the shipped default is named, not hidden.
+    let widened = get_bool(snapshot, "posture", "passthrough_widened");
+    let allowlist = get_list(snapshot, "posture", "passthrough_allowlist");
+    let listed = if allowlist.is_empty() {
+        "none".to_string()
+    } else {
+        allowlist.join(", ")
+    };
+    lines.push(format!(
+        "{} unmasked paths  {}{}",
+        light(!widened, colorize),
+        listed,
+        if widened {
+            paint(
+                "  (forwarded without masking — widened past the default)",
+                YELLOW,
+                colorize,
+            )
+        } else {
+            paint("  (default)", DIM, colorize)
+        }
+    ));
+
     // The admin channel: whether an operator token exists in this process. A
     // green lamp means "the table leaves only if you ask from this terminal".
     let admin = get_str(snapshot, "posture", "admin_channel").unwrap_or("off");
@@ -493,6 +533,7 @@ pub fn render_status(snapshot: &Value, colorize: bool) -> String {
         ("paths denied", "paths_denied"),
         ("auth denied", "auth_denied"),
         ("admin refusals", "admin_gate_refusals"),
+        ("unmasked forwards", "passthrough_forwards"),
     ] {
         lines.push(format!(
             "  {label:<16}{}",
