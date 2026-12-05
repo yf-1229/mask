@@ -8,6 +8,7 @@
 pub mod cli;
 pub mod detect;
 pub mod gateway;
+pub mod images;
 pub mod normalize;
 pub mod replace;
 pub mod restore;

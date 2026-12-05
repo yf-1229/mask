@@ -83,6 +83,12 @@ that asserts no known PII appears in any byte a mock upstream received.
 - **Undetected values.** A value the detection layer never recognised is not
   protected. This is the known-unknowns boundary; the canary corpus is the
   regression gate, not a proof of completeness
+- **Images under `gateway.images = "ocr"`.** OCR widens the detector's reach
+  into images, it is not a proof that a picture is clean: low-resolution or
+  handwritten values can be misread, and a photo with no readable text cannot
+  be vouched for, so it is dropped rather than passed. Under the default
+  `"drop"` (and for an unreadable image under `"ocr"`) the pixels never leave
+  at all. `"pass"` forwards unexamined and is the operator's recorded opt-out
 - **A compromised host.** mask runs in the same trust domain as the client. If
   the machine is compromised, the mapping table, the upstream API key and the
   plaintext are all reachable
@@ -144,6 +150,11 @@ machine, or a provider that misuses what it receives.
 - Set `gateway.token` whenever the gateway listens on anything other than
   loopback; comparison is constant-time
 - Keep `leak_gate = "block"` (the default). `"warn"` logs and sends
+- Keep `gateway.images = "drop"` (the default) unless you deliberately opt in.
+  Images are the one channel the text detector cannot read: `"ocr"` examines
+  them before forwarding (and drops the pixels when it finds or cannot read
+  text), `"pass"` forwards them unexamined. The active mode is a posture fact
+  in `/status`; URL-sourced images are never fetched (SSRF)
 - Keep `admin_allow_remote = false` unless you genuinely need remote handoff
 - Keep `status_public = false` unless you want a dashboard or script to read
   `/status`; the snapshot contains numbers only, but it is still posture

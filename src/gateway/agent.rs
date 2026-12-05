@@ -12,7 +12,9 @@
 //! user's machine and must see real values (their results flow back in and get
 //! masked like any other input).
 //!
-//! Scope: images/thinking blocks are dropped. `stream: true` restores each
+//! Scope: base64 image blocks translate to OpenAI `image_url` parts and are
+//! then subject to the image policy (drop/ocr/pass) like any other image;
+//! thinking and unknown blocks are dropped. `stream: true` restores each
 //! upstream text delta as it arrives and forwards it as an Anthropic
 //! `text_delta`; a token split across chunks is held until complete. Tool-call
 //! arguments are stitched and restored before their `tool_use` block is
@@ -104,6 +106,7 @@ pub fn anthropic_to_openai(body: &Value) -> Value {
             };
 
             let mut texts: Vec<String> = Vec::new();
+            let mut image_parts: Vec<Value> = Vec::new();
             let mut tool_results: Vec<Value> = Vec::new();
             let mut tool_uses: Vec<Value> = Vec::new();
             for b in blocks {
@@ -113,9 +116,33 @@ pub fn anthropic_to_openai(body: &Value) -> Value {
                             texts.push(text.to_string());
                         }
                     }
+                    Some("image") => {
+                        // base64 images become OpenAI `image_url` parts; the
+                        // image policy (drop / ocr / pass) is applied when the
+                        // translated request is masked, exactly like images
+                        // that arrived on the OpenAI entrance. URL sources are
+                        // dropped here for good: the gateway fetching a
+                        // client-chosen URL would be an SSRF vector.
+                        if let Some(source) = b.get("source").and_then(Value::as_object) {
+                            let media = source.get("media_type").and_then(Value::as_str);
+                            let data = source.get("data").and_then(Value::as_str);
+                            if source.get("type").and_then(Value::as_str) == Some("base64")
+                                && media.is_some_and(|m| !m.is_empty())
+                                && data.is_some_and(|d| !d.is_empty())
+                            {
+                                let (media, data) = (media.unwrap_or(""), data.unwrap_or(""));
+                                image_parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{media};base64,{data}"),
+                                    },
+                                }));
+                            }
+                        }
+                    }
                     Some("tool_result") => tool_results.push(b.clone()),
                     Some("tool_use") => tool_uses.push(b.clone()),
-                    // images / thinking / unknown blocks: dropped (deny by default)
+                    // thinking / unknown blocks: dropped (deny by default)
                     _ => {}
                 }
             }
@@ -146,7 +173,16 @@ pub fn anthropic_to_openai(body: &Value) -> Value {
                     }));
                 }
                 let joined = texts.join("\n");
-                if !joined.is_empty() {
+                if !image_parts.is_empty() {
+                    // Mixed content: text (masked later) plus image parts,
+                    // which the image policy filters downstream.
+                    let mut parts: Vec<Value> = Vec::new();
+                    if !joined.is_empty() {
+                        parts.push(json!({"type": "text", "text": joined}));
+                    }
+                    parts.extend(image_parts);
+                    messages.push(json!({"role": "user", "content": parts}));
+                } else if !joined.is_empty() {
                     messages.push(json!({"role": "user", "content": joined}));
                 }
             }

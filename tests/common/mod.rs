@@ -168,6 +168,42 @@ pub async fn start(kind: MockKind) -> Harness {
     start_with(base_config(), kind).await
 }
 
+/// A gateway with an injected image policy (used with a fake OCR engine).
+pub async fn start_with_gate(
+    config: GatewayConfig,
+    gate: mask::images::ImageGate,
+    kind: MockKind,
+) -> Harness {
+    mask::install_crypto_provider();
+    let upstream = start_upstream(kind).await;
+    let config = GatewayConfig {
+        upstream_base_url: upstream.base_url.clone(),
+        ..config
+    };
+    let app = mask::gateway::create_app_with_image_gate(
+        config.clone(),
+        Some(reqwest::Client::new()),
+        gate,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    Harness {
+        base_url: format!("http://{addr}"),
+        upstream,
+        config,
+        client: reqwest::Client::new(),
+        _handle: handle,
+    }
+}
+
 /// A gateway with a dictionary (and NER off, so detection is deterministic).
 pub async fn start_with_dict<S: AsRef<str>, T: AsRef<str>>(terms: &[(S, T)]) -> Harness {
     let config = GatewayConfig {
@@ -225,8 +261,17 @@ fn message_texts(body: &Value) -> Vec<String> {
         .map(|messages| {
             messages
                 .iter()
-                .filter_map(|m| m.get("content").and_then(Value::as_str))
-                .map(str::to_string)
+                .flat_map(|m| match m.get("content") {
+                    // string content, or a parts array: its text parts
+                    Some(Value::String(text)) => vec![text.clone()],
+                    Some(Value::Array(parts)) => parts
+                        .iter()
+                        .filter(|p| p.get("type") == Some(&json!("text")))
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect(),
+                    _ => Vec::new(),
+                })
                 .collect()
         })
         .unwrap_or_default()

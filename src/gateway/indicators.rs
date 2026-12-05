@@ -44,10 +44,14 @@ pub enum Count {
     AdminGateRefusals,
     DictionaryReloads,
     PassthroughForwards,
+    ImagesSeen,
+    ImagesPassed,
+    ImagesReplaced,
+    ImagesDropped,
 }
 
 impl Count {
-    pub const ALL: [Count; 20] = [
+    pub const ALL: [Count; 24] = [
         Count::RequestsTotal,
         Count::RequestsBlocked,
         Count::EntitiesMasked,
@@ -68,6 +72,10 @@ impl Count {
         Count::AdminGateRefusals,
         Count::DictionaryReloads,
         Count::PassthroughForwards,
+        Count::ImagesSeen,
+        Count::ImagesPassed,
+        Count::ImagesReplaced,
+        Count::ImagesDropped,
     ];
 
     pub fn key(self) -> &'static str {
@@ -92,6 +100,10 @@ impl Count {
             Count::AdminGateRefusals => "admin_gate_refusals",
             Count::DictionaryReloads => "dictionary_reloads",
             Count::PassthroughForwards => "passthrough_forwards",
+            Count::ImagesSeen => "images_seen",
+            Count::ImagesPassed => "images_passed",
+            Count::ImagesReplaced => "images_replaced",
+            Count::ImagesDropped => "images_dropped",
         }
     }
 
@@ -107,7 +119,7 @@ impl Count {
 #[derive(Debug)]
 pub struct Indicators {
     started_at: Instant,
-    values: [AtomicU64; 20],
+    values: [AtomicU64; 24],
 }
 
 impl Default for Indicators {
@@ -164,6 +176,13 @@ pub struct RequestMeasure {
     pub restored: u64,
     pub fuzzy_repaired: u64,
     pub unresolved: u64,
+    /// Image parts examined by the image policy this request. Counters only,
+    /// like everything here: which image, what it contained and why it was
+    /// dropped are never recorded.
+    pub images_seen: u64,
+    pub images_passed: u64,
+    pub images_replaced: u64,
+    pub images_dropped: u64,
 }
 
 impl RequestMeasure {
@@ -186,6 +205,7 @@ pub fn build_posture(
         "leak_gate_active": config.leak_gate.is_active(),
         "session_scope": config.session_scope.as_str(),
         "ner": config.use_ner,
+        "images": config.image_mode.as_str(),
         "dictionary_terms": dictionary_terms,
         "mapping_records": mapping_records,
         "gateway_token": !config.gateway_token.is_empty(),
@@ -236,7 +256,7 @@ pub fn request_headers(
     config: &GatewayConfig,
     entry: &str,
 ) -> Vec<(String, String)> {
-    vec![
+    let mut headers = vec![
         ("X-Mask".to_string(), "on".to_string()),
         ("X-Mask-In".to_string(), entry.to_string()),
         (
@@ -254,5 +274,20 @@ pub fn request_headers(
             measure.unresolved.to_string(),
         ),
         ("X-Mask-Nonce".to_string(), random_hex(6)),
-    ]
+    ];
+    // Only when images were involved: an `X-Mask-Images: 0` on every text-only
+    // response would train readers to skip it.
+    if measure.images_seen > 0 {
+        headers.push((
+            "X-Mask-Images".to_string(),
+            format!(
+                "seen={}; passed={}; replaced={}; dropped={}",
+                measure.images_seen,
+                measure.images_passed,
+                measure.images_replaced,
+                measure.images_dropped
+            ),
+        ));
+    }
+    headers
 }
