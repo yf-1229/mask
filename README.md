@@ -30,6 +30,8 @@ LLM client <──(restored)── mask gateway <──(pseudonyms)────�
 
 Website: **https://mask.branchead.com/** (static, single file, zero external requests)
 
+Part of the **branchead** series — series auth policy: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
+
 Japanese README: **[README.ja.md](README.ja.md)** ／ Questions and usage help:
 **[Discussions](https://github.com/yf-1229/mask/discussions)**
 
@@ -42,7 +44,7 @@ There is no weaker path.
 |---|---|---|
 | Proxy (OpenAI-compatible) | OpenAI-style harnesses and agents | `base URL = http://127.0.0.1:8080/v1` |
 | Proxy (Anthropic-compatible) | Claude Code and similar | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_API_KEY=<gateway.token>` |
-| Shell (CLI) | Humans | `mask chat` / `mask check` / `mask audit` / `mask status` / `mask dict` / `mask serve` |
+| Shell (CLI) | Humans | `mask chat` / `mask check` / `mask audit` / `mask status` / `mask session` / `mask dict` / `mask serve` |
 
 ### Anthropic-compatible entrance (`/v1/messages`)
 
@@ -54,8 +56,10 @@ The Anthropic Messages protocol is accepted in a model-agnostic way:
 - `tools` / `tool_use` / `tool_result` agent loops are translated. Tool
   arguments are **restored** because they execute locally; tool results are
   masked on the next turn like any other input
-- `stream: true` buffers the upstream response, restores it, and emits a correct
-  Anthropic SSE event sequence (accurate, not incremental)
+- `stream: true` restores each upstream text delta as it arrives and emits the
+  Anthropic SSE event sequence incrementally. A token split across chunks is
+  held until the next chunk completes it; the tail is flushed at upstream EOF,
+  then `message_stop` (or the OpenAI `finish_reason`) closes the stream
 - Authentication accepts both `Authorization: Bearer` and `x-api-key`
 
 ### Shell entrance (`mask` command)
@@ -66,6 +70,8 @@ mask check "090-1234-5678"        # dry run: what would be masked (no network)
 mask audit notes.md               # mask files; report likely misses (line numbers)
 mask status                       # reliability indicator panel
 mask status --json                # raw /status snapshot
+mask session                      # what this session masked (hashes only)
+mask session --values             # …with the raw values, local stdout only
 mask dict add 山田太郎             # register a term; a running gateway picks it up
 mask dict list                    # what the gateway knows (term<TAB>type)
 mask dict check                   # validate the file; counts and line numbers
@@ -73,7 +79,10 @@ mask serve                        # start the gateway
 ```
 
 - `check` is a detection dry run: masked text on stdout, indicators (counts and
-  types) on stderr, so it pipes cleanly
+  types) on stderr, so it pipes cleanly. `check --explain` adds the raw detected
+  values to stderr — the local, opt-in diagnostic. The gateway's leak-block
+  response and WARN log always show only `key#<sha256-prefix>` paths and a
+  value hash prefix, never the value or the raw key.
 - `chat` talks to a running gateway and prints the response body to stdout, with
   a reliability footer derived from the `X-Mask-*` headers
 - `audit` runs the same detector over whole files (or stdin) and prints the
@@ -89,6 +98,26 @@ mask serve                        # start the gateway
   request — no restart, and the in-memory mapping table survives. `dict check`
   reports skipped lines by number only, so a typo fails loudly instead of
   silently shrinking recall
+- `session` answers "what has this session masked?" from the gateway's live
+  table. It reads `GET /admin/session`, which sits behind the same operator
+  token as export/import and answers loopback clients only; `/status` keeps
+  carrying counts, never values. Values are shown as a sha256 prefix unless
+  `--values` is passed (stdout only — logs and `/status` never carry one), long
+  cells are truncated unless `--full` is passed, and `--json` is the same
+  snapshot for `jq`. `--admin-token` is the token printed on the gateway's
+  terminal:
+
+  ```
+  $ mask session --admin-token "<token on the gateway's terminal>"
+  mask session — global  (2 entities, 3 occurrences · id pool 254/256 left)
+    kind    token        occurrences  value
+    person  ⟦人名17⟧   2            sha256:1a2b3c4d
+    phone   ⟦電話201⟧  1            sha256:9f8e7d6c
+  ```
+
+  `remaining`/`capacity` in the JSON (and "id pool … left" in the table) is the
+  same pool `SessionFull` fails against, so token exhaustion from mask#10 is
+  visible before a request is refused
 - No API-key spoofing to worry about: the CLI only uses `gateway.token` as a Bearer
 
 ## How detection works (no model download)
@@ -170,9 +199,13 @@ surfaces, always as **numbers only** — never values, tokens or entity paths.
    embeddings.
 3. **Pre-flight leak gate** — immediately before sending, the whole payload
    (including keys) and forwarded headers are walked. If any real value the
-   session has ever detected is still present (NFKC-normalized, substring match),
-   the request is discarded (fail-closed). A masking miss, an unknown field and a
-   re-appearing value all converge on the same failure: not sent.
+   session has ever detected is still present (NFKC-normalized, whole-word
+   match), the request is discarded (fail-closed). A masking miss, an unknown
+   field and a re-appearing value all converge on the same failure: not sent.
+   Matching is whole-word so a value inside a longer word is not a re-mention
+   (`田中` in `田中町`), and a two-character value is judged in body text only
+   (`content`, `prompt`, …) — never in keys, headers or metadata such as
+   `model`/`stop`.
 4. **Gateway token** — set `gateway.token` and clients must present it as their
    API key. Protection when listening on a LAN; comparison is constant-time.
 5. **Canary tests** — integration tests (`tests/gateway.rs`,
@@ -182,7 +215,9 @@ surfaces, always as **numbers only** — never values, tokens or entity paths.
 What is guaranteed: a value the session has detected does not leave through any
 field, path or header. What is not: a value that was never detected (unknown
 unknowns) — that is the detection layer's job, and the canary corpus is the
-regression gate. Logs never contain real values (field paths and sha256 only).
+regression gate. Logs and leak-block responses never contain real values:
+object keys are shown as `key#<sha256-prefix>` and each leak carries a value
+hash prefix. `mask check --explain` is the local opt-in that prints raw values.
 
 ## Keeping the gateway out of an AI agent's hands
 
@@ -269,8 +304,75 @@ passphrase strength and short TTLs are what bound that.
 
 ## Install
 
-Prebuilt binaries are attached to every release (Linux x86_64/aarch64, macOS
-x86_64/aarch64, Windows x86_64). Or build it yourself — one command, one file:
+Four ways in. The first two need no toolchain.
+
+### Debian / Ubuntu — one file
+
+```sh
+curl -fsSLO https://github.com/yf-1229/mask/releases/latest/download/mask_amd64.deb
+sudo apt install ./mask_amd64.deb
+```
+
+`apt install ./file.deb`, not `dpkg -i`: the package depends on `libc6` and the
+CA bundle (rustls reads the system root store), and apt resolves both. On ARM
+the file is `mask_arm64.deb`; the versioned name (`mask_1.0.0_amd64.deb`) is what
+apt records, so `apt show mask` and `apt remove mask` behave as you expect.
+
+The package ships the binary, `man mask` and the documents under
+`/usr/share/doc/mask/`. It ships **no service and no `/etc` config** on purpose:
+starting the gateway is a human's act, done from a terminal the operator token
+can be printed to, and the config holds your upstream API key — so it stays in
+your own home directory with mode 600, outside any checkout a coding agent works
+in.
+
+The glibc floor is a declared `Depends`, taken from the symbol versions the
+binary actually imports (`libc6 (>= 2.34)` for a current build), so `apt` on an
+older release refuses the package instead of installing a binary that cannot
+start.
+
+### Linux / macOS — one line
+
+```sh
+curl -fsSL https://mask.branchead.com/install.sh | sh
+```
+
+Picks the build for this machine, checks it against the release's `SHA256SUMS`,
+and installs to `~/.local/bin` (`/usr/local/bin` as root, `--prefix DIR`
+otherwise). It writes no config, starts nothing, reads no key. Re-run it to
+upgrade; `--uninstall` removes the binary and leaves your config and dictionary
+alone.
+
+Read it first if you prefer — it is POSIX `sh` and says what it will do — and
+pin a version when repeatability matters:
+
+```sh
+curl -fsSL https://mask.branchead.com/install.sh -o install.sh && less install.sh
+sh install.sh --dry-run      # the URL and the destination, nothing downloaded
+curl -fsSL https://mask.branchead.com/install.sh | sh -s -- --version 1.0.0
+```
+
+Every asset in a release is covered by one `SHA256SUMS`, so a package downloaded
+by hand can be checked the way the script checks the binary:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+Bare `mask-<target>` binaries (Windows x86_64 included) are attached to the same
+release.
+
+### Rust — `cargo install`
+
+```sh
+cargo install mask-gateway   # -> ~/.cargo/bin/mask
+mask --version
+```
+
+The package is `mask-gateway` because crates.io's `mask` belongs to another
+project; the installed binary is still `mask`. Needs the
+[Rust toolchain](https://rustup.rs) (1.82+).
+
+### From source
 
 ```sh
 git clone https://github.com/yf-1229/mask.git && cd mask
@@ -329,6 +431,11 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `error: no prompt given` / `error: no text given (pass it as an argument or pipe via stdin)` | neither route carried text: no argument, and stdin was a terminal (never read) or an empty pipe | quote the text as an argument: `mask chat "…"`, `mask check "…"` |
 | `error: unknown type "…"; expected one of person, org, …` | `mask dict add --type` was given a name that is not an entity type | use one of `person`, `org`, `location`, `address`, `phone`, `email`, `account`, `card` |
 | `error: dictionary … not found (nothing registered yet)` | `mask dict list` / `check` pointed at a file that does not exist yet | register the first term with `mask dict add "…"`, or pass `--file <path>` |
+| `download failed: https://…` / `cannot fetch … — refusing to install an unverified binary` | the release asset never arrived: no route to the release host, a proxy in between, or a tag with no such asset | retry over `https`; or skip the downloader — `cargo install mask-gateway`, or the `.deb` |
+| `checksum mismatch for mask-… — expected …, got …; nothing was installed` | what arrived is not what the release's `SHA256SUMS` recorded: a truncated transfer, or a mirror serving something else | download again; do not reach for `--no-verify` — if it repeats, take the `.deb` or build from source |
+| `neither curl nor wget is installed` / `no SHA-256 tool (sha256sum, shasum or openssl) — pass --no-verify to skip the check` | a minimal image with no downloader, no hasher, or both | install them (`apt install curl coreutils`), or use the `.deb` on Debian/Ubuntu |
+| `no prebuilt binary for Linux/riscv64 — build from source: cargo install --path . (or use the .deb)` | releases cover x86_64 and aarch64 only | `cargo install mask-gateway`, or build from source in a checkout |
+| `… is not writable — use --prefix DIR you own, or sudo for --system` | the prefix the installer tried belongs to another user | `sh install.sh --prefix "$HOME/.local"`, or `sudo sh install.sh --system` |
 
 ## Configuration (`mask.toml`)
 
@@ -349,6 +456,8 @@ dictionary = "dictionary.tsv" # extra dictionary (TSV: term<TAB>type); additions
 [session]
 scope = "global"            # "global": pseudonyms stay stable across the conversation
                             # "request": a fresh table per request
+capacity = 256              # entities one session can bind; the request that
+                            # exceeds it fails with mask_session_full (400)
 
 [gateway]
 token = ""                   # token handed to clients (empty = no auth, localhost only)
@@ -383,9 +492,6 @@ Dictionary types: `person` / `org` / `location` / `address` / `phone` / `email` 
 
 ## Current limitations
 
-- `stream: true` works, but the upstream stream is fully buffered before the
-  restored response is returned (one chunk for OpenAI-compatible, a correct event
-  sequence for Anthropic-compatible). Accurate, not incremental
 - The Anthropic-compatible entrance translates text and tool blocks. Unsupported
   blocks (images, thinking, …) are dropped — deny by default
 - Built-in name detection is lexicon-based, not statistical: unfamiliar names and
@@ -401,7 +507,7 @@ Dictionary types: `person` / `org` / `location` / `address` / `phone` / `email` 
 ## Tests
 
 ```sh
-cargo test          # 195 tests
+cargo test          # 252 tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
@@ -419,8 +525,11 @@ CI runs it on Linux, macOS and Windows.
 ## Website
 
 `site/index.html` — one static, self-contained page: what mask does, the three
-setup steps, and an honest list of what it cannot do. No JavaScript, no CDN, no
-external font; `site/_headers` enforces that with `default-src 'none'`.
+setup steps, and an honest list of what it cannot do. `site/en/index.html` is the
+same page in English at **https://mask.branchead.com/en/**; the two carry
+`hreflang` alternates and a header switch, so each is a single file with no
+shared asset to build. No JavaScript, no CDN, no external font; `site/_headers`
+enforces that with `default-src 'none'`.
 
 The OGP card (`site/og.png`) is generated from `docs/og-card.html`:
 

@@ -1,5 +1,8 @@
 [package]
-name = "mask"
+# crates.io's `mask` belongs to another project; the package name carries the
+# suffix while the binary and library stay `mask`. `cargo install mask-gateway`
+# therefore still installs a `mask` executable, and `mask --version` is unchanged.
+name = "mask-gateway"
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.82"
@@ -26,11 +29,13 @@ argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "rustls-tls-native-roots-no-provider",
+  "stream",
 ] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

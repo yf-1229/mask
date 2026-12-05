@@ -8,11 +8,13 @@
 //! ```
 //!
 //! - `/v1/chat/completions`, non-streaming: full mask/restore.
-//! - `/v1/chat/completions` with `stream=true`: the upstream SSE stream is
-//!   buffered to completion, restored as a whole, and returned as a single SSE
-//!   chunk. Correct but not incremental; incremental restore is future work.
-//! - `tool_calls` function arguments are masked (JSON strings are parsed and
-//!   every string inside is masked).
+//! - `/v1/chat/completions` with `stream=true`: each upstream text delta is
+//!   restored as it arrives and forwarded immediately. A token split across
+//!   network chunks is held in a tail buffer until the next chunk completes it
+//!   (or the upstream ends and the tail is flushed).
+//! - `tool_calls` function arguments are masked on the way in and restored on
+//!   the way out (JSON strings are parsed, every string inside is masked or
+//!   restored, then re-serialized) on both entrances and both paths.
 //! - Every other path is refused unless allowlisted in gateway config (deny by
 //!   default); allowlisted paths are forwarded but still pass the outbound leak
 //!   gate.
@@ -32,6 +34,7 @@ pub use config::{GatewayConfig, LeakGate, SessionScope};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -41,19 +44,23 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::detect::dictionary::{MergeReport, UserDictionary};
 use crate::gateway::agent::{
-    anthropic_stream_events, anthropic_to_openai, openai_to_anthropic, restored_strings,
+    anthropic_block_stop, anthropic_stream_end, anthropic_stream_start, anthropic_text_block_start,
+    anthropic_text_delta, anthropic_to_openai, anthropic_tool_block, finish_reason,
+    openai_to_anthropic, restored_strings,
 };
 use crate::gateway::indicators::{
     build_posture, request_headers, Count, Indicators, RequestMeasure,
 };
-use crate::gateway::leakguard::{find_header_leaks, find_leaks, Leak};
+use crate::gateway::leakguard::{find_header_leaks, find_leaks, hash_prefix, Leak};
 use crate::gateway::sharing::{envelope_fingerprint, seal_with, unseal, Envelope, UnsealError};
+use crate::replace::{PseudonymMap, SessionFull};
+use crate::restore::restore_stream_buffer;
 use crate::session::Session;
 
 /// Request headers never forwarded upstream: the client's Authorization is a
@@ -127,16 +134,23 @@ impl AppState {
         self.refresh_dictionary();
         match &self.session {
             Some(shared) => {
-                let mut guard = shared.lock().expect("session mutex poisoned");
+                // Recover a poisoned lock: one panic must not turn every later
+                // request into a panic. The mappings are still usable; the
+                // alternative is a process that never answers again.
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 f(&mut guard)
             }
             None => {
                 let dictionary = self
                     .dictionary
                     .read()
-                    .expect("dictionary lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let mut session = Session::new(dictionary, self.config.use_ner);
+                let mut session = Session::with_capacity(
+                    dictionary,
+                    self.config.use_ner,
+                    self.config.session_capacity,
+                );
                 f(&mut session)
             }
         }
@@ -154,7 +168,7 @@ impl AppState {
         let mut watch = self
             .dictionary_watch
             .lock()
-            .expect("dictionary watch mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let stamp = file_stamp(path);
         if stamp == watch.stamp {
             return;
@@ -179,7 +193,7 @@ impl AppState {
     ///
     /// Counts only reach the log and the indicators; no term text does.
     fn merge_dictionary(&self, newer: &UserDictionary) -> MergeReport {
-        let mut dictionary = self.dictionary.write().expect("dictionary lock poisoned");
+        let mut dictionary = self.dictionary.write().unwrap_or_else(|e| e.into_inner());
         let report = dictionary.merge_additive(newer);
         if report.changed() {
             self.indicators.incr(Count::DictionaryReloads);
@@ -191,7 +205,7 @@ impl AppState {
                 "dictionary reloaded (additive; removals wait for a restart)"
             );
             if let Some(shared) = &self.session {
-                let mut session = shared.lock().expect("session mutex poisoned");
+                let mut session = shared.lock().unwrap_or_else(|e| e.into_inner());
                 session.dictionary = dictionary.clone();
             }
         }
@@ -202,8 +216,9 @@ impl AppState {
         match &self.session {
             Some(shared) => shared
                 .lock()
-                .map(|guard| guard.pseudonyms.len())
-                .unwrap_or(0),
+                .unwrap_or_else(|e| e.into_inner())
+                .pseudonyms
+                .len(),
             None => 0,
         }
     }
@@ -212,8 +227,8 @@ impl AppState {
         let terms = self
             .dictionary
             .read()
-            .map(|dictionary| dictionary.size())
-            .unwrap_or(0);
+            .unwrap_or_else(|e| e.into_inner())
+            .size();
         build_posture(&self.config, self.mapping_records(), terms)
     }
 }
@@ -244,9 +259,10 @@ pub fn create_app(config: GatewayConfig, client: Option<reqwest::Client>) -> Rou
             })
     });
     let session = if config.session_scope == SessionScope::Global {
-        Some(Arc::new(Mutex::new(Session::new(
+        Some(Arc::new(Mutex::new(Session::with_capacity(
             dictionary.clone(),
             config.use_ner,
+            config.session_capacity,
         ))))
     } else {
         None
@@ -278,7 +294,12 @@ pub fn create_app(config: GatewayConfig, client: Option<reqwest::Client>) -> Rou
         .route("/v1/messages", post(messages))
         .route("/admin/export", post(admin_export))
         .route("/admin/import", post(admin_import))
+        .route("/admin/session", get(admin_session))
         .route("/admin/dictionary/reload", post(admin_dictionary_reload))
+        .route(
+            "/admin/leak/false-positive",
+            post(admin_leak_false_positive),
+        )
         .fallback(passthrough)
         .with_state(state)
 }
@@ -318,6 +339,32 @@ fn anthropic_error(status: StatusCode, etype: &str, message: &str, extra: Value)
         status,
         json!({"type": "error", "error": Value::Object(error)}),
     )
+}
+
+/// Answer the one request that could not be masked because the session's
+/// pseudonym capacity is exhausted. Nothing is sent upstream; the process and
+/// the existing bindings stay intact. The message carries the limit only.
+fn session_full_response(full: SessionFull, anthropic: bool) -> Response {
+    let message = format!("mask gateway: {full}; the request was not sent");
+    if anthropic {
+        anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &message,
+            json!({"mask_code": "mask_session_full", "mask_capacity": full.capacity}),
+        )
+    } else {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "message": message,
+                    "code": "mask_session_full",
+                    "capacity": full.capacity,
+                }
+            }),
+        )
+    }
 }
 
 fn body_response(status: StatusCode, body: Bytes, content_type: Option<String>) -> Response {
@@ -557,8 +604,12 @@ async fn send_upstream(
 
 // --- masking / restoring -----------------------------------------------------
 
-fn mask_text_value(text: &str, session: &mut Session, measure: &mut RequestMeasure) -> String {
-    let (masked, result) = session.masked(text);
+fn mask_text_value(
+    text: &str,
+    session: &mut Session,
+    measure: &mut RequestMeasure,
+) -> Result<String, SessionFull> {
+    let (masked, result) = session.masked(text)?;
     measure.masked += result.entities.len() as u64;
     if !result.entities.is_empty() {
         let mut types: Vec<&str> = result.entities.iter().map(|e| e.kind.as_str()).collect();
@@ -570,58 +621,74 @@ fn mask_text_value(text: &str, session: &mut Session, measure: &mut RequestMeasu
             "masked entities"
         );
     }
-    masked
+    Ok(masked)
 }
 
-fn mask_content(content: &Value, session: &mut Session, measure: &mut RequestMeasure) -> Value {
+fn mask_content(
+    content: &Value,
+    session: &mut Session,
+    measure: &mut RequestMeasure,
+) -> Result<Value, SessionFull> {
     match content {
-        Value::String(text) => Value::String(mask_text_value(text, session, measure)),
-        Value::Array(parts) => Value::Array(
-            parts
-                .iter()
-                .map(|part| match part {
+        Value::String(text) => Ok(Value::String(mask_text_value(text, session, measure)?)),
+        Value::Array(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                out.push(match part {
                     Value::Object(map) if map.get("text").is_some_and(|t| t.is_string()) => {
                         let text = map.get("text").and_then(Value::as_str).unwrap_or("");
                         let mut map = map.clone();
                         map.insert(
                             "text".to_string(),
-                            Value::String(mask_text_value(text, session, measure)),
+                            Value::String(mask_text_value(text, session, measure)?),
                         );
                         Value::Object(map)
                     }
                     other => other.clone(),
-                })
-                .collect(),
-        ),
-        other => other.clone(),
+                });
+            }
+            Ok(Value::Array(out))
+        }
+        other => Ok(other.clone()),
     }
 }
 
 /// Mask every string inside a parsed JSON argument blob.
-fn mask_strings(node: &Value, session: &mut Session, measure: &mut RequestMeasure) -> Value {
+fn mask_strings(
+    node: &Value,
+    session: &mut Session,
+    measure: &mut RequestMeasure,
+) -> Result<Value, SessionFull> {
     match node {
-        Value::String(text) => Value::String(mask_text_value(text, session, measure)),
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, v)| (k.clone(), mask_strings(v, session, measure)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|v| mask_strings(v, session, measure))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::String(text) => Ok(Value::String(mask_text_value(text, session, measure)?)),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), mask_strings(v, session, measure)?);
+            }
+            Ok(Value::Object(out))
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(mask_strings(item, session, measure)?);
+            }
+            Ok(Value::Array(out))
+        }
+        other => Ok(other.clone()),
     }
 }
 
 /// Mask a JSON-encoded string; non-JSON strings are masked as text.
-fn mask_json_string(raw: &str, session: &mut Session, measure: &mut RequestMeasure) -> String {
+fn mask_json_string(
+    raw: &str,
+    session: &mut Session,
+    measure: &mut RequestMeasure,
+) -> Result<String, SessionFull> {
     match serde_json::from_str::<Value>(raw) {
         Ok(parsed) => {
-            let masked = mask_strings(&parsed, session, measure);
-            serde_json::to_string(&masked).unwrap_or_else(|_| raw.to_string())
+            let masked = mask_strings(&parsed, session, measure)?;
+            Ok(serde_json::to_string(&masked).unwrap_or_else(|_| raw.to_string()))
         }
         Err(_) => mask_text_value(raw, session, measure),
     }
@@ -632,42 +699,46 @@ fn mask_tool_calls(
     tool_calls: &Value,
     session: &mut Session,
     measure: &mut RequestMeasure,
-) -> Value {
+) -> Result<Value, SessionFull> {
     let Value::Array(items) = tool_calls else {
-        return tool_calls.clone();
+        return Ok(tool_calls.clone());
     };
-    Value::Array(
-        items
-            .iter()
-            .map(|call| {
-                let Some(call_map) = call.as_object() else {
-                    return call.clone();
-                };
-                let Some(function) = call_map.get("function").and_then(Value::as_object) else {
-                    return call.clone();
-                };
-                let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
-                    return call.clone();
-                };
-                let mut call_map = call_map.clone();
-                let mut function = function.clone();
-                function.insert(
-                    "arguments".to_string(),
-                    Value::String(mask_json_string(arguments, session, measure)),
-                );
-                call_map.insert("function".to_string(), Value::Object(function));
-                Value::Object(call_map)
-            })
-            .collect(),
-    )
+    let mut out = Vec::with_capacity(items.len());
+    for call in items {
+        let Some(call_map) = call.as_object() else {
+            out.push(call.clone());
+            continue;
+        };
+        let Some(function) = call_map.get("function").and_then(Value::as_object) else {
+            out.push(call.clone());
+            continue;
+        };
+        let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
+            out.push(call.clone());
+            continue;
+        };
+        let mut call_map = call_map.clone();
+        let mut function = function.clone();
+        function.insert(
+            "arguments".to_string(),
+            Value::String(mask_json_string(arguments, session, measure)?),
+        );
+        call_map.insert("function".to_string(), Value::Object(function));
+        out.push(Value::Object(call_map));
+    }
+    Ok(Value::Array(out))
 }
 
 /// Return a copy of the request body with PII in messages replaced.
+///
+/// `Err(SessionFull)` means this session ran out of token ids; the caller
+/// answers that request with `mask_session_full` and leaves the process (and
+/// every existing binding) intact.
 pub fn mask_chat_request(
     body: &Value,
     session: &mut Session,
     measure: &mut RequestMeasure,
-) -> Value {
+) -> Result<Value, SessionFull> {
     let mut masked = body.as_object().cloned().unwrap_or_default();
     if let Some(Value::Array(messages)) = masked.get("messages").cloned() {
         let mut out: Vec<Value> = Vec::with_capacity(messages.len());
@@ -680,19 +751,19 @@ pub fn mask_chat_request(
             let content = message_map.get("content").cloned().unwrap_or(Value::Null);
             message_map.insert(
                 "content".to_string(),
-                mask_content(&content, session, measure),
+                mask_content(&content, session, measure)?,
             );
             if let Some(tool_calls) = message_map.get("tool_calls").cloned() {
                 message_map.insert(
                     "tool_calls".to_string(),
-                    mask_tool_calls(&tool_calls, session, measure),
+                    mask_tool_calls(&tool_calls, session, measure)?,
                 );
             }
             out.push(Value::Object(message_map));
         }
         masked.insert("messages".to_string(), Value::Array(out));
     }
-    Value::Object(masked)
+    Ok(Value::Object(masked))
 }
 
 fn restore_text(text: &str, session: &Session, measure: &mut RequestMeasure) -> String {
@@ -704,8 +775,54 @@ fn restore_text(text: &str, session: &Session, measure: &mut RequestMeasure) -> 
     restored.text
 }
 
-/// Restore pseudonyms in `choices[*].message.content`, in place.
-pub fn restore_chat_response(data: &mut Value, session: &Session, measure: &mut RequestMeasure) {
+/// Restore tokens inside one OpenAI tool call's `function.arguments`.
+///
+/// The arguments are a JSON document carried as a string, so the tokens hide
+/// inside its values: parse, restore every string, re-serialize. Invalid JSON
+/// is returned byte-for-byte — rewriting it would hand the local tool a
+/// different argument than the model emitted — and logged as a warning.
+fn restore_arguments_json(
+    raw: &str,
+    session: &mut Session,
+    measure: &mut RequestMeasure,
+) -> String {
+    let Ok(args) = serde_json::from_str::<Value>(raw) else {
+        tracing::warn!("restore: tool call arguments are not valid JSON; kept verbatim");
+        return raw.to_string();
+    };
+    serde_json::to_string(&restored_strings(&args, session, measure)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "restore: cannot re-serialize tool call arguments");
+        raw.to_string()
+    })
+}
+
+/// Restore `tool_calls[*].function.arguments` in place.
+///
+/// Shared by the non-streaming response path and the SSE collector so the two
+/// cannot drift; a token that survives one path must not survive the other.
+fn restore_tool_calls(calls: &mut [Value], session: &mut Session, measure: &mut RequestMeasure) {
+    for call in calls {
+        let Some(arguments) = call
+            .get_mut("function")
+            .and_then(Value::as_object_mut)
+            .and_then(|function| function.get_mut("arguments"))
+        else {
+            continue;
+        };
+        let Value::String(raw) = arguments else {
+            continue;
+        };
+        *arguments = Value::String(restore_arguments_json(raw, session, measure));
+    }
+}
+
+/// Restore pseudonyms in `choices[*].message.content` and tool arguments, in
+/// place.
+pub fn restore_chat_response(
+    data: &mut Value,
+    session: &mut Session,
+    measure: &mut RequestMeasure,
+) {
     let Some(choices) = data.get_mut("choices").and_then(Value::as_array_mut) else {
         return;
     };
@@ -716,11 +833,13 @@ pub fn restore_chat_response(data: &mut Value, session: &Session, measure: &mut 
         if !message.is_object() {
             continue;
         }
-        let Some(content) = message.get("content").and_then(Value::as_str) else {
-            continue;
-        };
-        let restored = restore_text(content, session, measure);
-        message["content"] = Value::String(restored);
+        if let Some(content) = message.get("content").and_then(Value::as_str) {
+            let restored = restore_text(content, session, measure);
+            message["content"] = Value::String(restored);
+        }
+        if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
+            restore_tool_calls(calls, session, measure);
+        }
     }
 }
 
@@ -741,9 +860,10 @@ fn record_measure(state: &AppState, measure: &RequestMeasure) {
 
 /// Refuse the request if a known raw value would leave the process.
 ///
-/// The client-facing error echoes the offending values: the client is the
-/// trusted local user and sent them in the first place. Logs carry only field
-/// paths and a value hash, never the raw value.
+/// Neither the log line nor the client-facing error carries a raw value or a
+/// raw object key: both are rendered from the structured [`Leak`] path (keys as
+/// `key#<sha256-prefix>`) plus a value hash prefix. The local opt-in that
+/// reveals raw values is `mask check --explain`; this path is always redacted.
 fn gate(
     state: &AppState,
     session: &Session,
@@ -761,9 +881,7 @@ fn gate(
         return None;
     }
     for leak in &leaks {
-        let digest = Sha256::digest(leak.value.as_bytes());
-        let hash: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-        tracing::warn!("leak gate: {source} {} (value sha256:{hash})", leak.path);
+        tracing::warn!("{}", leak.log_line(source));
     }
     if state.config.leak_gate == LeakGate::Warn {
         state.indicators.incr(Count::LeakWarnings);
@@ -771,16 +889,22 @@ fn gate(
     }
     state.indicators.incr(Count::LeakBlocks);
     state.indicators.incr(Count::RequestsBlocked);
-    let fields: Vec<String> = leaks.iter().map(|l| l.path.clone()).collect();
-    let values: Vec<String> = leaks.iter().map(|l| l.value.clone()).collect();
+    let fields: Vec<String> = leaks.iter().map(Leak::path_string).collect();
+    let leaks_view: Vec<GateLeak> = leaks
+        .iter()
+        .map(|leak| GateLeak {
+            path: leak.path_string(),
+            value_sha256_prefix: leak.value_sha256_prefix.clone(),
+        })
+        .collect();
     let mut response = json_response(
         StatusCode::BAD_REQUEST,
         json!({
             "error": {
                 "message": "mask gateway: unmasked PII detected in the request; nothing was sent to the upstream",
                 "code": "mask_leak_blocked",
-                "fields": fields,
-                "values": values,
+                "fields": &fields,
+                "leaks": &leaks_view,
             }
         }),
     );
@@ -793,7 +917,7 @@ fn gate(
                 .to_string(),
         code: "mask_leak_blocked".to_string(),
         fields,
-        values,
+        leaks: leaks_view,
     });
     Some(response)
 }
@@ -849,11 +973,14 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
     };
 
     let mut measure = RequestMeasure::default();
-    let (masked, blocked) = state.with_session(|session| {
-        let masked = mask_chat_request(&body, session, &mut measure);
+    let (masked, blocked) = match state.with_session(|session| {
+        let masked = mask_chat_request(&body, session, &mut measure)?;
         let blocked = gate(&state, session, &masked, &headers, "chat/completions");
-        (masked, blocked)
-    });
+        Ok::<_, SessionFull>((masked, blocked))
+    }) {
+        Ok(value) => value,
+        Err(full) => return session_full_response(full, false),
+    };
     if let Some(blocked) = blocked {
         return blocked;
     }
@@ -861,7 +988,7 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
     let url = state.config.upstream_url("chat/completions");
     if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
         state.indicators.incr(Count::StreamRequests);
-        return proxy_streaming(&state, &masked, &headers, &url, ENTRY_OPENAI).await;
+        return proxy_streaming(&state, &masked, &headers, &url, ENTRY_OPENAI, measure).await;
     }
 
     let upstream =
@@ -948,12 +1075,15 @@ async fn messages(State(state): State<AppState>, request: Request) -> Response {
     }
 
     let mut measure = RequestMeasure::default();
-    let (openai_body, masked, blocked) = state.with_session(|session| {
+    let (openai_body, masked, blocked) = match state.with_session(|session| {
         let openai_body = anthropic_to_openai(&body);
-        let masked = mask_chat_request(&openai_body, session, &mut measure);
+        let masked = mask_chat_request(&openai_body, session, &mut measure)?;
         let blocked = gate(&state, session, &masked, &headers, "v1/messages");
-        (openai_body, masked, blocked)
-    });
+        Ok::<_, SessionFull>((openai_body, masked, blocked))
+    }) {
+        Ok(value) => value,
+        Err(full) => return session_full_response(full, true),
+    };
     if let Some(blocked) = blocked {
         // Re-wrap the gate decision in the Anthropic error envelope.
         let err = blocked_error(&blocked);
@@ -961,7 +1091,7 @@ async fn messages(State(state): State<AppState>, request: Request) -> Response {
             blocked_status(&blocked),
             "invalid_request_error",
             err.0.as_str(),
-            json!({"mask_code": err.1, "mask_fields": err.2, "mask_values": err.3}),
+            json!({"mask_code": err.1, "mask_fields": err.2, "mask_leaks": err.3}),
         );
     }
 
@@ -972,75 +1102,7 @@ async fn messages(State(state): State<AppState>, request: Request) -> Response {
         .unwrap_or(false)
     {
         state.indicators.incr(Count::StreamRequests);
-        let chunks = match collect_chat_stream(&state, &masked, &headers, &url).await {
-            Ok(Collected::Chunks(chunks)) => chunks,
-            Ok(Collected::Error {
-                status,
-                body,
-                content_type,
-            }) => return body_response(status, body, content_type),
-            Err(response) => return response,
-        };
-        let restored_text =
-            state.with_session(|session| restore_text(&chunks.text, session, &mut measure));
-        let tool_uses: Vec<Value> = state.with_session(|session| {
-            chunks
-                .tool_calls
-                .iter()
-                .map(|call| {
-                    let function = call.get("function").cloned().unwrap_or(Value::Null);
-                    let raw_args = function
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("{}");
-                    let args: Value = serde_json::from_str(raw_args)
-                        .unwrap_or_else(|_| json!({"_raw": raw_args}));
-                    let input = restored_strings(&args, session, &mut measure);
-                    let mut use_block = Map::new();
-                    use_block.insert(
-                        "id".to_string(),
-                        call.get("id")
-                            .cloned()
-                            .unwrap_or_else(|| json!("toolu_mask")),
-                    );
-                    use_block.insert(
-                        "name".to_string(),
-                        function.get("name").cloned().unwrap_or_else(|| json!("")),
-                    );
-                    use_block.insert("input".to_string(), input);
-                    Value::Object(use_block)
-                })
-                .collect()
-        });
-        let stop_reason = if tool_uses.is_empty() {
-            "end_turn"
-        } else {
-            "tool_use"
-        };
-        let message = json!({
-            "id": chunks.meta.get("id").cloned().unwrap_or_else(|| json!("msg_mask")),
-            "type": "message",
-            "role": "assistant",
-            "model": chunks.meta.get("model").cloned()
-                .or_else(|| body.get("model").cloned())
-                .unwrap_or_else(|| json!("")),
-            "content": [],
-            "stop_reason": stop_reason,
-            "stop_sequence": Value::Null,
-            "usage": {"input_tokens": 0, "output_tokens": 0},
-        });
-        record_measure(&state, &measure);
-        let events = anthropic_stream_events(&message, &restored_text, &tool_uses);
-        let mut response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(Body::from(events))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        response = with_headers(
-            response,
-            &request_headers(&measure, &state.config, ENTRY_ANTHROPIC),
-        );
-        return response;
+        return proxy_streaming(&state, &masked, &headers, &url, ENTRY_ANTHROPIC, measure).await;
     }
 
     let upstream =
@@ -1257,7 +1319,7 @@ async fn admin_import(State(state): State<AppState>, request: Request) -> Respon
                 let mut map = state
                     .handoff_failures
                     .lock()
-                    .expect("handoff failure mutex poisoned");
+                    .unwrap_or_else(|e| e.into_inner());
                 let entry = map.entry(fingerprint.clone()).or_insert(0);
                 *entry += 1;
                 *entry
@@ -1390,7 +1452,7 @@ async fn admin_dictionary_reload(State(state): State<AppState>, request: Request
         let mut watch = state
             .dictionary_watch
             .lock()
-            .expect("dictionary watch mutex poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         watch.stamp = stamp;
     }
     json_response(
@@ -1402,6 +1464,132 @@ async fn admin_dictionary_reload(State(state): State<AppState>, request: Request
             "terms": report.terms,
         }),
     )
+}
+
+/// Count a leak-gate block the operator judged wrong.
+///
+/// Only a human can know a block was a false positive, so this is a manual
+/// counter, not an inference: the operator sees a block, decides it was wrong,
+/// and bumps `leak_false_positives` through the same admin gate as every other
+/// operator action. `/status` publishes the running total with the other
+/// counts.
+async fn admin_leak_false_positive(State(state): State<AppState>, request: Request) -> Response {
+    if let Some(denied) = admin_authorized(&state, &request) {
+        return denied;
+    }
+    state.indicators.incr(Count::LeakFalsePositives);
+    let total = state.indicators.get(Count::LeakFalsePositives);
+    tracing::info!(
+        leak_false_positives = total,
+        "operator counted a false block"
+    );
+    json_response(StatusCode::OK, json!({"leak_false_positives": total}))
+}
+
+/// Read the live session's mapping table: what has this process masked?
+///
+/// Raw values are the reason this endpoint is not `/status`. It is therefore
+/// local-only *regardless* of `gateway.admin_allow_remote` (403 otherwise),
+/// and it sits behind the same operator gate as export/import. Values are
+/// hashed unless the caller explicitly asks with `?values=true`; even then
+/// only this response carries them — the log line is counts only.
+async fn admin_session(State(state): State<AppState>, request: Request) -> Response {
+    if let Some(denied) = session_authorized(&state, &request) {
+        return denied;
+    }
+    let reveal_values = query_flag(request.uri().query(), "values");
+    let snapshot = match &state.session {
+        Some(shared) => {
+            let session = shared.lock().unwrap_or_else(|e| e.into_inner());
+            session_snapshot(Some(&session.pseudonyms), &state.config, reveal_values)
+        }
+        None => session_snapshot(None, &state.config, reveal_values),
+    };
+    tracing::info!(
+        scope = state.config.session_scope.as_str(),
+        records = snapshot["records"].as_u64().unwrap_or(0),
+        values = reveal_values,
+        "admin session snapshot"
+    );
+    json_response(StatusCode::OK, snapshot)
+}
+
+/// The session view is private to this machine: loopback client, then the
+/// normal operator gate. Every refusal is a 403 so the response does not
+/// distinguish "remote" from "missing token"; the body code still names why.
+fn session_authorized(state: &AppState, request: &Request) -> Option<Response> {
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    if !is_loopback(client) {
+        state.indicators.incr(Count::AdminGateRefusals);
+        state.indicators.incr(Count::RequestsBlocked);
+        tracing::warn!(?client, "session view refused from non-loopback client");
+        return Some(error_response(
+            StatusCode::FORBIDDEN,
+            "mask_session_local_only",
+            "the session view is local-only: connect over loopback",
+        ));
+    }
+    let denied = admin_authorized(state, request)?;
+    let (mut parts, body) = denied.into_parts();
+    if parts.status == StatusCode::UNAUTHORIZED {
+        parts.status = StatusCode::FORBIDDEN;
+    }
+    Some(Response::from_parts(parts, body))
+}
+
+fn query_flag(query: Option<&str>, name: &str) -> bool {
+    query.is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            key == name && matches!(value, "true" | "1")
+        })
+    })
+}
+
+/// Machine-readable session table. Stable keys: `session_scope`, `capacity`,
+/// `remaining`, `records`, `total_occurrences`, and one `entries` object per
+/// binding (`kind`, `token`, `occurrences`, `value_sha256_prefix`, and `value`
+/// only when the operator asked for it).
+fn session_snapshot(map: Option<&PseudonymMap>, config: &GatewayConfig, values: bool) -> Value {
+    let scope = config.session_scope.as_str();
+    let Some(map) = map else {
+        return json!({
+            "session_scope": scope,
+            "capacity": Value::Null,
+            "remaining": Value::Null,
+            "records": 0,
+            "total_occurrences": 0,
+            "entries": [],
+        });
+    };
+    let records = map.records();
+    let total_occurrences: u64 = records.iter().map(|record| record.occurrences).sum();
+    let entries: Vec<Value> = records
+        .iter()
+        .map(|record| {
+            let mut entry = json!({
+                "kind": record.kind.as_str(),
+                "token": record.token,
+                "occurrences": record.occurrences,
+                "value_sha256_prefix": hash_prefix(record.value.as_bytes()),
+            });
+            if values {
+                entry["value"] = json!(record.value);
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "session_scope": scope,
+        "capacity": map.capacity(),
+        "remaining": map.remaining(),
+        "records": records.len(),
+        "total_occurrences": total_occurrences,
+        "entries": entries,
+    })
 }
 
 fn blocked_status(response: &Response) -> StatusCode {
@@ -1417,7 +1605,7 @@ fn blocked_error(response: &Response) -> (String, Value, Value, Value) {
                 details.message.clone(),
                 json!(details.code),
                 json!(details.fields),
-                json!(details.values),
+                json!(details.leaks),
             )
         })
         .unwrap_or((
@@ -1428,6 +1616,14 @@ fn blocked_error(response: &Response) -> (String, Value, Value, Value) {
         ))
 }
 
+/// One blocked leak in the client-facing shape. Paths carry hashed keys and a
+/// value hash prefix; the raw value never appears.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct GateLeak {
+    pub path: String,
+    pub value_sha256_prefix: String,
+}
+
 /// Details attached to a leak-block response so the Anthropic entrance can
 /// re-wrap them without re-reading the body.
 #[derive(Clone, Debug)]
@@ -1435,7 +1631,7 @@ pub struct GateDetails {
     pub message: String,
     pub code: String,
     pub fields: Vec<String>,
-    pub values: Vec<String>,
+    pub leaks: Vec<GateLeak>,
 }
 
 /// Forward allowlisted paths verbatim; refuse everything else.
@@ -1526,201 +1722,431 @@ async fn passthrough(State(state): State<AppState>, request: Request) -> Respons
 
 // --- streaming ---------------------------------------------------------------
 
-/// Metadata + restored payload collected from a buffered upstream SSE stream.
-pub struct Chunks {
-    pub meta: Map<String, Value>,
-    pub text: String,
-    pub tool_calls: Vec<Value>,
-}
-
-pub enum Collected {
-    Chunks(Chunks),
-    Error {
-        status: StatusCode,
-        body: Bytes,
-        content_type: Option<String>,
-    },
-}
-
-/// Buffer an upstream OpenAI SSE stream to completion.
+/// Incremental restorer for one upstream OpenAI SSE stream.
 ///
-/// Tool-call fragments are stitched by index so the merged arguments JSON
-/// survives chunk boundaries; masking already happened upstream of this.
-#[allow(clippy::result_large_err)]
-async fn collect_chat_stream(
-    state: &AppState,
-    masked_body: &Value,
-    headers: &[(String, String)],
-    url: &str,
-) -> Result<Collected, Response> {
-    let upstream =
-        send_upstream(state, Method::POST, url, headers, Some(masked_body), None).await?;
-    let status = upstream.status();
-    let content_type = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let bytes = upstream.bytes().await.map_err(|error| {
-        tracing::error!(%error, "cannot read upstream stream");
-        error_response(
-            StatusCode::BAD_GATEWAY,
-            "mask_upstream_error",
-            "cannot read upstream stream",
-        )
-    })?;
-    if !status.is_success() {
-        return Ok(Collected::Error {
-            status: StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            body: bytes,
-            content_type,
+/// Both entrances translate to OpenAI chat for the upstream; this state
+/// machine reads whatever byte boundaries the network gives it, restores the
+/// text deltas, and renders the downstream protocol as it goes. The undecided
+/// tail lives in `pending`: [`restore_stream_buffer`] returns only the prefix
+/// that cannot be part of a token completed by a later chunk. At upstream EOF
+/// [`Self::finish`] flushes it and emits the terminal events.
+struct StreamRestorer {
+    app: AppState,
+    upstream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    byte_buf: Vec<u8>,
+    pending: String,
+    session: Session,
+    measure: RequestMeasure,
+    /// `true` renders Anthropic events; `false` renders OpenAI SSE chunks.
+    anthropic: bool,
+    /// Fallback model for `message_start` when the upstream omits it.
+    model: String,
+    meta: Map<String, Value>,
+    tool_calls: BTreeMap<i64, Value>,
+    finish_reason: Option<String>,
+    /// Whether the OpenAI role delta / Anthropic text block has been opened.
+    started: bool,
+    message_started: bool,
+    text_block_open: bool,
+    done: bool,
+}
+
+impl StreamRestorer {
+    fn into_body(self) -> Body {
+        let stream = futures_util::stream::unfold(self, |mut restorer| async move {
+            loop {
+                if restorer.done {
+                    return None;
+                }
+                match restorer.upstream.next().await {
+                    Some(Ok(bytes)) => {
+                        let out = restorer.on_bytes(&bytes);
+                        if !out.is_empty() {
+                            return Some((Ok::<Bytes, std::io::Error>(Bytes::from(out)), restorer));
+                        }
+                    }
+                    Some(Err(error)) => {
+                        // The status line is long gone; the honest signal is a
+                        // truncated body (no finish event), not a 502 after 200.
+                        tracing::error!(%error, "cannot read upstream stream");
+                        restorer.done = true;
+                        let out = restorer.flush_pending();
+                        if out.is_empty() {
+                            return None;
+                        }
+                        return Some((Ok(Bytes::from(out)), restorer));
+                    }
+                    None => {
+                        restorer.done = true;
+                        let out = restorer.finish();
+                        if out.is_empty() {
+                            return None;
+                        }
+                        return Some((Ok(Bytes::from(out)), restorer));
+                    }
+                }
+            }
         });
+        Body::from_stream(stream)
     }
 
-    let mut meta: Map<String, Value> = Map::new();
-    let mut text = String::new();
-    let mut tool_calls: BTreeMap<i64, Value> = BTreeMap::new();
+    fn on_bytes(&mut self, bytes: &[u8]) -> String {
+        self.byte_buf.extend_from_slice(bytes);
+        let mut out = String::new();
+        while let Some(line) = take_line(&mut self.byte_buf) {
+            self.on_line(&line, &mut out);
+        }
+        out
+    }
 
-    let raw = String::from_utf8_lossy(&bytes);
-    for line in raw.split('\n') {
-        let line = line.trim_end_matches('\r');
+    fn on_line(&mut self, line: &str, out: &mut String) {
         let Some(payload) = line.strip_prefix("data:") else {
-            continue;
+            return;
         };
         let payload = payload.trim();
         if payload == "[DONE]" {
-            break;
+            return;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
-            continue;
+            return;
         };
+        self.on_chunk(&chunk, out);
+    }
+
+    fn on_chunk(&mut self, chunk: &Value, out: &mut String) {
         for key in ["id", "object", "created", "model", "system_fingerprint"] {
             if let Some(value) = chunk.get(key) {
                 if !value.is_null() {
-                    meta.entry(key.to_string()).or_insert_with(|| value.clone());
+                    self.meta
+                        .entry(key.to_string())
+                        .or_insert_with(|| value.clone());
                 }
             }
         }
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
             for choice in choices {
+                if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                    if !reason.is_empty() {
+                        self.finish_reason = Some(reason.to_string());
+                    }
+                }
                 let Some(delta) = choice.get("delta") else {
                     continue;
                 };
                 if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                    text.push_str(content);
+                    self.feed_text(content, out);
                 }
-                let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) else {
-                    continue;
-                };
-                for call in calls {
-                    let index = call.get("index").and_then(Value::as_i64).unwrap_or(0);
-                    let entry = tool_calls
-                        .entry(index)
-                        .or_insert_with(|| json!({"id": "", "type": "function", "function": {}}));
-                    if let Some(id) = call.get("id").and_then(Value::as_str) {
-                        entry["id"] = json!(id);
-                    }
-                    if let Some(function) = call.get("function") {
-                        if let Some(name) = function.get("name").and_then(Value::as_str) {
-                            entry["function"]["name"] = json!(name);
-                        }
-                        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                            let existing = entry["function"]
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
-                            entry["function"]["arguments"] =
-                                json!(format!("{existing}{arguments}"));
-                        }
-                    }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    merge_tool_deltas(&mut self.tool_calls, calls);
                 }
             }
         }
+        self.ensure_message_start(out);
     }
 
-    let merged: Vec<Value> = tool_calls
-        .into_values()
+    fn feed_text(&mut self, text: &str, out: &mut String) {
+        self.pending.push_str(text);
+        let (safe, keep) = restore_stream_buffer(&self.pending);
+        self.pending = keep;
+        self.emit_masked(&safe, out);
+    }
+
+    fn flush_pending(&mut self) -> String {
+        let mut out = String::new();
+        let pending = std::mem::take(&mut self.pending);
+        self.emit_masked(&pending, &mut out);
+        out
+    }
+
+    fn emit_masked(&mut self, masked: &str, out: &mut String) {
+        if masked.is_empty() {
+            return;
+        }
+        let restored = self.session.unmasked(masked);
+        self.measure.observe_restore(&restored);
+        for warning in &restored.warnings {
+            tracing::warn!("restore: {warning}");
+        }
+        if restored.text.is_empty() {
+            return;
+        }
+        if self.anthropic {
+            self.emit_anthropic_text(&restored.text, out);
+        } else {
+            self.emit_openai_text(&restored.text, out);
+        }
+    }
+
+    fn emit_openai_text(&mut self, text: &str, out: &mut String) {
+        let delta = if self.started {
+            json!({"content": text})
+        } else {
+            self.started = true;
+            json!({"role": "assistant", "content": text})
+        };
+        out.push_str(&self.openai_chunk(delta, Value::Null));
+    }
+
+    fn emit_anthropic_text(&mut self, text: &str, out: &mut String) {
+        self.ensure_message_start(out);
+        if !self.text_block_open {
+            self.text_block_open = true;
+            out.push_str(&anthropic_text_block_start(0));
+        }
+        out.push_str(&anthropic_text_delta(0, text));
+    }
+
+    fn ensure_message_start(&mut self, out: &mut String) {
+        if !self.anthropic || self.message_started {
+            return;
+        }
+        self.message_started = true;
+        let id = self
+            .meta
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("msg_mask")
+            .to_string();
+        let model = self
+            .meta
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.model)
+            .to_string();
+        out.push_str(&anthropic_stream_start(&id, &model));
+    }
+
+    fn openai_chunk(&self, delta: Value, finish: Value) -> String {
+        let mut chunk = self.meta.clone();
+        chunk.insert("object".to_string(), json!("chat.completion.chunk"));
+        chunk.insert(
+            "choices".to_string(),
+            json!([{"index": 0, "delta": delta, "finish_reason": finish}]),
+        );
+        sse_line(Value::Object(chunk))
+    }
+
+    fn finish(&mut self) -> String {
+        let mut out = String::new();
+        if !self.byte_buf.is_empty() {
+            let tail = std::mem::take(&mut self.byte_buf);
+            let line = String::from_utf8_lossy(&tail)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            self.on_line(&line, &mut out);
+        }
+        out.push_str(&self.flush_pending());
+        if self.anthropic {
+            self.finish_anthropic(&mut out);
+        } else {
+            self.finish_openai(&mut out);
+        }
+        out
+    }
+
+    fn finish_openai(&mut self, out: &mut String) {
+        let mut calls = merged_tool_calls(&self.tool_calls);
+        let has_calls = !calls.is_empty();
+        if !self.started {
+            self.started = true;
+            out.push_str(
+                &self.openai_chunk(json!({"role": "assistant", "content": ""}), Value::Null),
+            );
+        }
+        if has_calls {
+            restore_tool_calls(&mut calls, &mut self.session, &mut self.measure);
+            out.push_str(&self.openai_chunk(json!({"tool_calls": calls}), Value::Null));
+        }
+        let reason = self
+            .finish_reason
+            .clone()
+            .unwrap_or_else(|| if has_calls { "tool_calls" } else { "stop" }.to_string());
+        out.push_str(&self.openai_chunk(json!({}), json!(reason)));
+        out.push_str("data: [DONE]\n\n");
+    }
+
+    fn finish_anthropic(&mut self, out: &mut String) {
+        self.ensure_message_start(out);
+        let mut index = 0usize;
+        if self.text_block_open {
+            self.text_block_open = false;
+            out.push_str(&anthropic_block_stop(0));
+            index = 1;
+        }
+        let calls = merged_tool_calls(&self.tool_calls);
+        let tool_uses: Vec<Value> = calls
+            .iter()
+            .map(|call| restored_tool_use(call, &mut self.session, &mut self.measure))
+            .collect();
+        for call in &tool_uses {
+            out.push_str(&anthropic_tool_block(index, call));
+            index += 1;
+        }
+        let mut stop = finish_reason(self.finish_reason.as_deref());
+        if !tool_uses.is_empty() {
+            stop = "tool_use";
+        }
+        out.push_str(&anthropic_stream_end(
+            stop,
+            json!({"input_tokens": 0, "output_tokens": 0}),
+        ));
+    }
+}
+
+impl Drop for StreamRestorer {
+    fn drop(&mut self) {
+        // Headers were already sent, so the cumulative indicator counters are
+        // the only place where the tail's restore counts can land. This also
+        // runs when the client disconnects mid-stream.
+        record_measure(&self.app, &self.measure);
+    }
+}
+
+fn take_line(buf: &mut Vec<u8>) -> Option<String> {
+    let newline = buf.iter().position(|&b| b == b'\n')?;
+    let line: Vec<u8> = buf.drain(..=newline).collect();
+    Some(
+        String::from_utf8_lossy(&line)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+
+fn merge_tool_deltas(tool_calls: &mut BTreeMap<i64, Value>, calls: &[Value]) {
+    for call in calls {
+        let index = call.get("index").and_then(Value::as_i64).unwrap_or(0);
+        let entry = tool_calls
+            .entry(index)
+            .or_insert_with(|| json!({"id": "", "type": "function", "function": {}}));
+        if let Some(id) = call.get("id").and_then(Value::as_str) {
+            entry["id"] = json!(id);
+        }
+        let Some(function) = call.get("function") else {
+            continue;
+        };
+        if let Some(name) = function.get("name").and_then(Value::as_str) {
+            entry["function"]["name"] = json!(name);
+        }
+        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+            let existing = entry["function"]
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            entry["function"]["arguments"] = json!(format!("{existing}{arguments}"));
+        }
+    }
+}
+
+fn merged_tool_calls(tool_calls: &BTreeMap<i64, Value>) -> Vec<Value> {
+    tool_calls
+        .values()
         .filter(|call| {
             call["function"].get("name").is_some() || call["function"].get("arguments").is_some()
         })
-        .collect();
+        .cloned()
+        .collect()
+}
 
-    Ok(Collected::Chunks(Chunks {
-        meta,
-        text,
-        tool_calls: merged,
-    }))
+/// Restore a stitched OpenAI tool call into an Anthropic `tool_use` block.
+fn restored_tool_use(call: &Value, session: &mut Session, measure: &mut RequestMeasure) -> Value {
+    let function = call.get("function").cloned().unwrap_or(Value::Null);
+    let raw_args = function
+        .get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({"_raw": raw_args}));
+    json!({
+        "id": call.get("id").cloned().unwrap_or_else(|| json!("toolu_mask")),
+        "name": function.get("name").cloned().unwrap_or_else(|| json!("")),
+        "input": restored_strings(&args, session, measure),
+    })
 }
 
 fn sse_line(payload: Value) -> String {
     format!("data: {payload}\n\n")
 }
 
-/// Buffer the upstream SSE stream, restore it whole, emit OpenAI chunks.
+/// Stream one upstream SSE response, restoring text as it arrives.
+///
+/// HTTP status is settled before the body is handed downstream: a non-success
+/// upstream is still a normal error response with its body, and an unreachable
+/// upstream is still a 502. Only a body-read failure after the 200 is reported
+/// by truncating the stream (the status can no longer be rewritten).
 async fn proxy_streaming(
     state: &AppState,
     masked_body: &Value,
     headers: &[(String, String)],
     url: &str,
-    entry: &str,
+    entry: &'static str,
+    measure: RequestMeasure,
 ) -> Response {
-    let mut measure = RequestMeasure::default();
-    let collected = match collect_chat_stream(state, masked_body, headers, url).await {
-        Ok(collected) => collected,
-        Err(response) => return response,
-    };
-    let chunks = match collected {
-        Collected::Chunks(chunks) => chunks,
-        Collected::Error {
-            status,
-            body,
+    let upstream =
+        match send_upstream(state, Method::POST, url, headers, Some(masked_body), None).await {
+            Ok(upstream) => upstream,
+            Err(response) => return response,
+        };
+    let status = upstream.status();
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if !status.is_success() {
+        let bytes = match upstream.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::error!(%error, "cannot read upstream stream");
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "mask_upstream_error",
+                    "cannot read upstream stream",
+                );
+            }
+        };
+        return body_response(
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            bytes,
             content_type,
-        } => return body_response(status, body, content_type),
-    };
-
-    let restored = state.with_session(|session| restore_text(&chunks.text, session, &mut measure));
-    record_measure(state, &measure);
-
-    let mut meta = chunks.meta.clone();
-    meta.insert("object".to_string(), json!("chat.completion.chunk"));
-    let finish_reason = if chunks.tool_calls.is_empty() {
-        "stop"
-    } else {
-        "tool_calls"
-    };
-    let mut delta = Map::new();
-    delta.insert("role".to_string(), json!("assistant"));
-    delta.insert("content".to_string(), json!(restored));
-    if !chunks.tool_calls.is_empty() {
-        delta.insert(
-            "tool_calls".to_string(),
-            Value::Array(chunks.tool_calls.clone()),
         );
     }
-    let mut first = meta.clone();
-    first.insert(
-        "choices".to_string(),
-        json!([{"index": 0, "delta": delta, "finish_reason": Value::Null}]),
-    );
-    let mut last = meta;
-    last.insert(
-        "choices".to_string(),
-        json!([{"index": 0, "delta": {}, "finish_reason": finish_reason}]),
-    );
 
-    let mut body = String::new();
-    body.push_str(&sse_line(Value::Object(first)));
-    body.push_str(&sse_line(Value::Object(last)));
-    body.push_str("data: [DONE]\n\n");
-
-    let mut response = Response::builder()
+    // One session snapshot for the whole stream: the mapping table cannot
+    // change under a response, and a request-scoped session must not be
+    // re-created per chunk.
+    let session = state.with_session(|session| session.clone());
+    let model = masked_body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let upstream: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
+        Box::pin(upstream.bytes_stream());
+    let restorer = StreamRestorer {
+        app: state.clone(),
+        upstream,
+        byte_buf: Vec::new(),
+        pending: String::new(),
+        session,
+        measure,
+        anthropic: entry == ENTRY_ANTHROPIC,
+        model,
+        meta: Map::new(),
+        tool_calls: BTreeMap::new(),
+        finish_reason: None,
+        started: false,
+        message_started: false,
+        text_block_open: false,
+        done: false,
+    };
+    let response_headers = request_headers(&restorer.measure, &state.config, entry);
+    let body = restorer.into_body();
+    let response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
-        .body(Body::from(body))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    response = with_headers(response, &request_headers(&measure, &state.config, entry));
-    response
+    with_headers(response, &response_headers)
 }
 
 // --- server ------------------------------------------------------------------
@@ -1772,4 +2198,82 @@ pub async fn serve(mut config: GatewayConfig) -> anyhow::Result<()> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Collects tracing output so a test can assert a warning was emitted.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Broken arguments must reach the tool byte-for-byte and be reported, not
+    /// silently rewritten into some other JSON value.
+    #[test]
+    fn invalid_tool_arguments_are_kept_verbatim_with_a_warning() {
+        let mut session = Session::new(UserDictionary::new(), false);
+        let mut measure = RequestMeasure::default();
+        let raw = r#"{"who": "⟦人名1⟧""#;
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(log.clone())
+            .finish();
+        let restored = tracing::subscriber::with_default(subscriber, || {
+            restore_arguments_json(raw, &mut session, &mut measure)
+        });
+        assert_eq!(restored, raw);
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("not valid JSON"), "{logged}");
+    }
+
+    /// A panic while the session lock was held used to poison it, and every
+    /// later request then panicked in `with_session`. It must recover.
+    #[test]
+    fn poisoned_session_mutex_still_serves_requests() {
+        crate::install_crypto_provider();
+        let dictionary = UserDictionary::new();
+        let shared = Arc::new(Mutex::new(Session::new(dictionary.clone(), false)));
+        let state = AppState {
+            config: Arc::new(GatewayConfig::default()),
+            http: reqwest::Client::new(),
+            dictionary: Arc::new(RwLock::new(dictionary)),
+            dictionary_watch: Arc::new(Mutex::new(DictionaryWatch::default())),
+            indicators: Arc::new(Indicators::new()),
+            session: Some(shared.clone()),
+            admin_human_token: None,
+            handoff_failures: Arc::new(Mutex::new(HashMap::new())),
+            handoff_consumed: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.lock().unwrap();
+            panic!("simulated panic while the session lock was held");
+        }));
+        assert!(shared.is_poisoned());
+
+        let capacity = state.with_session(|session| session.pseudonyms.len());
+        assert_eq!(capacity, 0);
+    }
 }

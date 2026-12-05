@@ -97,6 +97,93 @@ async fn streaming_request_gets_restored_sse() {
     assert!(!text.contains('⟦'), "{text}");
 }
 
+async fn start_with_dict_kind(kind: MockKind) -> common::Harness {
+    let config = mask::gateway::config::GatewayConfig {
+        dictionary_path: Some(common::dict_file(&[("山田太郎", "person")])),
+        ..common::base_config()
+    };
+    start_with(config, kind).await
+}
+
+fn streamed_json(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect()
+}
+
+async fn assert_split_token_is_restored(kind: MockKind) {
+    let h = start_with_dict_kind(kind).await;
+    let mut body = chat_body("山田太郎さんの件");
+    body["stream"] = json!(true);
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    let restored: String = streamed_json(&text)
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert_eq!(restored, "山田太郎さんの件");
+    assert!(
+        !restored.contains('⟦'),
+        "token leaked to client: {restored}"
+    );
+    let finish = streamed_json(&text)
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+        })
+        .next_back()
+        .map(str::to_string);
+    assert_eq!(finish.as_deref(), Some("stop"), "{text}");
+}
+
+#[tokio::test]
+async fn stream_token_split_after_open_is_restored() {
+    assert_split_token_is_restored(MockKind::SplitAfterOpen).await;
+}
+
+#[tokio::test]
+async fn stream_token_split_inside_is_restored() {
+    assert_split_token_is_restored(MockKind::SplitInside).await;
+}
+
+#[tokio::test]
+async fn stream_token_split_before_close_is_restored() {
+    assert_split_token_is_restored(MockKind::SplitBeforeClose).await;
+}
+
+#[tokio::test]
+async fn first_restored_text_arrives_before_the_upstream_finishes() {
+    let h = start_with_dict_kind(MockKind::SlowStream).await;
+    let mut body = chat_body("山田太郎さんの件");
+    body["stream"] = json!(true);
+    let started = std::time::Instant::now();
+    let mut response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+    let first = tokio::time::timeout(Duration::from_millis(1500), response.chunk())
+        .await
+        .expect("first chunk was withheld until the upstream finished")
+        .expect("stream ended before its first chunk")
+        .unwrap();
+    let first = String::from_utf8_lossy(&first).to_string();
+    assert!(first.contains("山田太郎"), "first chunk: {first}");
+    assert!(!first.contains('⟦'), "first chunk: {first}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "first chunk took {:?}",
+        started.elapsed()
+    );
+    let rest = response.text().await.unwrap();
+    assert!(rest.contains("さん"), "rest: {rest}");
+}
+
 #[tokio::test]
 async fn upstream_error_passes_through() {
     let h = start(MockKind::Echo).await;
@@ -170,9 +257,55 @@ async fn pii_in_unmasked_field_is_blocked_before_sending() {
     let payload: Value = response.json().await.unwrap();
     let error = &payload["error"];
     assert_eq!(error["code"], "mask_leak_blocked");
-    assert_eq!(error["fields"], json!(["user"]));
-    assert_eq!(error["values"], json!(["山田太郎"]));
+    assert_eq!(error["fields"], json!(["key#04f8996d"]));
+    assert!(
+        error.get("values").is_none(),
+        "raw values in response: {error}"
+    );
+    assert_eq!(
+        error["leaks"],
+        json!([{
+            "path": "key#04f8996d",
+            "value_sha256_prefix": "6b0e1c8c",
+        }])
+    );
+    assert!(!payload.to_string().contains("山田太郎"), "{payload}");
     assert!(h.upstream.last().is_none(), "request left the process");
+}
+
+#[tokio::test]
+async fn key_leak_is_hashed_in_the_log_and_the_response() {
+    let h = start_with_dict(&[("山田太郎", "person")]).await;
+    let mut body = chat_body("山田太郎さんの件");
+    body["metadata"] = json!({"山田太郎": "note"});
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 400);
+    let payload: Value = response.json().await.unwrap();
+    let error = &payload["error"];
+    assert_eq!(error["code"], "mask_leak_blocked");
+    // the raw key appears nowhere in the client-visible error
+    assert!(!payload.to_string().contains("山田太郎"), "{payload}");
+    assert!(error.get("values").is_none(), "{error}");
+    assert!(
+        error["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field.as_str().unwrap().ends_with("(key)")),
+        "the key hit must stay visible as a hashed path: {error}"
+    );
+
+    // the log line is rendered from the same structured path; this is the
+    // shape the gate walked (the masked request keeps the unknown key)
+    let values = vec!["山田太郎".to_string()];
+    let leaks =
+        mask::gateway::leakguard::find_leaks(&json!({"metadata": {"山田太郎": "note"}}), &values);
+    assert_eq!(leaks.len(), 1, "{leaks:?}");
+    let line = leaks[0].log_line("v1/chat");
+    assert!(!line.contains("山田太郎"), "{line}");
+    assert!(!line.contains("metadata"), "{line}");
+    assert!(line.contains("key#") && line.contains("(key)"), "{line}");
+    assert!(line.contains("sha256:6b0e1c8c"), "{line}");
 }
 
 #[tokio::test]
@@ -217,9 +350,14 @@ async fn pii_in_forwarded_header_is_blocked() {
     let payload: Value = response.json().await.unwrap();
     assert_eq!(payload["error"]["code"], "mask_leak_blocked");
     let fields = payload["error"]["fields"].as_array().unwrap().clone();
+    // the header name is a key too: hashed, never printed raw
     assert!(
-        fields.contains(&json!("header:x-title")),
+        fields.contains(&json!("header.key#ec4d3f7d")),
         "fields: {fields:?}"
+    );
+    assert!(
+        !payload.to_string().contains("taro@example.com"),
+        "{payload}"
     );
     assert!(h.upstream.last().is_none());
 }
@@ -243,6 +381,82 @@ async fn allowlisted_passthrough_is_leak_gated() {
     assert_eq!(response.status(), 400);
     let payload: Value = response.json().await.unwrap();
     assert_eq!(payload["error"]["code"], "mask_leak_blocked");
+}
+
+#[tokio::test]
+async fn compound_place_name_passes_with_and_without_session_history() {
+    use mask::gateway::config::GatewayConfig;
+    // NER detects 田中 from the honorific on turn one; 田中町 is a place, not a
+    // person, so turn two must pass whether or not the session has history.
+    let config = GatewayConfig {
+        use_ner: true,
+        ..base_config()
+    };
+    let warm = start_with(config.clone(), MockKind::Echo).await;
+    let response = warm
+        .post_json(
+            "/v1/chat/completions",
+            chat_body("田中さんに確認してください。"),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+
+    let review = chat_body("田中町に住む。");
+    let response = warm.post_json("/v1/chat/completions", review.clone()).await;
+    assert_eq!(
+        response.status(),
+        200,
+        "session history turned 田中町 into a leak"
+    );
+    assert!(
+        warm.upstream.sent_raw().contains("田中町"),
+        "the town name must reach the upstream unmasked"
+    );
+
+    // Same body, no history: the verdict must not depend on the session.
+    let fresh = start_with(config, MockKind::Echo).await;
+    let response = fresh.post_json("/v1/chat/completions", review).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(fresh.upstream.sent(), warm.upstream.sent());
+}
+
+#[tokio::test]
+async fn short_value_in_metadata_is_not_a_leak() {
+    let h = start_with_dict(&[("出口", "person")]).await;
+    let mut body = chat_body("よろしくお願いします。");
+    body["metadata"] = json!({"出口": "note"});
+    body["stop"] = json!(["出口"]);
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+    assert!(h.upstream.last().is_some());
+}
+
+#[tokio::test]
+async fn short_value_is_still_blocked_in_body_text() {
+    use mask::gateway::config::GatewayConfig;
+    let config = GatewayConfig {
+        use_ner: true,
+        ..base_config()
+    };
+    let h = start_with(config, MockKind::Echo).await;
+    // 出口 is detected with an honorific (a person)...
+    let response = h
+        .post_json("/v1/chat/completions", chat_body("出口さんに聞く。"))
+        .await;
+    assert_eq!(response.status(), 200);
+    // ...and the everyday word in body text is still a re-mention: fail closed.
+    let response = h
+        .post_json("/v1/chat/completions", chat_body("出口で待っています。"))
+        .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "mask_leak_blocked"
+    );
+    assert!(
+        !h.upstream.sent_raw().contains("出口で待っています"),
+        "the blocked request reached the upstream"
+    );
 }
 
 // --- tool_calls masking ------------------------------------------------------
@@ -283,6 +497,60 @@ async fn tool_call_arguments_are_masked() {
     assert!(got.contains('⟦'), "{got}");
     let parsed: Value = serde_json::from_str(&got).unwrap();
     assert_eq!(parsed["note"], "よろしく");
+}
+
+// --- tool_calls restoration --------------------------------------------------
+
+#[tokio::test]
+async fn tool_call_arguments_are_restored_in_streamed_response() {
+    let h = start_with_dict_kind(MockKind::StreamToolCalls).await;
+    let mut body = chat_body("山田太郎さんの件");
+    body["stream"] = json!(true);
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    let arguments: String = streamed_json(&text)
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .pointer("/choices/0/delta/tool_calls/0/function/arguments")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert!(
+        !arguments.contains('⟦'),
+        "token leaked to client: {arguments}"
+    );
+    let parsed: Value = serde_json::from_str(&arguments).unwrap();
+    assert_eq!(parsed["who"], "山田太郎", "{arguments}");
+    assert_eq!(parsed["note"], "折返し", "{arguments}");
+}
+
+#[tokio::test]
+async fn tool_call_arguments_are_restored_in_non_streamed_response() {
+    let h = start_with_dict_kind(MockKind::Agent).await;
+    let response = h
+        .post_json(
+            "/v1/chat/completions",
+            json!({
+                "model": "gpt",
+                "messages": [{"role": "user", "content": "山田太郎さんの件"}],
+                "tools": [{"type": "function", "function": {"name": "lookup"}}],
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let arguments = body
+        .pointer("/choices/0/message/tool_calls/0/function/arguments")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("no arguments in {body}"));
+    assert!(
+        !arguments.contains('⟦'),
+        "token leaked to client: {arguments}"
+    );
+    let parsed: Value = serde_json::from_str(arguments).unwrap();
+    assert_eq!(parsed["who"], "山田太郎", "{arguments}");
 }
 
 // --- deny-by-default passthrough ---------------------------------------------
@@ -437,4 +705,45 @@ async fn unreachable_upstream_is_a_clean_gateway_error() {
     assert_eq!(response.status(), 502);
     let payload: Value = response.json().await.unwrap();
     assert_eq!(payload["error"]["code"], "mask_upstream_unreachable");
+}
+
+/// Regression for #10: 300 distinct entities overflow the default 256-id pool.
+/// That request fails with `mask_session_full` — nothing reaches the upstream —
+/// and the gateway (and its poisoned-prone session mutex) keeps serving.
+#[tokio::test]
+async fn session_capacity_exhaustion_fails_one_request_and_recovers() {
+    let terms: Vec<(String, &str)> = (0..300)
+        .map(|i| (format!("用語{i:03}"), "person"))
+        .collect();
+    let h = start_with_dict(&terms).await;
+
+    let text = terms
+        .iter()
+        .map(|(term, _)| term.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    let response = h.post_json("/v1/chat/completions", chat_body(&text)).await;
+    assert_eq!(response.status(), 400);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "mask_session_full");
+    assert_eq!(error["error"]["capacity"], 256);
+    let rendered = error.to_string();
+    assert!(
+        !rendered.contains("用語"),
+        "the error must not echo raw values: {rendered}"
+    );
+    assert!(
+        h.upstream.last().is_none(),
+        "a request that could not be fully masked must not be sent upstream"
+    );
+
+    // The process still answers, and an already-bound value keeps its token.
+    let response = h
+        .post_json("/v1/chat/completions", chat_body("用語000"))
+        .await;
+    assert_eq!(response.status(), 200);
+    let sent = h.upstream.sent();
+    let masked = sent["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(masked.contains('⟦'), "{masked}");
+    assert!(!masked.contains("用語000"), "{masked}");
 }

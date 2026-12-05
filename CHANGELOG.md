@@ -2,10 +2,41 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
-## 1.0.0 — unreleased
+## 1.0.0 — 2026-12-02
 
 First public release. The Rust rewrite ships as a single native binary for
 Windows, macOS and Linux.
+
+### Install without a toolchain
+
+- A Debian package, `mask_<version>_<arch>.deb` (`amd64`, `arm64`), built by
+  `packaging/debian/build-deb.sh` and attached to every release:
+  `sudo apt install ./mask_amd64.deb`. It ships the binary, `man mask` and
+  `/usr/share/doc/mask/`, and deliberately ships **no service and no `/etc`
+  configuration** — starting the gateway stays a human's act, done from a
+  terminal the operator token can be printed to, and the config holds the
+  upstream key, so it stays in `~/.config/mask/mask.toml` at mode 600
+- The package's `Depends` is derived, not asserted: `build-deb.sh` reads the
+  versioned symbols the binary imports and declares `libc6 (>= …)` from that, so
+  an older distribution refuses the package instead of installing a binary that
+  cannot start. Releases build it inside `debian:12` for the same reason
+- The `.deb` is reproducible: `dpkg-deb` clamps the payload timestamps to
+  `SOURCE_DATE_EPOCH`, and the build defaults that to the commit's own time, so a
+  released package can be rebuilt byte-for-byte from its tag
+- `curl -fsSL https://mask.branchead.com/install.sh | sh` installs the binary for
+  the current machine after checking it against the release's `SHA256SUMS`, and
+  fails closed when the sums are missing or do not match (`--no-verify` is the
+  deliberate override, and it says so). It writes no config, starts nothing,
+  reads no key; `--uninstall` removes the binary and leaves your config and
+  dictionary alone. The script served from the site is the one in `scripts/`,
+  copied at deploy time, not a second copy
+- Every release publishes `SHA256SUMS` over all its assets, plus stable
+  `mask_amd64.deb` / `mask_arm64.deb` aliases so
+  `/releases/latest/download/…` survives a version bump
+- `scripts/install-test.sh` (run in CI) builds the package, checks its metadata
+  and payload against what the README promises, unpacks it, installs it with
+  `dpkg -i` on a throwaway runner, and drives `install.sh` against a `file://`
+  mirror — including the cases that must fail
 
 ### The gateway stays in a human's hands
 
@@ -46,7 +77,7 @@ Windows, macOS and Linux.
   executable in command position, not as a substring of the line. A checkout
   named `mask` followed by `git status` is repo work, not `mask status`, while
   `~/.local/bin/mask status` and `sh -c "mask serve"` are still refused. The
-  self-test grows to 47 cases and runs in CI
+  self-test grows to 50 cases and runs in CI
 
 ### Dictionary work without a restart
 
@@ -121,6 +152,9 @@ Windows, macOS and Linux.
   charged and an account drained, and the token tells the model which
 - NFKC normalization so full-width and half-width variants fold onto the same
   entity
+- Containment is not unification: `田中` and `田中町` are separate entities with
+  separate tokens, and each token restores to its own raw value (a shorter
+  value is never restored as a longer one, in either detection order)
 - Replacement with opaque, type-tagged tokens (`⟦人名7⟧`) and restoration of the
   response, including fuzzy repair of corrupted tokens
 - Session scopes: `global` (stable pseudonyms across a conversation) and
@@ -132,13 +166,35 @@ Windows, macOS and Linux.
 - Anthropic-compatible entrance (`/v1/messages`), including `tools` /
   `tool_use` / `tool_result` loops and a correct SSE event sequence for
   `stream: true`
+- Streaming restores each text delta as it arrives instead of buffering the
+  upstream to completion. A token split across SSE chunks is held in a tail
+  buffer until complete; EOF flushes it and emits `finish_reason` /
+  `message_stop`
+- `tool_calls[*].function.arguments` are restored on both entrances and on both
+  the streamed and non-streamed paths; the OpenAI-facing string form is parsed,
+  its strings restored and re-serialized, and arguments that are not valid JSON
+  are forwarded byte-for-byte with a warning
 - Deny-by-default routing: only supported endpoints and
   `gateway.passthrough_allowlist` paths are forwarded; everything else is 403
+- A session binds pseudonyms for at most `session.capacity` entities (default
+  256). Going over fails that one request with `mask_session_full` (400) and
+  sends nothing upstream; a poisoned session lock is recovered, not inherited,
+  so the gateway keeps answering
 - Pre-flight leak gate: the whole payload and forwarded headers are walked
   before sending; any real value the session has detected discards the request
   (fail-closed)
+- Leak-gate matching is whole-word: a value inside a longer word is not a
+  re-mention (`田中` in `田中町`, `東京` in `東京都`; titles such as `山田市長`
+  still block), ASCII values must match whole tokens, and a two-character value
+  is judged in request body text only — keys, headers and metadata fields
+  (`model`, `stop`, `metadata`) no longer cause false blocks
+- `POST /admin/leak/false-positive` (operator token, loopback) counts a
+  leak-gate block a human judged wrong; `leak_false_positives` joins the
+  `/status` counters
 - Gateway token authentication on both entrances, constant-time comparison
-- Logs carry field paths and sha256 digests only — never values
+- Leak-gate logs and block responses carry hashed paths (`key#<sha256-prefix>`)
+  and value hash prefixes only — never values or raw object keys; the raw-value
+  opt-in is the local `mask check --explain`
 
 ### Reliability indicators
 
@@ -160,6 +216,11 @@ Windows, macOS and Linux.
 
 - `mask check` (detection dry run, no network), `mask chat` (one round trip
   through a running gateway), `mask status`, `mask serve`
+- `mask session` shows what the running gateway has masked: each token, its
+  occurrence count and a sha256 prefix of the value (`--values` prints the raw
+  values to local stdout only). It reads `GET /admin/session`, behind the same
+  loopback and operator-token gates as export/import; `--json` is the same
+  snapshot for `jq`, and the pool left is the one a full session fails against
 - Install docs say out loud that `cargo build` leaves the binary in `target/`,
   and that `cargo install --path . --root "$HOME/.local"` is what makes
   `mask …` work. A first-run table maps every message this tool can print —
@@ -169,10 +230,10 @@ Windows, macOS and Linux.
 
 ### Website
 
-- The landing page is one short page now: what mask does, the three setup steps,
-  what is guaranteed, and what is not. No JavaScript, no CDN, no embedded
-  webfont; the CSP no longer allows scripts at all (`default-src 'none'`, no
-  `script-src`)
+- `site/index.html`: static, single file, no external requests. The landing page
+  is one short page now: what mask does, the three setup steps, what is
+  guaranteed, and what is not. No JavaScript, no CDN, no embedded webfont; the
+  CSP no longer allows scripts at all (`default-src 'none'`, no `script-src`)
 - The live `/status` widget is gone from the published page. A page served over
   https cannot read `http://127.0.0.1` anyway, and the numbers are one command
   away in `mask status` (the `X-Mask-*` headers stay as they were)
@@ -183,26 +244,21 @@ Windows, macOS and Linux.
   number it is; the address is the Imperial Palace's public location
   (`東京都千代田区千代田1-1`), and the figure caption says so
 - The footer ends with a `branchead.com` credit line
-
-### Tests
-
-- 135 tests across eight integration binaries, including a canary suite
-  asserting that no known PII appears in any byte a mock upstream received
-- The CLI is tested against a live gateway too: `mask status`, `mask status
-  --json`, `mask chat` round trip, and the `--no-color` contract
-
-### Website
-
-- `site/index.html`: static, single file, no external requests
 - Published at <https://mask.branchead.com/> as an assets-only Cloudflare Worker
   on its own subdomain (`wrangler.jsonc`); the site moved off the
   `branchead.com/mask/` path route, so internal links, canonical and OGP URLs are
   root-relative or on the new host
 
+### Tests
+
+- 252 tests across the unit suite and 14 integration binaries, including a
+  canary suite asserting that no known PII appears in any byte a mock upstream
+  received
+- The CLI is tested against a live gateway too: `mask status`, `mask status
+  --json`, `mask session`, `mask chat` round trip, and the `--no-color` contract
+
 ### Known limitations
 
-- `stream: true` buffers the upstream response before restoring it (accurate,
-  not incremental)
 - Built-in name detection is lexicon-based: unfamiliar names and rare
   orthographies need a `dictionary.tsv` entry
 - Unsupported Anthropic content blocks (images, thinking) are dropped

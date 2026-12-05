@@ -26,6 +26,8 @@ LLMクライアント <──(実名に復元)── mask gateway <──(疑似
 - **信頼性インジケータ**: リクエスト毎の `X-Mask-*` ヘッダ、`/status` スナップショット、
   `mask status` パネル — 「守れている」ことを見える化 (数値のみ、実値なし)
 
+**branchead** シリーズの一員です — シリーズの認証ポリシー: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
+
 English README: [README.md](README.md) ／ 公式サイト: **https://mask.branchead.com/** ／
 質問・利用相談: **[Discussions](https://github.com/yf-1229/mask/discussions)**
 
@@ -38,7 +40,7 @@ English README: [README.md](README.md) ／ 公式サイト: **https://mask.branc
 |---|---|---|
 | プロキシ (OpenAI互換) | OpenAI 系ハーネス/エージェント | `base URL = http://127.0.0.1:8080/v1` |
 | プロキシ (Anthropic互換) | Claude Code など | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`、`ANTHROPIC_API_KEY=<gateway.token>` |
-| シェル (CLI) | 人間 | `mask chat` / `mask check` / `mask audit` / `mask status` / `mask dict` / `mask serve` |
+| シェル (CLI) | 人間 | `mask chat` / `mask check` / `mask audit` / `mask status` / `mask session` / `mask dict` / `mask serve` |
 
 ### Anthropic 互換入口 (`/v1/messages`)
 
@@ -50,8 +52,10 @@ English README: [README.md](README.md) ／ 公式サイト: **https://mask.branc
 - `tools` / `tool_use` / `tool_result` を含むエージェントループを翻訳。
   ツール引数はローカル実行のため**復元して**返します。ツール結果は
   次のターンで他の入力と同様にマスクされます
-- `stream: true` は上流をバッファして復元し、正しい Anthropic SSE
-  イベント列として返します (正確だが逐次ではない。逐次復元は未実装)
+- `stream: true` は上流のテキスト差分を到着ごとに復元し、Anthropic SSE
+  イベント列を逐次返します。チャンク境界で分かれたトークンは次チャンクで
+  完成するまで保持し、上流終了時に残りをフラッシュしてから `message_stop`
+  (OpenAI 経路は `finish_reason`) で閉じます
 - 認証は `Authorization: Bearer` と `x-api-key` の両スロットで受け付けます
 
 ### シェル入口 (`mask` コマンド)
@@ -62,6 +66,8 @@ mask check "090-1234-5678 です"       # 事前確認: 何がマスクされる
 mask audit notes.md                   # 文書をまとめて点検 (取りこぼし候補を行番号で)
 mask status                           # 信頼性インジケータパネル
 mask status --json                    # /status の生スナップショット
+mask session                          # このセッションで何をマスクしたか (既定はハッシュ)
+mask session --values                 # …実値つき (ローカル stdout のみ)
 mask dict add 山田太郎                 # 用語を登録 (稼働中のゲートウェイが即座に拾う)
 mask dict list                        # 登録済みの用語 (用語<TAB>タイプ)
 mask dict check                       # ファイル検証 (件数と行番号のみ)
@@ -69,7 +75,10 @@ mask serve                            # ゲートウェイ起動
 ```
 
 - `check` は検出のドライラン。stdout にマスク済みテキスト、stderr に
-  インジケータ (検出数・タイプ)。パイプで繋げます
+  インジケータ (検出数・タイプ)。パイプで繋げます。`check --explain` は
+  検出した実値を stderr に追加します (ローカル限定のオプトイン)。ゲートウェイの
+  遮断応答と WARN ログは常に `key#<sha256先頭8>` のパスと値のハッシュ接頭辞のみで、
+  生値も生キーも出しません
 - `chat` は稼働中のゲートウェイに繋ぎ、応答本文を stdout へ。
   `X-Mask-*` ヘッダから信頼性フッタも表示
 - `audit` は同じ検出器をファイル全体 (または stdin) に通し、マスク済み本文を
@@ -84,6 +93,25 @@ mask serve                            # ゲートウェイ起動
   ありません**。
   `dict check` は読み飛ばされた行を番号だけで報告するので、タイプミスが
   再現率の静かな低下にならず、その場で失敗します
+- `session` は「このセッションで何がマスクされたか」をゲートウェイの生きた
+  対応表から答えます。読むのは `GET /admin/session` で、export/import と同じ
+  オペレータトークンと loopback クライアントだけを受け付けます (`/status` は
+  従来どおり数値のみ)。実値は既定では sha256 接頭辞で、`--values` を明示した
+  ときだけ stdout に出ます (ログと `/status` には出ません)。長いセルは
+  `--full` まで切り詰め、`--json` は同じ内容を `jq` 向けに出します。
+  `--admin-token` はゲートウェイの端末に表示されたトークンです:
+
+  ```
+  $ mask session --admin-token "<ゲートウェイ端末のトークン>"
+  mask session — global  (2 entities, 3 occurrences · id pool 254/256 left)
+    kind    token        occurrences  value
+    person  ⟦人名17⟧   2            sha256:1a2b3c4d
+    phone   ⟦電話201⟧  1            sha256:9f8e7d6c
+  ```
+
+  JSON の `remaining` / `capacity` (表の "id pool … left") は `SessionFull` が
+  失敗するのと同じプールなので、mask#10 のトークン枯渇をリクエストが拒否される
+  前に確認できます
 - API キー Spoofing の心配なし: CLI は `gateway.token` を Bearer に使うだけ
 
 ## 信頼性インジケータ
@@ -136,9 +164,12 @@ mask serve                            # ゲートウェイ起動
    `gateway.passthrough_allowlist` に列挙したパスのみ。他は 403 で拒否
    (embeddings 等の未対応スキーマに PII が流れることを構造的に防ぐ)。
 3. **送信前リークゲート** — 送信直前にペイロード全体 (キー含む) と転送ヘッダを
-   ウォークし、セッションが一度でも検出した実値 (NFKC 正規化、部分一致) が
+   ウォークし、セッションが一度でも検出した実値 (NFKC 正規化、語単位一致) が
    残っていればリクエストを破棄 (fail-closed)。マスク漏れ・未知のフィールド・
    検出取りこぼしの再出現すべて、同じ失敗 (送信されない) に収束する。
+   一致は語単位なので、より長い語の一部は再言及とみなさない (`田中町` の
+   `田中`)。2 文字の値は本文 (`content`、`prompt` など) でのみ判定し、キー・
+   ヘッダ・`model`/`stop` などのメタデータでは判定しない。
 4. **ゲートウェイトークン** — `gateway.token` を設定すれば、クライアントは
    それを API キーとして送る必要がある。LAN 公開時の保護。照合は定数時間比較。
 5. **カナリアテスト** — モック上流が受け取った全バイトに既知 PII が含まれない
@@ -148,7 +179,9 @@ mask serve                            # ゲートウェイ起動
 保証されること: セッションが検出した値は、どのフィールド・パス・ヘッダ経由でも
 外部に出ない。保証できないこと: 一度も検出されていない値 (未知の未知)。
 これは検出層の担当で、カナリアコーパスが回帰ゲートになる。
-ログには実値を書かない (フィールドパスと sha256 のみ)。
+ログとリーク遮断応答には実値を書かない (オブジェクトキーは `key#<sha256先頭8>`、
+各リークは値のハッシュ接頭辞)。実値を見られるのはローカルで明示的に選んだ
+`mask check --explain` だけです。
 
 ## 稼働中のゲートウェイを AI エージェントから守る
 
@@ -257,15 +290,81 @@ Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した
 
 ## セットアップ
 
-ビルド済みバイナリをリリースに添付しています (Linux x86_64/aarch64、
-macOS x86_64/aarch64、Windows x86_64)。自分でビルドするのも 1 コマンドです:
+入り口は4つ。上の2つはツールチェーン不要です。
+
+### Debian / Ubuntu — ファイル1つ
+
+```sh
+curl -fsSLO https://github.com/yf-1229/mask/releases/latest/download/mask_amd64.deb
+sudo apt install ./mask_amd64.deb
+```
+
+`dpkg -i` ではなく `apt install ./…`。依存は `libc6` と CA 証明書 (rustls は
+システムのルート証明書を読む) だけなので apt が解決します。
+ARM は `mask_arm64.deb`。apt が記録するのはバージョン付きの名前
+(`mask_1.0.0_amd64.deb`) なので、`apt show mask` / `apt remove mask` はそのまま使えます。
+
+パッケージが入れるのはバイナリ、`man mask`、`/usr/share/doc/mask/` の文書だけです。
+**サービスも `/etc` の設定も入れません。** ゲートウェイの起動は人間の操作で、
+オペレータトークンは起動した端末に出るためです。設定は上流の API キーを持つので、
+エージェントが動くチェックアウトの外、`~/.config/mask/mask.toml` (mode 600) に
+置きます。
+
+glibc の下限は、バイナリが実際に要求するシンボルから `Depends` に入ります
+(現行ビルドなら `libc6 (>= 2.34)`)。古いディストリでは、起動できないバイナリが
+入ってしまうのではなく、apt がパッケージ自体を断ります。
+
+### Linux / macOS — 1行
+
+```sh
+curl -fsSL https://mask.branchead.com/install.sh | sh
+```
+
+このマシン用のビルドを選び、リリースの `SHA256SUMS` と照合してから `~/.local/bin`
+に入れます (root なら `/usr/local/bin`、`--prefix DIR` も可)。設定は書かず、何も
+起動せず、キーも読みません。再実行がアップグレード、`--uninstall` はバイナリだけ
+消して設定と辞書は残します。
+
+先に中身を読みたい場合、バージョンを固定したい場合:
+
+```sh
+curl -fsSL https://mask.branchead.com/install.sh -o install.sh && less install.sh
+sh install.sh --dry-run
+curl -fsSL https://mask.branchead.com/install.sh | sh -s -- --version 1.0.0
+```
+
+リリースの全アセットは 1 つの `SHA256SUMS` で覆われているので、手で落とした
+パッケージも同じように検算できます:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+Windows x86_64 と素の `mask-<target>` も同じリリースに添付しています。
+
+### Rust — `cargo install`
+
+```sh
+cargo install mask-gateway   # -> ~/.cargo/bin/mask
+mask --version
+```
+
+crates.io の `mask` は別プロジェクトなのでパッケージ名は `mask-gateway` です。
+入るバイナリは `mask` のままです。必要なのは
+[Rust ツールチェーン](https://rustup.rs) (1.82+) だけ。
+
+### ソースから
 
 ```sh
 git clone https://github.com/yf-1229/mask.git && cd mask
 cargo build --release          # target/release/mask(.exe)
-cp mask.toml.example mask.toml
-# mask.toml を編集: upstream.base_url / upstream.api_key
-./target/release/mask serve
+
+# 設定は上流キーを持つのでチェックアウトの外へ (エージェントはそこで動く)
+mkdir -p ~/.config/mask
+cp mask.toml.example ~/.config/mask/mask.toml
+chmod 600 ~/.config/mask/mask.toml
+$EDITOR ~/.config/mask/mask.toml   # upstream.base_url / upstream.api_key
+./target/release/mask serve        # 自分のターミナルで
 ```
 
 必要なのは [Rust ツールチェーン](https://rustup.rs) (1.82+) だけ。TLS は rustls、
@@ -306,6 +405,11 @@ mask --version
 | `error: no prompt given` / `error: no text given (pass it as an argument or pipe via stdin)` | 引数も標準入力も空。端末からは標準入力を読まないので、引数なしだとこの形で返る | 引用符で囲んで引数に渡す: `mask chat "…"`、`mask check "…"` |
 | `error: unknown type "…"; expected one of person, org, …` | `mask dict add --type` に実体種別でない名前を渡した | `person` / `org` / `location` / `address` / `phone` / `email` / `account` / `card` のいずれか |
 | `error: dictionary … not found (nothing registered yet)` | `mask dict list` / `check` の対象ファイルがまだ存在しない | 最初の 1 語を `mask dict add "…"` で登録する、または `--file <path>` で場所を指定する |
+| `download failed: https://…` / `cannot fetch … — refusing to install an unverified binary` | リリースのアセットが届かない。リリースホストへの通信、間に入るプロキシ、そのタグにアセットが無い、のいずれか | `https` で再実行する。ダウンローダーを使わないなら `cargo install mask-gateway` か `.deb` |
+| `checksum mismatch for mask-… — expected …, got …; nothing was installed` | 届いたものがリリースの `SHA256SUMS` と違う。途中で切れた通信、または別のものを返すミラー | もう一度ダウンロードする。`--no-verify` で通さない — 繰り返すなら `.deb` かソースビルド |
+| `neither curl nor wget is installed` / `no SHA-256 tool (sha256sum, shasum or openssl) — pass --no-verify to skip the check` | ダウンローダーもハッシュ工具も入っていない最小構成のイメージ | 導入する (`apt install curl coreutils`)、または Debian/Ubuntu なら `.deb` |
+| `no prebuilt binary for Linux/riscv64 — build from source: cargo install --path . (or use the .deb)` | リリースは x86_64 と aarch64 のみ | `cargo install mask-gateway`、またはチェックアウト元でソースビルド |
+| `… is not writable — use --prefix DIR you own, or sudo for --system` | 入れようとした前綴ディレクトリが他ユーザーのもの | `sh install.sh --prefix "$HOME/.local"`、または `sudo sh install.sh --system` |
 
 ## 設定 (mask.toml)
 
@@ -326,6 +430,8 @@ dictionary = "dictionary.tsv" # 追加辞書 (TSV: 用語<TAB>タイプ)
 [session]
 scope = "global"            # "global": 会話を通じて疑似名を安定させる
                             # "request": リクエストごとに新しいテーブル
+capacity = 256              # 1セッションが割り当てられる実体数。超過した
+                            # リクエストだけが mask_session_full (400) で失敗する
 
 [gateway]
 token = ""                   # クライアントに配るトークン (空なら認証なし=localhost限定)
@@ -360,9 +466,6 @@ status_public = false        # /status インジケータの公開 (数字のみ
 
 ## 現在の制限
 
-- `stream: true` は動作するが、upstream のストリームを全件バッファしてから
-  復元済みで返す (OpenAI互換は 1 チャンク、Anthropic互換は正しいイベント列)。
-  正確だが逐次ではない。逐次復元は Phase B。
 - Anthropic互換入口はテキスト・ツール系ブロックを翻訳。画像・thinking 等の
   未対応ブロックは破棄します (デフォルト拒否)。
 - allowlist に追加したパスはマスクされずそのまま通る (リークゲートは効く)。
@@ -378,7 +481,7 @@ status_public = false        # /status インジケータの公開 (数字のみ
 ## テスト
 
 ```sh
-cargo test          # 195 テスト
+cargo test          # 252 テスト
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```

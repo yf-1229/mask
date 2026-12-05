@@ -177,7 +177,11 @@ async fn messages_leak_gate_is_wrapped_in_an_anthropic_error() {
     let payload: Value = response.json().await.unwrap();
     assert_eq!(payload["type"], "error");
     assert_eq!(payload["error"]["mask_code"], "mask_leak_blocked");
-    assert_eq!(payload["error"]["mask_values"], json!(["山田太郎"]));
+    assert!(payload["error"].get("mask_values").is_none(), "{payload}");
+    let leaks = payload["error"]["mask_leaks"].as_array().unwrap();
+    assert_eq!(leaks.len(), 1, "{payload}");
+    assert_eq!(leaks[0]["value_sha256_prefix"], json!("6b0e1c8c"));
+    assert!(!payload.to_string().contains("山田太郎"), "{payload}");
     assert!(h.upstream.last().is_none(), "request left the process");
 }
 
@@ -212,6 +216,41 @@ async fn messages_stream_emits_the_anthropic_event_sequence() {
         .as_str()
         .unwrap()
         .contains("山田太郎"));
+}
+
+#[tokio::test]
+async fn messages_stream_restores_a_token_split_across_chunks() {
+    let config = GatewayConfig {
+        dictionary_path: Some(common::dict_file(&[("山田太郎", "person")])),
+        ..base_config()
+    };
+    let h = start_with(config, MockKind::SplitInside).await;
+    let mut body = messages_body("山田太郎さん");
+    body["stream"] = json!(true);
+    let response = h.post_json("/v1/messages", body).await;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("山田太郎"), "{text}");
+    assert!(!text.contains('⟦'), "{text}");
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect();
+    let delta = events
+        .iter()
+        .find(|value| value["type"] == "content_block_delta")
+        .expect("content_block_delta");
+    assert!(delta["delta"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("山田太郎"));
+    let stop = events
+        .iter()
+        .find(|value| value["type"] == "message_delta")
+        .expect("message_delta");
+    assert_eq!(stop["delta"]["stop_reason"], "end_turn");
+    assert!(text.contains("event: message_stop"), "{text}");
 }
 
 #[tokio::test]

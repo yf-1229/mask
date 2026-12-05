@@ -27,13 +27,37 @@ Only the latest release is supported; fixes land on `main` and ship in the next
 tag. Prebuilt binaries for Windows, macOS and Linux are built from that same tag
 in CI, so what you run is what was tested.
 
+## Verifying a download
+
+The release pipeline publishes one `SHA256SUMS` covering every asset it uploads,
+and both front doors check against it:
+
+- `scripts/install.sh` downloads `mask-<target>` and refuses to install when the
+  sums are missing or do not match. `--no-verify` is the deliberate override, and
+  it says out loud that nothing was checked
+- the `.deb` is packaged from that same file, with no strip or relink step in
+  between — the packaging test asserts the unpacked payload is byte-identical to
+  the binary it was given. Its `Depends` is read from the glibc symbols that
+  binary imports, so an old distribution refuses the package instead of
+  installing a binary that cannot start. A package downloaded by hand can be
+  checked with `sha256sum -c SHA256SUMS --ignore-missing`
+
+What neither can protect you from is the install script itself: `curl … | sh`
+trusts the first response. Read it (it is a few hundred lines of POSIX `sh`), run
+`sh install.sh --dry-run` first, or install the `.deb` and let `apt` record what
+changed.
+
 ## What mask guarantees
 
 For a value the session has **detected**:
 
 - it does not leave the machine through any field, path or header of a
   forwarded request — the pre-flight leak gate discards the request instead
-  (fail-closed)
+  (fail-closed). Matching is whole-word: a value inside a longer word is not a
+  re-mention (`田中` in `田中町`), and a two-character value is judged in
+  request body text only, never in keys, headers or metadata fields (the
+  precision trade from issue #15; false blocks are counted manually as
+  `leak_false_positives`)
 - it is not written to logs (field paths and sha256 digests only)
 - it is not present in the mapping table's transport: handoff envelopes are
   ciphertext (argon2id + XSalsa20-Poly1305), expire, lock after repeated wrong
@@ -46,7 +70,10 @@ For a value the session has **detected**:
   Without a terminal there is no token, so the admin channel is closed rather
   than open. (A client of the proxy can still resolve *individual* pseudonyms by
   sending them back — that is what restoration is for; what the gate protects is
-  the bulk table, which is the difference between one value and every value)
+  the bulk table, which is the difference between one value and every value).
+  `POST /admin/leak/false-positive` uses the same admin gate: it increments the
+  `leak_false_positives` counter after a human judged a block wrong, so the
+  gate's precision is measurable instead of argued about
 
 These are enforced structurally and covered by tests, including a canary suite
 that asserts no known PII appears in any byte a mock upstream received.
@@ -118,7 +145,7 @@ machine, or a provider that misuses what it receives.
   loopback; comparison is constant-time
 - Keep `leak_gate = "block"` (the default). `"warn"` logs and sends
 - Keep `admin_allow_remote = false` unless you genuinely need remote handoff
-- Keep `status_public = false` unless you want the website widget to read
+- Keep `status_public = false` unless you want a dashboard or script to read
   `/status`; the snapshot contains numbers only, but it is still posture
   information
 - Keep `handoff_ttl_seconds` short and share passphrases over a different channel
