@@ -4,8 +4,11 @@
 //!     defaults < mask.toml < MASK_* environment variables < CLI flags
 //!
 //! Which file is read (first match wins):
-//!     --config <path> > $MASK_CONFIG > $XDG_CONFIG_HOME/mask/mask.toml
-//!     (~/.config/mask/mask.toml) > ./mask.toml
+//!
+//! - `--config <path>`
+//! - `$MASK_CONFIG`
+//! - `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default)
+//! - `./mask.toml`
 //!
 //! The operator's config directory outranks the working directory on purpose:
 //! a checkout is somewhere an AI agent writes, and the upstream key should not

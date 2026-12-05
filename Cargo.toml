@@ -14,6 +14,22 @@ repository = "https://github.com/yf-1229/mask"
 homepage = "https://mask.branchead.com/"
 keywords = ["pii", "privacy", "llm", "gateway", "pseudonymization"]
 categories = ["command-line-utilities", "web-programming::http-server"]
+# The crate people install is the code. The website, the release tooling and the
+# agent-harness settings stay in the repository: none of them is what `cargo
+# install` builds, and `tests/design_tokens.rs` is excluded with `site/` because
+# reading that directory is the one thing it does.
+exclude = [
+  ".claude/",
+  ".github/",
+  ".vibe/",
+  "docs/",
+  "packaging/",
+  "paseo.json",
+  "scripts/",
+  "site/",
+  "tests/design_tokens.rs",
+  "wrangler.jsonc",
+]
 
 [lib]
 name = "mask"

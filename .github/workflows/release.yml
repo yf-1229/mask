@@ -245,6 +245,18 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Tag and manifest agree
+        # The .deb takes its version from the tag, the crate from Cargo.toml. If
+        # they drift, one release carries two versions — and a registry version
+        # cannot be taken back.
+        run: |
+          set -euo pipefail
+          manifest=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ "${manifest}" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::Cargo.toml says ${manifest}, tag says ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
       - name: Preflight
         # Packages and builds the crate the way the registry will, so a missing
         # file or a broken manifest fails here, before anything is uploaded.

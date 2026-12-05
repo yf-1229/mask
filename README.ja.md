@@ -1,8 +1,8 @@
 # mask — LLM API の前に置く PII 匿名化ゲートウェイ
 
 [![CI](https://github.com/yf-1229/mask/actions/workflows/ci.yml/badge.svg)](https://github.com/yf-1229/mask/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](LICENSE)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-35d0ba.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/LICENSE)
+[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
 [![Windows · macOS · Linux](https://img.shields.io/badge/native-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-35d0ba.svg)](#セットアップ)
 
 **実名は、LLMに渡らない。mask が帰り道も保証する。**
@@ -28,7 +28,7 @@ LLMクライアント <──(実名に復元)── mask gateway <──(疑似
 
 **branchead** シリーズの一員です — シリーズの認証ポリシー: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
 
-English README: [README.md](README.md) ／ 公式サイト: **https://mask.branchead.com/** ／
+English README: [README.md](https://github.com/yf-1229/mask/blob/main/README.md) ／ 公式サイト: **https://mask.branchead.com/** ／
 質問・利用相談: **[Discussions](https://github.com/yf-1229/mask/discussions)**
 
 ## 三つの入口、一つの保証
@@ -527,9 +527,9 @@ npx wrangler deploy
 
 ## セキュリティ
 
-脅威モデルと脆弱性の報告方法は [SECURITY.md](SECURITY.md) を参照してください。
+脅威モデルと脆弱性の報告方法は [SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md) を参照してください。
 セキュリティ報告は公開 issue に書かないでください。
 
 ## ライセンス
 
-[MIT](LICENSE) © 2026 Yuta Fujiwara
+[MIT](https://github.com/yf-1229/mask/blob/main/LICENSE) © 2026 Yuta Fujiwara

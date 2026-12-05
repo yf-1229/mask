@@ -2,6 +2,24 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
+## 1.0.1 — 2026-12-05
+
+The crate is on crates.io: `cargo install mask-gateway` installs a `mask`
+executable. crates.io's `mask` belongs to another project, so the package
+carries the suffix; nothing about the tool's behaviour changed in this release.
+
+- The published crate is the code: the website, the release tooling and the
+  agent-harness settings are excluded from the tarball, so the crate page lists
+  what `cargo install` actually builds rather than a copy of the repository
+- The README's links are absolute, so the license, the security policy and the
+  Japanese README resolve on crates.io too — crates.io resolves a relative link
+  against the crate's own directory and answers 404
+- Two rustdoc warnings are gone (`--config <path>` in the gateway config docs, a
+  `stoplist.txt` intra-doc link), so docs.rs builds without noise
+- The release refuses to publish when the tag and `Cargo.toml` disagree: the
+  `.deb` is named from the tag, the crate from the manifest, and a crates.io
+  version cannot be taken back
+
 ## 1.0.0 — 2026-12-02
 
 First public release. The Rust rewrite ships as a single native binary for

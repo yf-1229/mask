@@ -15,7 +15,7 @@
 //!    the span ends in a place/derivative suffix (`田中町`, `根本的`),
 //! 3. a structured name field precedes it on the same line (`氏名: 田中`),
 //! 4. for unambiguous surnames only, a particle follows (`山田が`, `佐藤は`);
-//!    for [`stoplist.txt`] entries a bare particle is exactly the ambiguous
+//!    for `stoplist.txt` entries a bare particle is exactly the ambiguous
 //!    case (`出口は混んでいる`, `大川の水`), so it is not accepted.
 //!
 //! Span extension still stops at honorifics, titles and particles, so
