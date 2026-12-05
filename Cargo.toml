@@ -3,7 +3,7 @@
 # suffix while the binary and library stay `mask`. `cargo install mask-gateway`
 # therefore still installs a `mask` executable, and `mask --version` is unchanged.
 name = "mask-gateway"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.82"
 description = "PII pseudonymization gateway for local/cloud LLMs — real names never reach the model"
