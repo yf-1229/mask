@@ -26,7 +26,8 @@ LLMクライアント <──(実名に復元)── mask gateway <──(疑似
 - **信頼性インジケータ**: リクエスト毎の `X-Mask-*` ヘッダ、`/status` スナップショット、
   `mask status` パネル — 「守れている」ことを見える化 (数値のみ、実値なし)
 
-English README: [README.md](README.md) ／ 公式サイト: **https://mask.branchead.com/**
+English README: [README.md](README.md) ／ 公式サイト: **https://mask.branchead.com/** ／
+質問・利用相談: **[Discussions](https://github.com/yf-1229/mask/discussions)**
 
 ## 三つの入口、一つの保証
 
@@ -290,7 +291,7 @@ mask --version
 | Claude Code (Anthropic互換) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`、`ANTHROPIC_API_KEY=gateway.token` |
 | シェル | `mask chat` / `mask check` / `mask status` |
 
-## 最初のつまずきどころ (実際に起きる 4 つ)
+## 最初のつまずきどころ (実際に起きること)
 
 どれも「壊れた」のではなく理由が返ります。メッセージと対処の対応表です。
 
@@ -300,6 +301,11 @@ mask --version
 | `mask status` → `gateway … unreachable` | ゲートウェイが起動していない | `mask serve` を実行 (自分のターミナルで) |
 | `mask serve` → `refusing to start the gateway: this shell belongs to an AI agent` | AI エージェントのシェル内 (`VIBE_SESSION` / `CLAUDECODE` 等) — 上の節のガード | 通常のターミナルから起動する。意思があるなら `--allow-agent-host` |
 | `admin channel closed — no operator terminal` | `mask serve` に tty が無く、オペレータトークンが発行されていない (`/admin/*` は拒否) | 対話ターミナルから `mask serve`、または `gateway.admin_require_human = false` |
+| `mask chat` / `mask status` → `error: gateway at http://127.0.0.1:8080 unreachable (…)` | そのアドレスで誰も待っていない。起動していないか、`server.port` が違う | `mask serve` で起動する。別ポートなら `mask status --url http://127.0.0.1:<port>` で合わせる |
+| `error: gateway returned 401: gateway token required (send it as the API key)` | ゲートウェイは `gateway.token` を持っているが、クライアントが別の値を送った | ゲートウェイと同じ値を送る (`mask.toml` の `gateway.token`) |
+| `error: no prompt given` / `error: no text given (pass it as an argument or pipe via stdin)` | 引数も標準入力も空。端末からは標準入力を読まないので、引数なしだとこの形で返る | 引用符で囲んで引数に渡す: `mask chat "…"`、`mask check "…"` |
+| `error: unknown type "…"; expected one of person, org, …` | `mask dict add --type` に実体種別でない名前を渡した | `person` / `org` / `location` / `address` / `phone` / `email` / `account` / `card` のいずれか |
+| `error: dictionary … not found (nothing registered yet)` | `mask dict list` / `check` の対象ファイルがまだ存在しない | 最初の 1 語を `mask dict add "…"` で登録する、または `--file <path>` で場所を指定する |
 
 ## 設定 (mask.toml)
 

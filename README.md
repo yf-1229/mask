@@ -30,6 +30,9 @@ LLM client <──(restored)── mask gateway <──(pseudonyms)────�
 
 Website: **https://mask.branchead.com/** (static, single file, zero external requests)
 
+Japanese README: **[README.ja.md](README.ja.md)** ／ Questions and usage help:
+**[Discussions](https://github.com/yf-1229/mask/discussions)**
+
 ## Three entrances, one guarantee
 
 Every entrance passes through the same masking layer, leak gate and indicators.
@@ -311,7 +314,7 @@ shell profile.
 | Claude Code (Anthropic-compatible) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_API_KEY=gateway.token` |
 | Shell | `mask chat` / `mask check` / `mask status` |
 
-## First run — the four things that actually go wrong
+## First run — what actually goes wrong
 
 Every message here names the fix, so a refusal never looks like a broken build.
 
@@ -321,6 +324,11 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `mask status` → `gateway … unreachable` | nothing is serving | run `mask serve` (in your own terminal) |
 | `mask serve` → `refusing to start the gateway: this shell belongs to an AI agent` | you are inside an agent's shell (`VIBE_SESSION`, `CLAUDECODE`, …) — the guard from the section above | start it from a normal terminal, or pass `--allow-agent-host` deliberately |
 | `admin channel closed — no operator terminal` | `mask serve` had no tty, so no operator token was minted; `/admin/*` is refused | run `mask serve` from an interactive terminal, or set `gateway.admin_require_human = false` |
+| `mask chat` / `mask status` → `error: gateway at http://127.0.0.1:8080 unreachable (…)` | nothing answers on that address: the gateway is not running, or it listens on a different `server.port` | start it with `mask serve`, or point the CLI at the right port: `mask status --url http://127.0.0.1:<port>` |
+| `error: gateway returned 401: gateway token required (send it as the API key)` | the gateway has `gateway.token` set and the client sent something else | send the same value the gateway holds: `gateway.token` from `mask.toml` |
+| `error: no prompt given` / `error: no text given (pass it as an argument or pipe via stdin)` | neither route carried text: no argument, and stdin was a terminal (never read) or an empty pipe | quote the text as an argument: `mask chat "…"`, `mask check "…"` |
+| `error: unknown type "…"; expected one of person, org, …` | `mask dict add --type` was given a name that is not an entity type | use one of `person`, `org`, `location`, `address`, `phone`, `email`, `account`, `card` |
+| `error: dictionary … not found (nothing registered yet)` | `mask dict list` / `check` pointed at a file that does not exist yet | register the first term with `mask dict add "…"`, or pass `--file <path>` |
 
 ## Configuration (`mask.toml`)
 
