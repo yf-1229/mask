@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/yf-1229/mask/security/advisories/new
     about: Report privately. Do not open a public issue for a security problem.
   - name: Question or usage help
-    url: https://github.com/yf-1229/mask/blob/main/README.md
-    about: Setup, configuration and the three entrances are documented in the README.
+    url: https://github.com/yf-1229/mask/discussions
+    about: Setup, configuration and the three entrances are answered in Discussions. Ask there instead of opening an issue.
