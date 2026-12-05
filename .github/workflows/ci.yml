@@ -42,6 +42,19 @@ jobs:
         # the repo work a checkout named `mask` must not trip over.
         run: sh scripts/agent-guard.sh --self-test
 
+  version:
+    name: version hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cargo.toml and CHANGELOG.md name the same release
+        # release.yml already refuses a tag that disagrees with Cargo.toml. This
+        # is the other direction: a changelog that announces a version the
+        # manifest never took, which `cargo install` cannot see.
+        run: |
+          sh scripts/version-check.sh --self-test
+          sh scripts/version-check.sh
+
   test:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

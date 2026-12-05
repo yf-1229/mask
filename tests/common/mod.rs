@@ -500,6 +500,29 @@ pub fn temp_file(name: &str, content: &str) -> PathBuf {
     path
 }
 
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Create a fresh temporary directory and return it.
+///
+/// The CLI tests that write files (`mask notes.md`, `mask setup`) need a
+/// directory of their own: the pid+nanos pair alone has collided within one
+/// clock tick on Windows, and two tests sharing a directory would overwrite
+/// each other's `_masked` output.
+pub fn temp_dir(name: &str) -> PathBuf {
+    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "mask-test-{}-{nanos}-{seq}-{name}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).expect("cannot create temp dir");
+    path
+}
+
 /// Distinguishes calls that land in the same clock tick. Windows'
 /// `SystemTime::now()` resolution is coarse enough that parallel tests have
 /// seen the same nanosecond; pid+nanos alone then made two tests share one

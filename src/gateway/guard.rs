@@ -264,11 +264,21 @@ fn parse_host_ip(raw: &str) -> Option<std::net::IpAddr> {
 
 /// Operator-facing refusal text when an agent tries to host the gateway.
 pub fn agent_host_refusal(marker: &str) -> String {
+    agent_host_refusal_for("start the gateway", marker)
+}
+
+/// The same refusal for another operator action that holds the same secrets.
+///
+/// `mask setup` writes the file the upstream key goes into, so it is refused
+/// under an agent's shell for the same reason and with the same override. The
+/// action phrase is the only difference: a refusal that named the wrong command
+/// would send the reader to the wrong place.
+pub fn agent_host_refusal_for(action: &str, marker: &str) -> String {
     format!(
-        "refusing to start the gateway: this shell belongs to an AI agent ({marker}).\n\
-         `mask serve` is an operator-run process: it holds the upstream API key and the live\n\
-         mapping table. Start it from your own terminal, or pass --allow-agent-host (or set\n\
-         MASK_ALLOW_AGENT_HOST=1) if this instance really is meant to be agent-hosted."
+        "refusing to {action}: this shell belongs to an AI agent ({marker}).\n\
+         This is an operator action: it touches the upstream API key and the live\n\
+         mapping table. Run it from your own terminal, or pass --allow-agent-host (or\n\
+         set MASK_ALLOW_AGENT_HOST=1) if this instance really is meant to be agent-hosted."
     )
 }
 

@@ -1,5 +1,9 @@
 # mask gateway configuration
 #
+# `mask setup` writes this file for you (mode 600, in the config directory) and
+# `mask setup --check` reports what it can and cannot do without printing a
+# value. This example stays the reference for every key.
+#
 # Where to put it — first match wins:
 #   --config <path>  >  $MASK_CONFIG  >  $XDG_CONFIG_HOME/mask/mask.toml
 #   (~/.config/mask/mask.toml)  >  ./mask.toml

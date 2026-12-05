@@ -63,6 +63,9 @@ English README: [README.md](https://github.com/yf-1229/mask/blob/main/README.md)
 ### シェル入口 (`mask` コマンド)
 
 ```sh
+mask notes.md                         # クイックマスク: 同じ場所に notes_masked.md
+mask "090-1234-5678 です"             # 文字列をその場でマスク (結果は stdout)
+mask < notes.md                       # …または stdin
 mask chat "山田太郎さんに連絡して"     # 1往復。応答は復元済み
 mask check "090-1234-5678 です"       # 事前確認: 何がマスクされるか (ネット不要)
 mask audit notes.md                   # 文書をまとめて点検 (取りこぼし候補を行番号で)
@@ -73,9 +76,24 @@ mask session --values                 # …実値つき (ローカル stdout の
 mask dict add 山田太郎                 # 用語を登録 (稼働中のゲートウェイが即座に拾う)
 mask dict list                        # 登録済みの用語 (用語<TAB>タイプ)
 mask dict check                       # ファイル検証 (件数と行番号のみ)
+mask setup                            # 初回の設定を書く / --check で現状を点検
+mask update                           # このバイナリは最新か、PATH 上のどれが勝つか
 mask serve                            # ゲートウェイ起動
 ```
 
+- `mask ファイル` がクイックマスクです。同じ検出器を通し、マスク済みの本文を
+  `<元の名前>_masked<拡張子>` に書き出し (元ファイルは絶対に書き換えません)、
+  検出数と取りこぼし候補の行番号を stderr に出します。既存の `_masked` は
+  既定で拒否し (`--force` で上書き)、`--stdout` ならファイルを作らず stdout へ
+  出します。文字列1つ (`mask "090-1234-5678 です"`) と stdin
+  (`mask < notes.md`) は `mask check` と同じ挙動です。サブコマンド名と同名の
+  第1引数は常にサブコマンドなので、`check` という名前のファイルは
+  `mask ./check` とパスで指定します
+- **クイックマスクは片道です。** 対応表はそのプロセスのメモリにしか無く、
+  プロセスと一緒に消えるため `notes_masked.md` は復元できません (`mask audit` と
+  同じ性質です)。だからこそディスクに対応表を持たせず、残しもしません。
+  復元まで必要なときは `mask chat`、あるいは `mask serve` に繋いだ harness を
+  使ってください
 - `check` は検出のドライラン。stdout にマスク済みテキスト、stderr に
   インジケータ (検出数・タイプ)。パイプで繋げます。`check --explain` は
   検出した実値を stderr に追加します (ローカル限定のオプトイン)。ゲートウェイの
@@ -290,6 +308,13 @@ Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した
 検出より優先)。`mask audit` が自分の文書の取りこぼし候補を指し、登録は `mask dict add` の
 1 コマンドで済み、稼働中のゲートウェイも対応表を失わずに受け取ります。
 
+再現率は意図して広げます。**自分の文書**の取りこぼしは `dictionary.tsv` に、
+mask が拾うべきだった取りこぼしはカナリアコーパス (`tests/corpus/`) に
+**形だけ** — 値を伏せた前後の文 — で足します。値そのものはテストに固定しません。
+辞書 (`src/detect/surnames.txt`) の拡充とコーパスの追記は別々の小さな変更で、
+統計モデルの同梱はアンチゴールです (初回起動のモデルダウンロードは、この
+ツールが無くそうとしている依存そのもの)。
+
 ## 画像 (`gateway.images`)
 
 画像はテキスト検出器が読めない唯一のコンテンツ経路です。両入口は同じ
@@ -402,19 +427,88 @@ crates.io の `mask` は別プロジェクトなのでパッケージ名は `mas
 入るバイナリは `mask` のままです。必要なのは
 [Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。
 
+### 最初の設定 — `mask setup`
+
+設定ファイルは上流キーを持つので、mask が勝手に書かない唯一のファイルです。
+その周辺を1コマンドにまとめたのが `mask setup` で、人間のターミナルから実行します:
+
+```sh
+mask setup                 # ~/.config/mask/mask.toml (mode 600) + dictionary.tsv
+mask setup --check         # 何が足りないかを値なしで点検 (doctor)
+mask setup --print-env     # harness 用の export 行 (パイプ可能)
+```
+
+- **無いものだけ**書きます。既存の設定も辞書も触らないので、何度実行しても安全です。
+  `--force` は設定を作り直しますが、既存の上流キーと `gateway.token` は引き継ぎます
+  — 作り直しで手元の秘密を失うことはありません
+- 上流キーは空欄で書き、`$EDITOR <パス>` で貼ってもらいます。エコーなしの入力には
+  依存が1つ増えるためです (依存を増やさない方針)
+- `gateway.token` は 32 バイトの CSPRNG から base64 で生成し、一度だけ表示します。
+  クライアントには上流キーの代わりにこれを配ります
+- ファイルは mode 600 でアトミックに作ります。`mask.toml.example` を手でコピーして
+  `chmod` する手順の置き換えです。`mask setup --check` は set/unset・スキーム・
+  件数だけを報告し、値は出しません (`/status` と同じ原則)
+- 上流プロキシは環境変数のままです。`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
+  `NO_PROXY` が **set か unset か** だけを表示します (URL は資格情報を含みうるので
+  出しません)。reqwest が上流呼び出しで読むためで、`mask.toml` に proxy キーは
+  作りません
+- `mask serve` と同じく、AI エージェントのシェルからは拒否します
+  (`--allow-agent-host` が明示的な解除)。上流キーの入ったファイルを作る経路だからです
+
+ゲートウェイの起動も、harness 設定の書き換えも行いません。
+
+### 更新
+
+`cargo install mask-gateway` は既にあるバイナリを置き換えません
+(`already installed` と言って古いものを残します)。さらに、`PATH` の先頭にある
+コピー (`cargo install --path . --root` が入れた `~/.local/bin`、`.deb` が入れた
+`/usr/local/bin`) は、新しいのを入れたあとも勝ち続けます。どちらも「バージョンが
+変わらない」という同じ症状になります。
+
+```sh
+mask update         # 入っている版 / 公開されている版 / PATH でどれが勝つか
+mask update --json  # {"installed", "latest", "up_to_date", …} をスクリプト向けに
+```
+
+`mask update` は `PATH` 上の `mask` を全部並べ、それぞれの `--version` を表示し、
+crates.io に最新版を問い合わせます。やることがあるとき (影を作っているコピー、
+または新しいリリース) は exit 1、無ければ 0。失敗時はフェイルクローズドで、
+到達できなければ「照会できず」と出し、「最新です」とは絶対に言いません。
+`--offline` は問い合わせを省き `PATH` の解決だけを行います。
+
+入れた経路に合わせて更新します:
+
+| 入れた方法 | 更新方法 |
+|---|---|
+| `cargo install mask-gateway` | `cargo install mask-gateway --force` (`~/.cargo/bin/mask` を置換) |
+| `install.sh` | `curl -fsSL https://mask.branchead.com/install.sh \| sh` を再実行 |
+| `.deb` | 新しい `mask_amd64.deb` を取得して `sudo apt install ./mask_amd64.deb` |
+| チェックアウトからビルド | `git pull && cargo install --path . --root "$HOME/.local"` |
+
+そのうえで、実際にどのファイルが起動されるかを確認します:
+
+```sh
+which -a mask     # PATH が試す順に全部
+mask --version    # 裸の名前が解決する先
+```
+
+古いコピーが先頭に出るなら削除するか (`rm ~/.local/bin/mask`)、新しい方を勝たせて
+ください。`mask update` はこの状態を「a stale copy wins」と名指しします。
+
 ### ソースから
 
 ```sh
 git clone https://github.com/yf-1229/mask.git && cd mask
-cargo build --release          # target/release/mask(.exe)
-
-# 設定は上流キーを持つのでチェックアウトの外へ (エージェントはそこで動く)
-mkdir -p ~/.config/mask
-cp mask.toml.example ~/.config/mask/mask.toml
-chmod 600 ~/.config/mask/mask.toml
-$EDITOR ~/.config/mask/mask.toml   # upstream.base_url / upstream.api_key
+cargo build --release              # target/release/mask(.exe)
+./target/release/mask setup        # ~/.config/mask/mask.toml を mode 600 で作成
+$EDITOR ~/.config/mask/mask.toml   # upstream.api_key を貼る
 ./target/release/mask serve        # 自分のターミナルで
 ```
+
+設定をチェックアウトの外に置くのは、そこがエージェントの動く場所だからです。
+`mask setup` は `cp mask.toml.example …` + `chmod 600` + 辞書の作成を1コマンドに
+したもので、キーの一覧は `mask.toml.example` が正です (手書きの設定も同じように
+読まれます)。
 
 必要なのは [Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。TLS は rustls、
 暗号は pure Rust、release プロファイルは LTO + strip 済み (約7MB)。
@@ -437,7 +531,7 @@ mask --version
 |---|---|
 | OpenAI 互換ハーネス | base URL `http://127.0.0.1:8080/v1`、API key = `gateway.token` (未設定なら任意のダミー) |
 | Claude Code (Anthropic互換) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`、`ANTHROPIC_API_KEY=gateway.token` |
-| シェル | `mask chat` / `mask check` / `mask status` |
+| シェル | `mask ファイル` / `mask "…"` (クイックマスク) / `mask check` / `mask audit` / `mask chat` / `mask status` / `mask session` / `mask dict` / `mask setup` / `mask update` / `mask serve` |
 
 ## 最初のつまずきどころ (実際に起きること)
 
@@ -459,8 +553,17 @@ mask --version
 | `neither curl nor wget is installed` / `no SHA-256 tool (sha256sum, shasum or openssl) — pass --no-verify to skip the check` | ダウンローダーもハッシュ工具も入っていない最小構成のイメージ | 導入する (`apt install curl coreutils`)、または Debian/Ubuntu なら `.deb` |
 | `no prebuilt binary for Linux/riscv64 — build from source: cargo install --path . (or use the .deb)` | リリースは x86_64 と aarch64 のみ | `cargo install mask-gateway`、またはチェックアウト元でソースビルド |
 | `… is not writable — use --prefix DIR you own, or sudo for --system` | 入れようとした前綴ディレクトリが他ユーザーのもの | `sh install.sh --prefix "$HOME/.local"`、または `sudo sh install.sh --system` |
+| 入れたのに `mask --version` が変わらない / cargo が `already installed` と言う | cargo は既存バイナリを置き換えず、`PATH` の先頭にある古いコピーが新しい方を隠す | `mask update` (全部のコピーを表示) のあと `cargo install mask-gateway --force`。それが指した古いファイルを消すのでも可 |
+| `error: could not be queried: crates.io unreachable` | `mask update` が crates.io に届かない (経路なし、応答しないプロキシ) | 再試行する。`PATH` の診断だけなら `mask update --offline` |
+| `mask setup` → `refusing to write the config: this shell belongs to an AI agent` | `mask serve` と同じガード。setup は上流キーの入ったファイルを作る | 通常のターミナルで実行する。意図的なら `--allow-agent-host` |
+| `mask notes.md` → `notes_masked.md already exists` | クイックマスクは自分の出力を上書きせず、元ファイルも触らない | `mask notes.md --force` で置換、または `mask notes.md --stdout` で表示 |
+| `check` という名前のファイルを渡したのにサブコマンドが動く | サブコマンド名と同名の第1引数はサブコマンドが優先 | パスで指定する: `mask ./check` |
 
 ## 設定 (mask.toml)
+
+このファイルは `mask setup` が (設定ディレクトリに mode 600 で) 書きます。
+何ができて何ができないかは `mask setup --check` が値を出さずに報告します。
+以下は書き出される形と、持ちうるキーの一覧です。
 
 ```toml
 [server]
@@ -508,6 +611,9 @@ status_public = false        # /status インジケータの公開 (数字のみ
 `MASK_HANDOFF_KDF_OPSLIMIT` / `MASK_HANDOFF_KDF_MEMLIMIT` /
 `MASK_ADMIN_ALLOW_REMOTE` / `MASK_ADMIN_REQUIRE_HUMAN` / `MASK_AGENT_HOST_GUARD` /
 `MASK_ALLOW_AGENT_HOST` / `MASK_STATUS_PUBLIC`
+
+`mask update` は既定で crates.io に問い合わせます。`MASK_UPDATE_URL` はその宛先を
+ミラー (またはテスト用サーバー) に向けるもので、返るのはバージョン番号だけです。
 
 設定ファイルの探索順: `--config <path>` → `$MASK_CONFIG` →
 `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml`) → `./mask.toml`。

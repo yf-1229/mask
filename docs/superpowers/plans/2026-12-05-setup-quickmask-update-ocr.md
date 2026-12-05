@@ -95,7 +95,7 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
 
 **Tasks:**
 
-- [ ] **Task 1.1: `mask update` サブコマンド（照会）**
+- [x] **Task 1.1: `mask update` サブコマンド（照会）**
   - Files: `src/cli.rs`, `tests/cli.rs`
   - **PATH 診断を最初に**: PATH 上のすべての `mask` 実行可能ファイルを列挙し
     （`which -a mask` 相当を自力で行う）、それぞれのバージョンと解決順位を表示
@@ -113,13 +113,13 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
     同一）、失敗時は「照会できず」の案内と exit 1 でフェイルクローズド。
   - **自動適用（self-update）は Phase 1 では作らない** — 照会と案内のみ。
     `--apply` は別課題（下記 Open Questions）。
-- [ ] **Task 1.2: インストールドキュメントの整備**
+- [x] **Task 1.2: インストールドキュメントの整備**
   - Files: `README.md`, `README.ja.md`
   - 「更新」節: `cargo install mask-gateway --force` が必要なケース
     （旧バイナリ・名前衝突）、`which -a mask` による PATH の影の診断
     （`/usr/local/bin` の .deb 由来など）、crates.io 最新版の確認方法。
   - トラブルシューティング表に「`mask --version` が変わらない」行を追加。
-- [ ] **Task 1.3: リリース衛生チェック**
+- [x] **Task 1.3: リリース衛生チェック**
   - Files: `.github/workflows/ci.yml`（または release.yml）
   - CI で「Cargo.toml の version と CHANGELOG.md の先頭見出しが一致する」
     ことを検査する小さなステップを追加（release.yml はタグ==Cargo.tomlを
@@ -132,7 +132,7 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
 既存ファイルは上書きしない（`--force` でのみ上書き）。ゲートウェイの起動は
 セットアップに含めない（人間の行為のまま）。
 
-- [ ] **Task 2.1: `mask setup` サブコマンド**
+- [x] **Task 2.1: `mask setup` サブコマンド**
   - Files: `src/cli.rs`, `src/gateway/config.rs`, `tests/cli.rs`
   - `GatewayConfig::load` と同じ解決順序で、**存在しない**設定だけを書く:
     1. 設定パスを表示（`$MASK_CONFIG` > `$XDG_CONFIG_HOME/mask/mask.toml` > `./mask.toml`）
@@ -158,18 +158,18 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
     自動編集はしない** — クライアント側の設定は利用者のもの）。
   - 既存の mask.toml / dictionary.tsv があったら「触らない」旨と `--force` の
     案内のみ（fail-closed: 既定では何も書かない）。
-- [ ] **Task 2.2: `mask setup` のエージェントガード**
+- [x] **Task 2.2: `mask setup` のエージェントガード**
   - Files: `src/cli.rs`, `src/gateway/agent.rs`, `tests/guard.rs`
   - `mask serve` と同じ `refuse_agent_host` を setup に適用（上流キーの入った
     ファイルを作る経路だから）。`--allow-agent-host` のオーバーライドも同形に。
   - `tests/guard.rs` に「エージェント環境変数下では setup が exit 1」の
     ケースを追加（保証テストを増やす方向の変更）。
-- [ ] **Task 2.3: `mask setup --check`（ドラフト検証）**
+- [x] **Task 2.3: `mask setup --check`（ドラフト検証）**
   - Files: `src/cli.rs`, `tests/cli.rs`
   - いわゆる doctor: 設定ファイルの読み込み可否、mode、上流 URL の形式、
     gateway.token の有無、辞書の `dict check` 相当、を**値を出さずに**確認して
     一覧表示。`/status` と同じ「数値のみ」の原則。
-- [ ] **Task 2.4: ドキュメント**
+- [x] **Task 2.4: ドキュメント**
   - Files: `README.md`, `README.ja.md`, `CHANGELOG.md`
   - インストール直後の「クイックスタート」を `mask setup` 中心に書き直す。
 
@@ -197,16 +197,16 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
   インジケータ=stderr）。実質 `check` の別名ではなく「位置引数からの簡易呼び出し」
   として cmd_check を再利用する。
 
-- [ ] **Task 3.1: CLI の Option<Command> 化と経路分岐**
+- [x] **Task 3.1: CLI の Option<Command> 化と経路分岐**
   - Files: `src/cli.rs`, `tests/cli.rs`
   - 上記の解釈規則・終了コード（成功 0 / PII ありでも 0、書き込み拒否 1、
     引数解決不能 2）をテストで固定。
-- [ ] **Task 3.2: ファイルモードの `_masked` 書き出し**
+- [x] **Task 3.2: ファイルモードの `_masked` 書き出し**
   - Files: `src/cli.rs`, `tests/cli.rs`
   - 原子書き込み（tmp + rename）、上書き拒否、`--stdout`、stdin モード
     （`mask < redaction.txt` → stdout）。exit code を audit と揃える
     （`--strict` 相当は audit に任せ、クイックマスクには付けない）。
-- [ ] **Task 3.3: ドキュメント**
+- [x] **Task 3.3: ドキュメント**
   - Files: `README.md`, `README.ja.md`
   - 「Shell entrance」の冒頭にクイックマスクの例を追加
     （`mask notes.md` → `notes_masked.md`、`mask "090-…"`）。
@@ -223,7 +223,7 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
      ここを統計モデルに置き換える計画は本計画に含めない（依存と看板
      「モデルダウンロードなし」を守る）。改善は lexicon 充実と canary 拡充で行う。
 
-- [ ] **Task 4.1: sandtiger の OCR 作業の取り込み**
+- [x] **Task 4.1: sandtiger の OCR 作業の取り込み**
   - Source: `/home/yuta/orca/workspaces/mask/sandtiger` の working tree
     （`git diff` + 未追跡 `src/images/`）。
   - Files: `Cargo.toml`（feature `ocr` と optional 依存）、`src/images/`
@@ -244,12 +244,12 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
   - 作業手順: sandtiger 側で `git diff` をパッチとして本リポジトリへ適用 →
     コンフリクト解消 → feature 両系統の `cargo test` を緑に。
     sandtiger 側の未コミット作業は**変更しない**（読み取りのみ）。
-- [ ] **Task 4.2: 保証テストの拡充**
+- [x] **Task 4.2: 保証テストの拡充**
   - `tests/gateway.rs` に「`gateway.images = "ocr"` で PII 入り画像のピクセルが
     モック上流に届かない」canary を追加（フェイクエンジン使用）。
   - `X-Mask-Images` 系インジケータが数値のみであることを `tests/indicators.rs`
     で固定。
-- [ ] **Task 4.3: テキスト検出の canary 拡充（継続課題として明文化）**
+- [x] **Task 4.3: テキスト検出の canary 拡充（継続課題として明文化）**
   - Files: `tests/corpus/`, `tests/pipeline.rs`
   - 利用者の実際の取りころし（実ファイルから、**値そのものはテストに
     固定せず形状のみ**）を canary コーパスに追加していく、という運用を
@@ -258,6 +258,9 @@ tract-onnx + PP-OCRv4（すべて optional、feature `ocr` のみ）。
     個別 PR で少しずつ。機械学習モデルの同梱は Anti-goal。
 
 ## Open Questions（実装着手前に人間に確認する）
+
+**回答（実装時に推奨案で確定）:** 1 → 片道のまま。2 → 照会のみ（`--apply` は作らない）。
+3 → 雛形生成 + 編集案内（依存追加なし）。4 → sandtiger 分は PR #39 で取り込み済み。
 
 1. **クイックマスクの片道で良いか**: `_masked` ファイルは復元不可で良いか
    （推奨: 良い。復元が必要なら gateway 経路を使う）。ゲートウェイ経由の

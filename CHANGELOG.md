@@ -4,6 +4,52 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
+Setting up, masking a file, and finding out why `mask --version` never changes
+were all shell work the tool made you do by hand. Three commands now do it —
+and the one that writes the upstream key is guarded like `mask serve`, because
+it edits the file that holds it.
+
+- `mask setup` writes the config and the dictionary once: `~/.config/mask/`
+  (mode 600, atomic temp+rename), or wherever `--config`/`$MASK_CONFIG`/a
+  `./mask.toml` already points. Existing files are left alone (re-running is
+  safe); `--force` regenerates the config and carries the existing upstream key
+  and `gateway.token` over, so regenerating never loses a secret. The API key is
+  left empty to paste in — no new dependency for a hidden prompt — and
+  `gateway.token` is 32 CSPRNG bytes, base64, printed once for clients
+- `mask setup --check` is the doctor: parses the file, then reports mode, URL
+  shape, set/unset of the key and token, dictionary counts and skipped lines,
+  image policy, the agent guard, the admin channel, the leak gate, and whether
+  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` are set — set/unset only,
+  never a URL (a proxy URL can carry credentials). No value is ever printed, the
+  same discipline as `/status`. `--print-env` puts the harness export lines on
+  stdout and the panel on stderr, so `>> ~/.profile` stays clean
+- `mask setup` refuses an AI agent's shell exactly like `mask serve`, with the
+  same `--allow-agent-host`/`MASK_ALLOW_AGENT_HOST` override: it writes the file
+  the upstream key goes into. It never starts the gateway and never edits a
+  harness
+- Quick mask: `mask notes.md` writes `notes_masked.md` next to the original
+  (never over it, and never over the original), with entity counts and
+  likely-miss line numbers on stderr; `--force` replaces an existing output,
+  `--stdout` prints instead. `mask '090-…'` and `mask < notes.md` behave like
+  `mask check`. A first argument that names a subcommand is still the
+  subcommand — `mask ./check` masks a file called `check`. Quick mask is
+  one-way by design and says so: the mapping table dies with the process, which
+  is why the output needs no table on disk and leaves none behind
+- `mask update` answers "is this binary the newest one, and which `mask` wins on
+  PATH?": it lists every copy on `PATH` with the version each reports (a 1.0.0
+  in `~/.local/bin` shadowing a freshly installed 1.0.1 is the reproduced
+  failure), then asks crates.io for the newest published version with the
+  User-Agent its policy asks for. `--json` is
+  `{"installed","latest","up_to_date",…}`; `--offline` skips the lookup. Exit 1
+  when something needs doing, and an unreachable crates.io is reported as
+  "could not be queried" with `up_to_date: null` — never as "up to date".
+  Self-update is deliberately not implemented
+- `scripts/version-check.sh` (plus a CI job) fails when `Cargo.toml` and the
+  newest released `CHANGELOG.md` heading disagree — the other direction from
+  release.yml, which already refuses a tag that disagrees with the manifest
+- `GatewayConfig::from_env()` and `GatewayConfig::resolve_path()` are public so
+  `setup` can answer before a config exists
+
 Images are the one content channel the text detector cannot read, and the two
 entrances disagreed about them: the Anthropic entrance dropped image blocks,
 the OpenAI entrance forwarded `image_url` parts unexamined — pixels with real
