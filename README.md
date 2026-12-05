@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yf-1229/mask/actions/workflows/ci.yml/badge.svg)](https://github.com/yf-1229/mask/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/LICENSE)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
 [![Windows · macOS · Linux](https://img.shields.io/badge/native-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-35d0ba.svg)](#install)
 
 **Real names never reach the model — and mask guarantees the way back.**
@@ -370,7 +370,7 @@ mask --version
 
 The package is `mask-gateway` because crates.io's `mask` belongs to another
 project; the installed binary is still `mask`. Needs the
-[Rust toolchain](https://rustup.rs) (1.82+).
+[Rust toolchain](https://rustup.rs) (1.88+).
 
 ### From source
 
@@ -392,7 +392,7 @@ Resolution order, first match wins: `--config <path>`, `$MASK_CONFIG`,
 `./mask.toml`. A checkout-local `mask.toml` still works — it is gitignored — but
 it puts the key inside the tree an agent works in.
 
-Requires the [Rust toolchain](https://rustup.rs) (1.82+). Nothing else: TLS is
+Requires the [Rust toolchain](https://rustup.rs) (1.88+). Nothing else: TLS is
 rustls with bundled roots, crypto is pure Rust, and the release profile is
 stripped and LTO'd (~7 MB).
 

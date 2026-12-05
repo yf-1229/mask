@@ -19,6 +19,10 @@ carries the suffix; nothing about the tool's behaviour changed in this release.
 - The release refuses to publish when the tag and `Cargo.toml` disagree: the
   `.deb` is named from the tag, the crate from the manifest, and a crates.io
   version cannot be taken back
+- The declared minimum Rust is 1.88, not 1.82. The tree resolves to edition-2024
+  crates (`idna_adapter`, the ICU 2.4 family behind it), and a Cargo older than
+  1.85 cannot even parse their manifests — `cargo install` on 1.82 stopped with
+  `feature edition2024 is required` instead of naming the real floor
 
 ## 1.0.0 — 2026-12-02
 
