@@ -31,6 +31,13 @@ exclude = [
   "wrangler.jsonc",
 ]
 
+[features]
+# Image masking (opt-in add-on): OCR the text inside images with pure-Rust
+# ONNX inference (tract) and PP-OCRv4 models, and never forward the pixels of
+# an image whose text the detector flags. Off by default: the default build's
+# dependency tree, binary size and behavior are unchanged.
+ocr = ["dep:tract-onnx", "dep:png", "dep:zune-jpeg"]
+
 [lib]
 name = "mask"
 path = "src/lib.rs"
@@ -58,6 +65,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
+# Optional: only pulled in by the `ocr` feature. Inference must stay pure Rust
+# (no onnxruntime, no system libs) so the single-binary promise holds.
+tract-onnx = { version = "0.23", optional = true }
+png = { version = "0.17", optional = true }
+zune-jpeg = { version = "0.4", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 toml = "0.8"
 tracing = "0.1"
@@ -66,6 +78,7 @@ unicode-normalization = "0.1"
 xsalsa20poly1305 = "0.9"
 
 [dev-dependencies]
+base64 = "0.22"
 axum = { version = "0.8", features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }

@@ -111,6 +111,14 @@ pub struct GatewayConfig {
     /// Refuse `mask serve` when the shell belongs to an AI agent. On by
     /// default; `--allow-agent-host` is the deliberate way out.
     pub agent_host_guard: bool,
+    /// How image content is treated upstream (`gateway.images`). Default
+    /// `drop`: pixels the detector cannot read are not sent. `ocr` requires
+    /// the `ocr` feature and its model files; `pass` forwards unexamined and
+    /// is an explicit human opt-out of the guarantee.
+    pub image_mode: crate::images::ImageMode,
+    /// Model directory for the `ocr` feature (`gateway.ocr_models`). Absent:
+    /// searched next to the binary, then the user config directory.
+    pub ocr_models: Option<PathBuf>,
     /// The operator token for this process. Minted at startup and printed to
     /// the controlling terminal; never read from the file or the environment,
     /// so no artefact an agent can read ever carries it.
@@ -149,6 +157,8 @@ impl std::fmt::Debug for GatewayConfig {
             .field("status_public", &self.status_public)
             .field("admin_require_human", &self.admin_require_human)
             .field("agent_host_guard", &self.agent_host_guard)
+            .field("image_mode", &self.image_mode.as_str())
+            .field("ocr_models", &self.ocr_models)
             .field(
                 "admin_human_token",
                 &secret(self.admin_human_token.as_deref().unwrap_or("")),
@@ -182,6 +192,8 @@ impl Default for GatewayConfig {
             status_public: false,
             admin_require_human: true,
             agent_host_guard: true,
+            image_mode: crate::images::ImageMode::Drop,
+            ocr_models: None,
             admin_human_token: None,
         }
     }
@@ -235,6 +247,8 @@ struct GatewaySection {
     status_public: Option<bool>,
     admin_require_human: Option<bool>,
     agent_host_guard: Option<bool>,
+    images: Option<String>,
+    ocr_models: Option<String>,
 }
 
 impl GatewayConfig {
@@ -354,6 +368,28 @@ impl GatewayConfig {
             }
             if let Some(value) = gateway.agent_host_guard {
                 config.agent_host_guard = value;
+            }
+            if let Some(images) = gateway.images {
+                config.image_mode = match images.as_str() {
+                    "drop" => crate::images::ImageMode::Drop,
+                    "ocr" => {
+                        // Not built: refuse at startup, loudly. Silently
+                        // reading "ocr" as "pass" would forward pixels the
+                        // operator asked to have examined.
+                        #[cfg(not(feature = "ocr"))]
+                        bail!(
+                            "gateway.images = 'ocr' requires a build with the \
+                             `ocr` feature; this binary drops images instead"
+                        );
+                        #[cfg(feature = "ocr")]
+                        crate::images::ImageMode::Ocr
+                    }
+                    "pass" => crate::images::ImageMode::Pass,
+                    other => bail!("gateway.images must be 'drop', 'ocr' or 'pass', got {other:?}"),
+                };
+            }
+            if let Some(dir) = gateway.ocr_models {
+                config.ocr_models = Some(PathBuf::from(dir));
             }
         }
         Ok(config)
@@ -490,6 +526,26 @@ impl GatewayConfig {
     pub fn upstream_url(&self, path: &str) -> String {
         format!("{}/{}", self.upstream_base(), path.trim_start_matches('/'))
     }
+
+    /// Allowlisted paths mask does not ship with, sorted for stable reporting.
+    ///
+    /// `passthrough_allowlist` is the one setting that turns "no weaker path"
+    /// into a policy statement: an allowlisted route reaches the upstream
+    /// without passing the masking layer (the outbound leak gate still runs, so
+    /// a *detected* value is refused, not rewritten). An empty result means the
+    /// operator widened nothing. The startup warning, the `/status` posture, the
+    /// `mask status` lamp and the per-request `X-Mask-Unmasked` header all read
+    /// this one answer, so "is a weak path open?" has a single definition.
+    pub fn widened_passthrough(&self) -> Vec<&str> {
+        let mut widened: Vec<&str> = self
+            .passthrough_allowlist
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !DEFAULT_PASSTHROUGH_ALLOWLIST.contains(path))
+            .collect();
+        widened.sort_unstable();
+        widened
+    }
 }
 
 fn env_bool(value: &str) -> bool {
@@ -528,6 +584,15 @@ pub fn user_config_path() -> Option<PathBuf> {
         PathBuf::from(home).join(".config")
     };
     Some(base.join("mask").join(DEFAULT_CONFIG_NAME))
+}
+
+/// The operator's config *directory* (the parent of [`user_config_path`]).
+/// Used to locate optional data files — the OCR models — that belong to the
+/// operator, not to a checkout.
+pub fn user_config_dir() -> PathBuf {
+    user_config_path()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Warn when a config that carries an upstream key is readable by others.

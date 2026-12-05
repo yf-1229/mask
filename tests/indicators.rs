@@ -35,6 +35,9 @@ async fn status_reports_posture_and_counts() {
     assert_eq!(posture["dictionary_terms"], 1);
     assert_eq!(posture["mapping_records"], 1);
     assert_eq!(posture["gateway_token"], false);
+    // no allowlisted path beyond the one mask ships with: no weaker path
+    assert_eq!(posture["passthrough_widened"], false);
+    assert_eq!(posture["passthrough_allowlist"], json!(["/v1/models"]));
 
     let counts = &status["counts"];
     assert_eq!(counts["requests_total"], 1);
@@ -42,6 +45,51 @@ async fn status_reports_posture_and_counts() {
     assert_eq!(counts["tokens_restored"], 1); // the upstream echoed it back
     assert_eq!(counts["leak_blocks"], 0);
     assert_eq!(counts["tokens_unresolved"], 0);
+}
+
+/// A widened allowlist is the one posture change that creates a weaker path.
+/// It has to be visible two ways: in the posture snapshot (so a panel or a
+/// dashboard can read it) and on the response itself (so the client sees that
+/// masking never ran on its request, not merely that nothing was masked).
+#[tokio::test]
+async fn widened_passthrough_is_visible_and_labelled() {
+    let config = GatewayConfig {
+        passthrough_allowlist: vec!["/v1/models".to_string(), "/v1/embeddings".to_string()],
+        ..base_config()
+    };
+    let h = start_with(config, MockKind::Echo).await;
+
+    // the mock upstream has no such route, so this is a 404 -- but a forwarded
+    // 404, which is the point: it reached the upstream unmasked
+    let response = h
+        .post_json("/v1/embeddings", json!({"input": "hello", "model": "e"}))
+        .await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(response.headers()["x-mask-unmasked"], "true");
+    assert_eq!(response.headers()["x-mask-masked"], "0");
+    assert_eq!(response.headers()["x-mask-in"], "embeddings");
+
+    let status: Value = h.get("/status").await.json().await.unwrap();
+    assert_eq!(status["posture"]["passthrough_widened"], true);
+    assert_eq!(
+        status["posture"]["passthrough_allowlist"],
+        json!(["/v1/models", "/v1/embeddings"])
+    );
+    assert_eq!(status["counts"]["passthrough_forwards"], 1);
+}
+
+/// The shipped allowlist is not a widening, and a request on it still carries
+/// the label: "unmasked" is a fact about the route, not about the operator's
+/// config choices.
+#[tokio::test]
+async fn default_passthrough_is_labelled_but_not_widened() {
+    let h = start(MockKind::Echo).await;
+    let response = h.get("/v1/models").await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(response.headers()["x-mask-unmasked"], "true");
+
+    let status: Value = h.get("/status").await.json().await.unwrap();
+    assert_eq!(status["posture"]["passthrough_widened"], false);
 }
 
 #[tokio::test]

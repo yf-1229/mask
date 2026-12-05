@@ -2,6 +2,55 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
+## Unreleased
+
+Images are the one content channel the text detector cannot read, and the two
+entrances disagreed about them: the Anthropic entrance dropped image blocks,
+the OpenAI entrance forwarded `image_url` parts unexamined — pixels with real
+names could reach the model. Both entrances now share one image policy.
+
+**Breaking (fail-closed):** `image_url` parts are no longer forwarded by
+default on the OpenAI entrance. The default is `drop` for both entrances: an
+image part is replaced by a neutral note so the model knows an image existed.
+Set `gateway.images = "ocr"` (with a build carrying the new `ocr` feature and
+its model files) to examine images, or `"pass"` to restore unexamined
+forwarding explicitly.
+
+- `gateway.images = "drop" | "ocr" | "pass"` with `drop` as the default; the
+  active mode is a posture fact in `/status` and a startup log line
+- New opt-in Cargo feature `ocr`: pure-Rust ONNX inference (tract) with
+  PP-OCRv4 models (det + japan rec, Apache-2.0). An image's text is OCR'd and
+  run through the same detector as any other text; if it flags an entity the
+  pixels never leave — the model receives the masked OCR text instead.
+  Unreadable, oversized (25 MP / 32 MiB) or text-free images fail closed to
+  drop. URL-sourced images are never fetched (SSRF) and always dropped
+- Models are opt-in data files (like `dictionary.tsv`): place `det.onnx`,
+  `rec.onnx`, `japan_dict.txt` in a directory and point `gateway.ocr_models`
+  at it (or use `ocr-models/` next to the binary, or
+  `~/.config/mask/ocr-models/`)
+- `X-Mask-Images: seen=N; passed=N; replaced=N; dropped=N` on responses that
+  carried images; four new `/status` counters (`images_*`). Counts only — no
+  image content, recognized text or reasons are ever logged
+- A build without the `ocr` feature refuses `gateway.images = "ocr"` at
+  startup instead of silently forwarding
+
+Widening `gateway.passthrough_allowlist` is the one setting that forwards a
+request without passing the masking layer, so it is now reported instead of
+being only a line in a config file.
+
+- A startup WARN names the paths beyond the shipped default (`/v1/models`), and
+  `/status` carries `posture.passthrough_widened` plus
+  `posture.passthrough_allowlist`, so a panel or a dashboard reads the same fact
+- The status panel shows an amber `unmasked paths` lamp, and a new
+  `passthrough_forwards` counter reports how often a request actually bypassed
+  masking
+- Responses served from a passthrough route carry `X-Mask-Unmasked: true`:
+  `X-Mask-Masked: 0` ("nothing to mask") was confusable with "masking never ran"
+- README (both languages) and SECURITY.md state what a second client, model or
+  provider on one gateway costs — one upstream, one mapping table, one id pool
+  and one leak-gate target set per process, while the masking itself does not
+  depend on who the upstream is
+
 ## 1.0.1 — 2026-12-05
 
 The crate is on crates.io: `cargo install mask-gateway` installs a `mask`

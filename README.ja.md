@@ -48,7 +48,9 @@ English README: [README.md](https://github.com/yf-1229/mask/blob/main/README.md)
 モデルに依存しない形で受け付けます:
 
 - リクエストは OpenAI chat 形式に翻訳してからマスク・リークゲートを通ります
-  (低い経路を作らない)。未対応ブロック (画像等) は破棄 — デフォルト拒否
+  (低い経路を作らない)。未対応ブロック (thinking 等) は破棄 — デフォルト拒否。
+  base64 画像ブロックは OpenAI の `image_url` に変換され、OpenAI 入口と同じ
+  画像ポリシー (下記) を通ります
 - `tools` / `tool_use` / `tool_result` を含むエージェントループを翻訳。
   ツール引数はローカル実行のため**復元して**返します。ツール結果は
   次のターンで他の入力と同様にマスクされます
@@ -288,6 +290,53 @@ Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した
 検出より優先)。`mask audit` が自分の文書の取りこぼし候補を指し、登録は `mask dict add` の
 1 コマンドで済み、稼働中のゲートウェイも対応表を失わずに受け取ります。
 
+## 画像 (`gateway.images`)
+
+画像はテキスト検出器が読めない唯一のコンテンツ経路です。両入口は同じ
+1つのポリシーを共有します。設定は `mask.toml`、報告は `/status` と応答ヘッダ
+`X-Mask-Images` (件数のみ、内容は出ません):
+
+| `gateway.images` | 挙動 |
+|---|---|
+| `"drop"` (既定) | 画像のピクセルは絶対に上流へ出ない。モデルが画像の存在を知れるよう、中立的な注記に差し替え |
+| `"ocr"` | 追加機能: 画像内テキストを OCR して他のテキストと同じ検出器に通す。エンティティを検出したらピクセルはやはり破棄し、**マスク済み OCR テキスト**を代わりに送る (内容は渡り、値は渡らない)。読み取れない・25MP/32MiB 超過・テキストなしはすべて破棄 |
+| `"pass"` | 無検査で通す — 明示的な、人間が mask.toml に記録する保証の放棄 |
+
+URL 画像はゲートウェイが取得しない (SSRF 経路になるため) ので、どの設定でも破棄します。
+
+### `ocr` 機能 (追加機能・opt-in)
+
+既定のビルドに OCR はありません: `cargo install mask-gateway` は `drop` / `pass`
+のみです。`--features ocr` でビルドすると、pure Rust の ONNX 推論 (tract —
+onnxruntime も Python も不要、単一バイナリの看板は維持) で PP-OCRv4
+(検出: `ch_PP-OCRv4_det`、認識: `japan_PP-OCRv4_rec`、いずれも Apache-2.0) が
+動きます。
+
+モデルは `dictionary.tsv` と同じ位置づけのデータファイルです。`det.onnx`、
+`rec.onnx`、`japan_dict.txt` を1つのディレクトリに置き、`gateway.ocr_models = "…"`
+で指定するか、既定の探索順 (バイナリ横の `ocr-models/` →
+`~/.config/mask/ocr-models/`) に置いてください。初回の取得は1回だけ
+(公式 PP-OCRv4 モデルの Apache-2.0 ミラー):
+
+```sh
+mkdir ocr-models
+curl -sL -o ocr-models/det.onnx \
+  https://huggingface.co/cycloneboy/ch_PP-OCRv4_det_infer/resolve/main/model.onnx
+curl -sL -o ocr-models/rec.onnx \
+  https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/main/model.onnx
+curl -sL -o ocr-models/japan_dict.txt \
+  https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/main/japan_dict.txt
+```
+
+機能なしのビルドで
+`gateway.images = "ocr"` を指定すると黙って通さず起動時に拒否します。
+機能ありのビルドでモデルが見つからない・壊れている場合は `pass` ではなく
+`drop` に落ちて、起動ログと posture で知らせます。
+
+コストも明記します: OCR はリクエスト経路で動き、CPU で画像1枚あたり
+数百ミリ秒〜数秒です。また、読めるテキストがない写真は保証できないので、
+`"ocr"` でも破棄します (通しません)。
+
 ## セットアップ
 
 入り口は4つ。上の2つはツールチェーン不要です。
@@ -447,6 +496,10 @@ admin_require_human = true   # export/import は起動端末に出たトーク�
 agent_host_guard = true      # AI エージェントのシェルからの `mask serve` を拒否
 status_public = false        # /status インジケータの公開 (数字のみ)
                              # false なら /status は他の入口と同じく gateway.token 必須
+# images = "drop"             # 画像ポリシー。"drop"(既定) / "ocr"(要 ocr 機能+モデル) /
+                             # "pass"(無検査通過=明示的な保証の放棄)。上の「画像」節参照
+# ocr_models = "..."          # OCR モデルのディレクトリ (未指定: バイナリ横の ocr-models/
+                             # → ~/.config/mask/ocr-models/)
 ```
 
 環境変数がファイルを上書きします: `MASK_SERVER_HOST` / `MASK_SERVER_PORT` /
@@ -466,8 +519,9 @@ status_public = false        # /status インジケータの公開 (数字のみ
 
 ## 現在の制限
 
-- Anthropic互換入口はテキスト・ツール系ブロックを翻訳。画像・thinking 等の
-  未対応ブロックは破棄します (デフォルト拒否)。
+- Anthropic互換入口はテキスト・ツール系ブロックを翻訳。thinking 等の未対応
+  ブロックは破棄します (デフォルト拒否)。画像は `gateway.images` のポリシー
+  (既定 `drop`、追加機能の `ocr`、明示的な `pass`) に従います。上の「画像」節参照。
 - allowlist に追加したパスはマスクされずそのまま通る (リークゲートは効く)。
   PII を含みうるスキーマ (embeddings 等) を足す場合は注意。
 - base URL を変更できないクラウドサービス (ChatGPT web 等) は対象外。
@@ -481,7 +535,7 @@ status_public = false        # /status インジケータの公開 (数字のみ
 ## テスト
 
 ```sh
-cargo test          # 252 テスト
+cargo test          # 273 テスト (実モデルOCRテストは #[ignore] — `--features ocr` + モデル置き場 + `cargo test --release … -- --ignored` で実行)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```

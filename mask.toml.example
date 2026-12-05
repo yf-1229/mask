@@ -50,3 +50,13 @@ agent_host_guard = true          # AI エージェントのシェル (VIBE_SESSI
                                  # `mask serve` を拒否。`mask serve --allow-agent-host` で解除
 status_public = false            # /status インジケータの公開(数字のみ)。
                                  # false なら /status は他の入口と同じく gateway.token 必須
+# images = "drop"                 # 画像の扱い。"drop"(既定): 画像のピクセルは絶対に上流へ
+#                                 # 出さない。検出器が読めないものは送らない、の原則。
+#                                 # "ocr": `--features ocr` でビルドしたバイナリ + ocr-models/
+#                                 # (det.onnx, rec.onnx, japan_dict.txt) が必要。画像内の
+#                                 # テキストを OCR して検出器に通し、PII があればピクセルは
+#                                 # 破棄してマスク済みテキストに差し替える。読めなければ破棄。
+#                                 # "pass": 無検査で通す — 保証の明示的な放棄 (leak_gate を
+#                                 # warn にするのと同じ位置づけで、人間がここに書いた記録)
+# ocr_models = "/path/to/dir"     # OCR モデルのディレクトリ。未指定ならバイナリ横の
+#                                 # ocr-models/、次に ~/.config/mask/ocr-models/ を探す

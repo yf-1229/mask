@@ -59,6 +59,7 @@ use crate::gateway::indicators::{
 };
 use crate::gateway::leakguard::{find_header_leaks, find_leaks, hash_prefix, Leak};
 use crate::gateway::sharing::{envelope_fingerprint, seal_with, unseal, Envelope, UnsealError};
+use crate::images::{ImageGate, ImageVerdict};
 use crate::replace::{PseudonymMap, SessionFull};
 use crate::restore::restore_stream_buffer;
 use crate::session::Session;
@@ -113,6 +114,10 @@ pub struct AppState {
     pub dictionary: Arc<RwLock<UserDictionary>>,
     dictionary_watch: Arc<Mutex<DictionaryWatch>>,
     pub indicators: Arc<Indicators>,
+    /// Image policy compiled from `gateway.images` (and, for `ocr`, from
+    /// whether the model files actually loaded — a failed load degrades to
+    /// `drop`, and the posture says so).
+    pub image_gate: crate::images::ImageGate,
     /// `Some` in global scope: one table for the whole process.
     pub session: Option<Arc<Mutex<Session>>>,
     /// Operator token for `/admin/*`: minted at startup, printed to the
@@ -229,7 +234,54 @@ impl AppState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .size();
-        build_posture(&self.config, self.mapping_records(), terms)
+        let mut posture = build_posture(&self.config, self.mapping_records(), terms);
+        // Report the gate's *actual* mode: if the OCR engine failed to load,
+        // the process degrades to drop (fail closed) and the posture must say
+        // so instead of advertising an examination that is not happening.
+        posture["images"] = Value::String(self.image_gate.mode().as_str().to_string());
+        posture
+    }
+}
+
+/// Compile the image policy for one process. `ocr` needs its model files; when
+/// they cannot be found or loaded the gate degrades to `drop` — never to
+/// `pass` — and says so loudly, because the operator asked for examination
+/// and is getting the strictest alternative instead.
+pub fn build_image_gate(config: &GatewayConfig) -> ImageGate {
+    match config.image_mode {
+        crate::images::ImageMode::Drop => ImageGate::drop_all(),
+        crate::images::ImageMode::Pass => ImageGate::pass_through(),
+        #[cfg(feature = "ocr")]
+        crate::images::ImageMode::Ocr => {
+            let dir = crate::images::pp_ocr::resolve_model_dir(config.ocr_models.as_deref());
+            let Some(dir) = dir else {
+                tracing::error!(
+                    "gateway.images = 'ocr' but no model directory was found; \
+                     dropping images instead. Place det.onnx, rec.onnx and \
+                     japan_dict.txt in an ocr-models directory (see README)"
+                );
+                return ImageGate::drop_all();
+            };
+            match crate::images::pp_ocr::PpOcrEngine::load(&dir) {
+                Ok(engine) => {
+                    tracing::info!(
+                        dir = dir.display().to_string(),
+                        "ocr engine loaded; images will be examined before forwarding"
+                    );
+                    ImageGate::ocr(Arc::new(engine))
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "gateway.images = 'ocr' but the OCR engine failed to load; \
+                         dropping images instead"
+                    );
+                    ImageGate::drop_all()
+                }
+            }
+        }
+        #[cfg(not(feature = "ocr"))]
+        crate::images::ImageMode::Ocr => ImageGate::drop_all(),
     }
 }
 
@@ -237,6 +289,19 @@ impl AppState {
 ///
 /// The HTTP client is injectable so tests can point it at a mock upstream.
 pub fn create_app(config: GatewayConfig, client: Option<reqwest::Client>) -> Router {
+    let gate = build_image_gate(&config);
+    create_app_with_image_gate(config, client, gate)
+}
+
+/// Like [`create_app`], with the image policy injected. The OCR engine is the
+/// one expensive, model-dependent piece of the gate; tests (and only tests)
+/// substitute it here, so the decision logic they exercise is the same code
+/// the real gateway runs.
+pub fn create_app_with_image_gate(
+    config: GatewayConfig,
+    client: Option<reqwest::Client>,
+    image_gate: crate::images::ImageGate,
+) -> Router {
     crate::install_crypto_provider();
 
     // Stamp before loading: a write that lands in between is then seen as a
@@ -282,6 +347,7 @@ pub fn create_app(config: GatewayConfig, client: Option<reqwest::Client>) -> Rou
         })),
         indicators: Arc::new(Indicators::new()),
         session,
+        image_gate,
         admin_human_token: state_admin_token,
         handoff_failures: Arc::new(Mutex::new(HashMap::new())),
         handoff_consumed: Arc::new(Mutex::new(HashSet::new())),
@@ -628,6 +694,7 @@ fn mask_content(
     content: &Value,
     session: &mut Session,
     measure: &mut RequestMeasure,
+    image_gate: &ImageGate,
 ) -> Result<Value, SessionFull> {
     match content {
         Value::String(text) => Ok(Value::String(mask_text_value(text, session, measure)?)),
@@ -643,6 +710,38 @@ fn mask_content(
                             Value::String(mask_text_value(text, session, measure)?),
                         );
                         Value::Object(map)
+                    }
+                    // Image parts are the one non-text channel: the image
+                    // policy alone decides whether pixels may leave, and it
+                    // never lets the detector's blind spot through.
+                    Value::Object(map)
+                        if map.get("type").and_then(Value::as_str) == Some("image_url") =>
+                    {
+                        let source = map
+                            .get("image_url")
+                            .and_then(|u| u.get("url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let verdict = image_gate.verdict(source, session, measure);
+                        measure.images_seen += 1;
+                        match verdict {
+                            ImageVerdict::Passed => {
+                                measure.images_passed += 1;
+                                part.clone()
+                            }
+                            ImageVerdict::Replaced(_) => {
+                                measure.images_replaced += 1;
+                                crate::images::apply_verdict(verdict, part)
+                                    .unwrap_or_else(|| part.clone())
+                            }
+                            ImageVerdict::Dropped(_) => {
+                                measure.images_dropped += 1;
+                                match crate::images::apply_verdict(verdict, part) {
+                                    Some(replacement) => replacement,
+                                    None => continue,
+                                }
+                            }
+                        }
                     }
                     other => other.clone(),
                 });
@@ -738,6 +837,7 @@ pub fn mask_chat_request(
     body: &Value,
     session: &mut Session,
     measure: &mut RequestMeasure,
+    image_gate: &ImageGate,
 ) -> Result<Value, SessionFull> {
     let mut masked = body.as_object().cloned().unwrap_or_default();
     if let Some(Value::Array(messages)) = masked.get("messages").cloned() {
@@ -751,7 +851,7 @@ pub fn mask_chat_request(
             let content = message_map.get("content").cloned().unwrap_or(Value::Null);
             message_map.insert(
                 "content".to_string(),
-                mask_content(&content, session, measure)?,
+                mask_content(&content, session, measure, image_gate)?,
             );
             if let Some(tool_calls) = message_map.get("tool_calls").cloned() {
                 message_map.insert(
@@ -974,7 +1074,7 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
 
     let mut measure = RequestMeasure::default();
     let (masked, blocked) = match state.with_session(|session| {
-        let masked = mask_chat_request(&body, session, &mut measure)?;
+        let masked = mask_chat_request(&body, session, &mut measure, &state.image_gate)?;
         let blocked = gate(&state, session, &masked, &headers, "chat/completions");
         Ok::<_, SessionFull>((masked, blocked))
     }) {
@@ -1077,7 +1177,7 @@ async fn messages(State(state): State<AppState>, request: Request) -> Response {
     let mut measure = RequestMeasure::default();
     let (openai_body, masked, blocked) = match state.with_session(|session| {
         let openai_body = anthropic_to_openai(&body);
-        let masked = mask_chat_request(&openai_body, session, &mut measure)?;
+        let masked = mask_chat_request(&openai_body, session, &mut measure, &state.image_gate)?;
         let blocked = gate(&state, session, &masked, &headers, "v1/messages");
         Ok::<_, SessionFull>((openai_body, masked, blocked))
     }) {
@@ -1690,6 +1790,7 @@ async fn passthrough(State(state): State<AppState>, request: Request) -> Respons
 
     let forward = route.strip_prefix("/v1/").unwrap_or(&route).to_string();
     let url = state.config.upstream_url(&forward);
+    state.indicators.incr(Count::PassthroughForwards);
     let upstream = match send_upstream(&state, method, &url, &headers, None, Some(body)).await {
         Ok(response) => response,
         Err(response) => return response,
@@ -1717,7 +1818,14 @@ async fn passthrough(State(state): State<AppState>, request: Request) -> Respons
         }
     };
     let response = body_response(status, bytes, None);
-    with_headers(response, &out_headers)
+    let response = with_headers(response, &out_headers);
+    // The one entrance that can skip the masking layer says so, per response:
+    // `X-Mask-Masked: 0` alone reads as "nothing to mask", which is a different
+    // fact from "masking never ran". Set after the upstream headers so a
+    // compromised upstream cannot answer with its own `X-Mask-*` values.
+    let mut indicators = request_headers(&RequestMeasure::default(), &state.config, &forward);
+    indicators.push(("X-Mask-Unmasked".to_string(), "true".to_string()));
+    with_headers(response, &indicators)
 }
 
 // --- streaming ---------------------------------------------------------------
@@ -2152,6 +2260,24 @@ async fn proxy_streaming(
 // --- server ------------------------------------------------------------------
 
 /// Run the gateway until Ctrl-C.
+/// Say it once, at startup, when the config opens a path the masking layer never
+/// sees. The operator changed one setting; the guarantee changed with it, so the
+/// warning names the paths and what still holds on them.
+fn warn_on_widened_passthrough(config: &GatewayConfig) {
+    let widened = config.widened_passthrough();
+    if widened.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        paths = %widened.join(", "),
+        "gateway.passthrough_allowlist forwards these paths without masking: requests on them \
+         reach the upstream as sent (the outbound leak gate still refuses a detected value, but \
+         nothing in them is rewritten). Every other entrance is unchanged. Keep the list at its \
+         default ({}) unless the schema genuinely cannot carry PII",
+        config::DEFAULT_PASSTHROUGH_ALLOWLIST.join(", ")
+    );
+}
+
 pub async fn serve(mut config: GatewayConfig) -> anyhow::Result<()> {
     crate::install_crypto_provider();
     // Bind before announcing anything: a token printed for a gateway that then
@@ -2176,6 +2302,7 @@ pub async fn serve(mut config: GatewayConfig) -> anyhow::Result<()> {
             ),
         }
     }
+    warn_on_widened_passthrough(&config);
     let app = create_app(config.clone(), None);
     let bound = listener.local_addr().unwrap_or_else(|_| {
         addr.parse()
@@ -2261,6 +2388,7 @@ mod tests {
             dictionary: Arc::new(RwLock::new(dictionary)),
             dictionary_watch: Arc::new(Mutex::new(DictionaryWatch::default())),
             indicators: Arc::new(Indicators::new()),
+            image_gate: crate::images::ImageGate::drop_all(),
             session: Some(shared.clone()),
             admin_human_token: None,
             handoff_failures: Arc::new(Mutex::new(HashMap::new())),
@@ -2275,5 +2403,39 @@ mod tests {
 
         let capacity = state.with_session(|session| session.pseudonyms.len());
         assert_eq!(capacity, 0);
+    }
+
+    fn warn_with(config: &GatewayConfig) -> String {
+        let log = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(log.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || warn_on_widened_passthrough(config));
+        let logged = log.0.lock().unwrap().clone();
+        String::from_utf8(logged).unwrap()
+    }
+
+    /// The one setting that opens a weaker path is announced once at startup,
+    /// naming the paths and what still holds on them.
+    #[test]
+    fn widened_passthrough_is_warned_about_at_startup() {
+        let config = GatewayConfig {
+            passthrough_allowlist: vec!["/v1/models".to_string(), "/v1/embeddings".to_string()],
+            ..GatewayConfig::default()
+        };
+        let logged = warn_with(&config);
+        assert!(logged.contains("/v1/embeddings"), "{logged}");
+        assert!(logged.contains("without masking"), "{logged}");
+        assert!(logged.contains("leak gate"), "{logged}");
+    }
+
+    /// The shipped allowlist is not a widening: warning there would train the
+    /// operator to ignore the warning that matters.
+    #[test]
+    fn default_passthrough_is_silent_at_startup() {
+        let logged = warn_with(&GatewayConfig::default());
+        assert!(logged.is_empty(), "{logged}");
     }
 }

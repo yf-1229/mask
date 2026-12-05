@@ -51,8 +51,10 @@ There is no weaker path.
 The Anthropic Messages protocol is accepted in a model-agnostic way:
 
 - Requests are translated to the OpenAI chat shape *before* masking and the
-  leak gate run — no low road is created. Unsupported blocks (images, etc.) are
-  dropped: deny by default
+  leak gate run — no low road is created. Unsupported blocks (thinking, …) are
+  dropped: deny by default. Base64 image blocks translate to OpenAI
+  `image_url` parts and then pass through the same image policy as the OpenAI
+  entrance (see below)
 - `tools` / `tool_use` / `tool_result` agent loops are translated. Tool
   arguments are **restored** because they execute locally; tool results are
   masked on the next turn like any other input
@@ -145,6 +147,54 @@ anything it misses belongs in `dictionary.tsv` — that is the highest-trust lay
 and beats the built-in detector on span ties. `mask audit` points at the likely
 misses in your own files (unmasked names before an honorific), registering one is
 `mask dict add`, and a running gateway takes it without losing the table.
+
+## Images (`gateway.images`)
+
+An image is the one content channel the text detector cannot read, so both
+entrances share one policy — configured in `mask.toml`, reported in `/status`
+and in the `X-Mask-Images` response header (counts only, never contents):
+
+| `gateway.images` | Behaviour |
+|---|---|
+| `"drop"` (default) | Image pixels never leave. The part is replaced by a neutral note so the model knows an image existed |
+| `"ocr"` | Opt-in feature: the image's text is OCR'd and run through the same detector as any other text. If it flags an entity, the pixels are still dropped — but the model receives the *masked* OCR text instead, so it keeps the content and loses the values. Unreadable, oversized (25 MP / 32 MiB) or text-free images fail closed to drop |
+| `"pass"` | Forward unexamined — an explicit, human-recorded opt-out of the guarantee, like `leak_gate = "warn"` |
+
+URL-sourced images are never fetched (that would make the gateway an SSRF
+vector) and are dropped under every mode.
+
+### The `ocr` feature (opt-in add-on)
+
+The default build has no OCR: `cargo install mask-gateway` gives you `drop` /
+`pass` only. Building with `--features ocr` adds pure-Rust ONNX inference
+(tract — no onnxruntime, no Python, the single-binary promise holds) running
+PP-OCRv4 models: text detection (`ch_PP-OCRv4_det`) and Japanese recognition
+(`japan_PP-OCRv4_rec`), both Apache-2.0.
+
+The models are opt-in data files, exactly like `dictionary.tsv`. Place
+`det.onnx`, `rec.onnx` and `japan_dict.txt` in a directory and either set
+`gateway.ocr_models = "…"` or use the default search order: `ocr-models/`
+next to the binary, then `~/.config/mask/ocr-models/`. One-time download
+(Apache-2.0 mirrors of the official PP-OCRv4 models):
+
+```sh
+mkdir ocr-models
+curl -sL -o ocr-models/det.onnx \
+  https://huggingface.co/cycloneboy/ch_PP-OCRv4_det_infer/resolve/main/model.onnx
+curl -sL -o ocr-models/rec.onnx \
+  https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/main/model.onnx
+curl -sL -o ocr-models/japan_dict.txt \
+  https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/main/japan_dict.txt
+```
+
+A build without the
+feature refuses `gateway.images = "ocr"` at startup rather than silently
+forwarding; with the feature, a missing or broken model directory degrades the
+gateway to `drop` (never `pass`) and says so at startup and in the posture.
+
+Cost, stated plainly: OCR runs in the request path — a fraction of a second to
+a few seconds per image on CPU — and a photo with no readable text cannot be
+vouched for, so under `"ocr"` it is dropped rather than passed.
 
 ## Reliability indicators
 
@@ -473,6 +523,11 @@ admin_require_human = true   # export/import also need the token printed on this
 agent_host_guard = true      # refuse `mask serve` from an AI agent's shell
 status_public = false        # publish the /status snapshot (numbers only)
                              # false means /status requires gateway.token like any entrance
+# images = "drop"             # image policy: "drop" (default) / "ocr" (needs the ocr
+                             # feature + model files) / "pass" (explicitly unexamined).
+                             # See the Images section above
+# ocr_models = "..."          # OCR model directory (unset: ocr-models/ next to the
+                             # binary, then ~/.config/mask/ocr-models/)
 ```
 
 Environment variables override the file: `MASK_SERVER_HOST`, `MASK_SERVER_PORT`,
@@ -492,8 +547,10 @@ Dictionary types: `person` / `org` / `location` / `address` / `phone` / `email` 
 
 ## Current limitations
 
-- The Anthropic-compatible entrance translates text and tool blocks. Unsupported
-  blocks (images, thinking, …) are dropped — deny by default
+- The Anthropic-compatible entrance translates text and tool blocks. Thinking
+  and other unsupported blocks are dropped — deny by default. Images follow
+  `gateway.images` (default `drop`, the opt-in `ocr` feature, explicit `pass`);
+  see the Images section above
 - Built-in name detection is lexicon-based, not statistical: unfamiliar names and
   rare orthographies need an entry in `dictionary.tsv` (`mask dict add`).
   Additions are live; removals wait for a restart, so a reload cannot quietly
@@ -507,7 +564,7 @@ Dictionary types: `person` / `org` / `location` / `address` / `phone` / `email` 
 ## Tests
 
 ```sh
-cargo test          # 252 tests
+cargo test          # 273 tests (plus an `#[ignore]`d real-model OCR test — run it with `--features ocr`, a model directory and `cargo test --release ... -- --ignored`)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
