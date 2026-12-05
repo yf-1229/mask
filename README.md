@@ -1,8 +1,8 @@
 # mask — a PII pseudonymization gateway for LLM APIs
 
 [![CI](https://github.com/yf-1229/mask/actions/workflows/ci.yml/badge.svg)](https://github.com/yf-1229/mask/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](LICENSE)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-35d0ba.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/LICENSE)
+[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
 [![Windows · macOS · Linux](https://img.shields.io/badge/native-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-35d0ba.svg)](#install)
 
 **Real names never reach the model — and mask guarantees the way back.**
@@ -32,7 +32,7 @@ Website: **https://mask.branchead.com/** (static, single file, zero external req
 
 Part of the **branchead** series — series auth policy: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
 
-Japanese README: **[README.ja.md](README.ja.md)** ／ Questions and usage help:
+Japanese README: **[README.ja.md](https://github.com/yf-1229/mask/blob/main/README.ja.md)** ／ Questions and usage help:
 **[Discussions](https://github.com/yf-1229/mask/discussions)**
 
 ## Three entrances, one guarantee
@@ -558,9 +558,9 @@ responses — so "no external requests" is enforced rather than promised.
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for the threat model and how to report a
+See [SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md) for the threat model and how to report a
 vulnerability. Please do not open a public issue for a security report.
 
 ## License
 
-[MIT](LICENSE) © 2026 Yuta Fujiwara
+[MIT](https://github.com/yf-1229/mask/blob/main/LICENSE) © 2026 Yuta Fujiwara
