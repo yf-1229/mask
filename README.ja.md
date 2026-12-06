@@ -77,6 +77,9 @@ mask dict add 山田太郎                 # 用語を登録 (稼働中のゲー
 mask dict list                        # 登録済みの用語 (用語<TAB>タイプ)
 mask dict check                       # ファイル検証 (件数と行番号のみ)
 mask setup                            # 初回の設定を書く / --check で現状を点検
+mask setup --vault                    # ヴォールトを作成 (--import DIR で元データも封入)
+mask RAW/ WORK/                       # cp 的なエクスポート: WORK/ はマスク済みだけ
+mask restore WORK/notes.txt           # 擬似名を復元 (ヴォールトのパスフレーズ、人間の端末)
 mask update                           # このバイナリは最新か、PATH 上のどれが勝つか
 mask serve                            # ゲートウェイ起動
 ```
@@ -288,6 +291,48 @@ curl -s -X POST http://127.0.0.1:8080/admin/import \
 可能性は、argon2id のコスト (1回あたり256MiB)・パスフレーズ強度・
 有効期限の短さで抑える。
 
+### ヴォールトのワークフロー (`mask RAW/ WORK/` と `mask restore`)
+
+ゲートウェイを要さない境界です。LLM やエージェントが読むディレクトリには
+擬似名だけを置き、戻り道は人間の端末からしか開けない暗号化ヴォールトに
+置きます。
+
+```sh
+mask setup --vault                      # ヴォールト作成 (パスフレーズは2回・エコーなしで入力)
+mask setup --vault --import RAW/        # …元データも封入 (コピー。削除はしません)
+mask RAW/ WORK/                         # cp 的なエクスポート: WORK/ はマスク済みだけ
+mask restore WORK/notes.txt             # 擬似名を復元 (人間の端末)
+mask restore --original list.txt -o /tmp/list.txt   # ヴォールトの元データを1つ開ける
+```
+
+- **`mask <src> <dst>` がエクスポートです。** `src` はディレクトリ、`dst` は
+  新規または空のみ (既存ツリーへのマージは `--force` 無しで拒否。半分だけ
+  マスクされた混在ツリーは「完成して見えて完成していない」唯一の出力だから)。
+  元ツリーは絶対に変更しません。
+- **ファイル種別ごとに fail-closed。** UTF-8 テキストはマスクして出力。
+  画像は既定で除外 (feature `ocr` とモデルがあれば中のテキストを抽出して
+  マスクし、ピクセルは絶対にコピーしません)。それ以外は除外して件数報告、
+  `--copy-unknown` は人間の記録された選択としてそのままコピー。シンボリック
+  リンクは辿りません。レポートは件数・相対パス・取りこぼし候補の行番号のみで、
+  実値は出しません。`--strict` は候補があれば exit 1。
+- **エクスポートは復元可能、クイックマスクは片道。** `mask <src> <dst>` は
+  対応表をヴォールトに記録するので、後日 `mask restore` で戻せます。
+  `mask ファイル` / `mask '…'` は従来どおり片道で、ディスクに対応表を残しません。
+- **パスフレーズは端末からの入力のみ。** フラグ・環境変数・ファイルの形は
+  ありません。スクリプトから渡せるパスフレーズはエージェントからも渡せる、
+  ということだからです。10回間違えるとヴォールトは施錠され、`attempts.json`
+  を手で消すのが唯一の解除手段です (CLI に解除コマンドはありません)。
+  **パスフレーズを失うとヴォールトは失われます** — 復旧経路は作りません。
+  復旧経路は2本目の鍵だからです。
+- `mask setup --vault` / `mask RAW/ WORK/` / `mask restore` は `mask serve` と
+  同じく AI エージェントのシェルを拒否します (`--allow-agent-host` が明示的な
+  上書き)。
+- **`mask-guard`** (`harness/mask-guard/`、Vibe プラグイン) が最後の網です。
+  プロンプトを `mask check --json` (オフライン、件数のみ) で走査し、`mask` の
+  うち `check`/`audit` 以外のコマンドを拒否します。`on_violation = "halt"`
+  (既定) はメッセージを止めて人間に確認を求め、`"deny"` はメッセージを
+  マスク済み本文に置き換えて作業を続けます。
+
 ### CLI 契約
 
 シェル入口の約束を1枚にまとめます。どのコマンドがどこへ書き、終了コードが
@@ -301,6 +346,9 @@ curl -s -X POST http://127.0.0.1:8080/admin/import \
 | `mask setup` | パネル (`--print-env` なら export 行のみ) | プロンプト、次の一手 | 書き出した | 設定が既にあり `--force` 無し | `--upstream` が http(s) でない |
 | `mask setup --check` | doctor パネル (canary 込み) | — | 直すところが無い | 直すところがある、または設定が無い | — |
 | `mask setup --print-env` | export 行のみ | `left untouched` | 出力した | — | `--check` と併用 |
+| `mask setup --vault` | — | 作成/既存の案内、次の一手 | 作成した、または既存を維持 | パスフレーズが一致しない | `--check`/`--upstream`/`--no-prompt` と併用 |
+| `mask RAW/ WORK/` | — | 件数・除外理由・取りこぼし行番号・ヴォールト要約 | 書き出した | 出力先が空でない、ヴォールトが無い、`--strict` で取りこぼし候補 | ディレクトリでない、出力先がソース内 |
+| `mask restore ファイル` | 復元済み本文 (または封入した元データ) | 件数のみ | 復元した | — | 入力が無い |
 | `mask update` | PATH 表、または `--json` | 次の一手 | やることが無い (または `--offline`) | 新しい版・影を作るコピー・照会失敗 | — |
 
 裏にある規則は2つだけです:

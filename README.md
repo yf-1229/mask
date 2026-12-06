@@ -81,6 +81,9 @@ mask dict add 山田太郎             # register a term; a running gateway pick
 mask dict list                    # what the gateway knows (term<TAB>type)
 mask dict check                   # validate the file; counts and line numbers
 mask setup                        # write the config the first time, or --check the one you have
+mask setup --vault                # create the vault (`--import DIR` seals originals in too)
+mask RAW/ WORK/                   # cp-shaped export: WORK/ gets masked files only
+mask restore WORK/notes.txt       # resolve the pseudonyms (vault passphrase, human terminal)
 mask update                       # is this binary current, and which `mask` wins on PATH?
 mask serve                        # start the gateway
 ```
@@ -142,6 +145,48 @@ mask serve                        # start the gateway
   visible before a request is refused
 - No API-key spoofing to worry about: the CLI only uses `gateway.token` as a Bearer
 
+### The vault workflow (`mask RAW/ WORK/` and `mask restore`)
+
+A boundary that needs no gateway: the directory an LLM or an agent reads holds
+pseudonyms only, and the way back lives in an encrypted vault that only a
+human's terminal can open.
+
+```sh
+mask setup --vault                      # create the vault (passphrase typed twice, echo off)
+mask setup --vault --import RAW/        # …and seal the originals in (a copy; nothing is deleted)
+mask RAW/ WORK/                         # cp-shaped export: WORK/ gets masked files only
+mask restore WORK/notes.txt             # resolve the pseudonyms (a human's terminal)
+mask restore --original list.txt -o /tmp/list.txt   # unseal one original from the vault
+```
+
+- **`mask <src> <dst>` is the export.** `src` must be a directory; `dst` must
+  be new or empty (merging into an existing tree is refused unless `--force`,
+  because a half-masked mixed tree is the one output that looks complete and is
+  not). The source is never modified.
+- **Every file type fails closed.** UTF-8 text is masked. Images are excluded —
+  with the `ocr` feature and its models, the text inside is extracted and
+  masked instead, and the pixels are never copied. Anything else is excluded
+  and counted; `--copy-unknown` copies it verbatim as a recorded human choice.
+  Symlinks are never followed. The report carries counts, relative paths and
+  likely-miss line numbers, never a value; `--strict` exits 1 on a likely miss.
+- **The export is restorable; quick mask is not.** `mask <src> <dst>` records
+  its mapping in the vault, so `mask restore` resolves it next week. `mask FILE`
+  and `mask '…'` stay one-way, with no table on disk.
+- **The passphrase is typed on a terminal only.** There is no flag, environment
+  variable or file form: a passphrase that can arrive from a script can arrive
+  from an agent. Ten wrong attempts lock the vault; removing `attempts.json` by
+  hand is the only reset (a deliberate human act, and no CLI command does it).
+  **A lost passphrase means the vault is lost** — there is no recovery, by
+  design, because a recovery path is a second key.
+- `mask setup --vault`, `mask RAW/ WORK/` and `mask restore` refuse an AI
+  agent's shell exactly as `mask serve` does; `--allow-agent-host` is the
+  explicit override.
+- **`mask-guard`** (`harness/mask-guard/`, a Vibe plugin) is the last net: it
+  scans a prompt for raw PII with `mask check --json` (offline, counts only) and
+  refuses any `mask` command except `check`/`audit`. `on_violation = "halt"`
+  (the default) blocks the message and asks for a human; `"deny"` replaces the
+  message with its masked text and lets the work continue.
+
 ### CLI contract
 
 One table for the shell entrance: what a command writes where, and what its exit
@@ -155,6 +200,9 @@ status means. Tests pin it cell by cell (`tests/cli.rs`).
 | `mask setup` | panel — or only the export lines with `--print-env` | prompts, next steps | written | the config already exists and `--force` was not given | `--upstream` is not http(s) |
 | `mask setup --check` | the doctor panel, including the masking canary | — | nothing to fix | something to fix, or no config | — |
 | `mask setup --print-env` | export lines only | `left untouched` | printed | — | `--check` was also given |
+| `mask setup --vault` | — | created/kept messages, next steps | created, or kept as it was | the passphrases differ | `--check`/`--upstream`/`--no-prompt` were also given |
+| `mask RAW/ WORK/` | — | counts, exclusions, likely-miss lines, vault summary | written | a non-empty destination, a missing vault, `--strict` found a likely miss | not a directory, or a destination inside the source |
+| `mask restore FILE` | restored text (or the unsealed original) | counts only | resolved | — | no input |
 | `mask update` | PATH table, or `--json` | next steps | nothing to do (or `--offline`) | a newer release, a shadowing copy, or the lookup failed | — |
 
 Two rules behind the table:

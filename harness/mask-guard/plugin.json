@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mask-guard",
+  "version": "0.1.0",
+  "description": "Halt/deny guard for the mask vault workflow: refuses a prompt that carries raw PII and any mask command that is not `check`/`audit`.",
+  "license": "MIT",
+  "keywords": ["pii", "privacy", "mask", "guard"],
+  "extensions": {
+    "ai.mistral.vibe": {
+      "schemaVersion": 1,
+      "displayName": "mask-guard"
+    }
+  }
+}

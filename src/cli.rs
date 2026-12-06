@@ -5,7 +5,10 @@
 //!
 //! ```text
 //! mask setup          # write a config the first time (a human's terminal)
+//! mask setup --vault  # create the vault the export records its mapping in
 //! mask FILE           # quick mask: FILE → FILE_masked, one way
+//! mask RAW/ WORK/     # cp-shaped export: WORK/ gets masked files only
+//! mask restore FILE   # resolve the pseudonyms from the vault (a human's terminal)
 //! mask '...'          # quick mask a string, same contract as `mask check`
 //! mask check '...'    # dry-run: what would be masked, no network, no LLM
 //! mask audit FILE     # dry-run over files, plus likely-miss line numbers
@@ -74,7 +77,7 @@ fn light(ok: bool, colorize: bool) -> String {
     // token that *is* a subcommand name always wins, so the existing commands
     // keep their meaning; a file called `check` is masked by naming it
     // `./check`, which is not a subcommand.
-    after_help = "Quick mask (no subcommand):\n  mask notes.md          # notes_masked.md next to it, one way\n  mask '090-1234-5678'   # masked text on stdout, like `mask check`\n  mask < notes.md        # stdin; --force overwrites, --stdout prints"
+    after_help = "Quick mask (no subcommand):\n  mask notes.md          # notes_masked.md next to it, one way\n  mask '090-1234-5678'   # masked text on stdout, like `mask check`\n  mask < notes.md        # stdin; --force overwrites, --stdout prints\n  mask RAW/ WORK/        # cp-shaped export of a masked working copy (needs a vault)"
 )]
 struct Cli {
     /// path to mask.toml (default: $MASK_CONFIG or ./mask.toml)
@@ -101,6 +104,18 @@ struct Cli {
     #[arg(long)]
     strict: bool,
 
+    /// export: copy files this build cannot vouch for verbatim (a recorded choice)
+    #[arg(long = "copy-unknown")]
+    copy_unknown: bool,
+
+    /// export/restore: run even though this shell belongs to an AI agent
+    #[arg(long = "allow-agent-host")]
+    allow_agent_host: bool,
+
+    /// export/restore: the vault directory (default: $XDG_CONFIG_HOME/mask/vault)
+    #[arg(long = "vault-path", value_name = "DIR")]
+    vault_path: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -115,6 +130,10 @@ enum Command {
         /// to stderr (local opt-in; the gateway never prints raw values)
         #[arg(long)]
         explain: bool,
+        /// replace the human indicator panel on stderr with one JSON line
+        /// (counts only, never values) — the contract `mask-guard` parses
+        #[arg(long)]
+        json: bool,
     },
     /// dry-run over files: mask, then point at likely detection misses
     Audit {
@@ -197,6 +216,19 @@ enum Command {
         /// empty key (a pipe, CI, or a key supplied by the environment)
         #[arg(long)]
         no_prompt: bool,
+        /// set up the vault that `mask <src> <dst>` records its mapping in
+        #[arg(
+            long,
+            conflicts_with_all = ["check", "print_env", "upstream", "no_prompt"]
+        )]
+        vault: bool,
+        /// vault directory (default: $XDG_CONFIG_HOME/mask/vault)
+        #[arg(long = "vault-path", value_name = "DIR", requires = "vault")]
+        vault_path: Option<PathBuf>,
+        /// seal the original files of this directory into the vault (a copy;
+        /// nothing is deleted, and the plaintext stays where it is)
+        #[arg(long, value_name = "DIR", requires = "vault")]
+        import: Option<PathBuf>,
     },
     /// is this binary the newest one, and which `mask` on PATH wins?
     Update {
@@ -208,6 +240,23 @@ enum Command {
         json: bool,
         #[arg(long, default_value_t = 5.0)]
         timeout: f64,
+    },
+    /// restore pseudonyms to real values from the vault (a human's terminal)
+    Restore {
+        /// masked text file ('-' or none: stdin)
+        file: Option<PathBuf>,
+        /// restore one original sealed in by `mask setup --vault --import DIR`
+        #[arg(long, value_name = "PATH")]
+        original: Option<String>,
+        /// write the restored output here instead of stdout
+        #[arg(long, short = 'o', value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// vault directory (default: $XDG_CONFIG_HOME/mask/vault)
+        #[arg(long = "vault-path", value_name = "DIR")]
+        vault_path: Option<PathBuf>,
+        /// restore even though this shell belongs to an AI agent
+        #[arg(long)]
+        allow_agent_host: bool,
     },
     /// start the gateway (same as `mask-server`)
     #[command(alias = "server")]
@@ -280,6 +329,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
             upstream,
             allow_agent_host,
             no_prompt,
+            vault,
+            vault_path,
+            import,
         }) => cmd_setup(
             SetupOptions {
                 check,
@@ -288,6 +340,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 upstream,
                 allow_agent_host,
                 no_prompt,
+                vault,
+                vault_path,
+                import,
             },
             cli.config.as_deref(),
             colorize,
@@ -325,6 +380,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 stdout: flags.stdout || cli.stdout,
                 text: flags.text || cli.text,
                 strict: flags.strict || cli.strict,
+                copy_unknown: flags.copy_unknown || cli.copy_unknown,
+                allow_agent_host: flags.allow_agent_host || cli.allow_agent_host,
+                vault_path: flags.vault_path.or(cli.vault_path.clone()),
             };
             let config = GatewayConfig::load(cli.config.as_deref())?;
             cmd_quick_mask(&input, &flags, &config, colorize)
@@ -332,7 +390,11 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(command) => {
             let config = GatewayConfig::load(cli.config.as_deref())?;
             match command {
-                Command::Check { text, explain } => cmd_check(&text, explain, &config, colorize),
+                Command::Check {
+                    text,
+                    explain,
+                    json,
+                } => cmd_check(&text, explain, json, &config, colorize),
                 Command::Audit {
                     files,
                     strict,
@@ -376,6 +438,23 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     )
                     .await
                 }
+                Command::Restore {
+                    file,
+                    original,
+                    out,
+                    vault_path,
+                    allow_agent_host,
+                } => cmd_restore(
+                    RestoreOptions {
+                        file,
+                        original,
+                        out,
+                        vault_path,
+                        allow_agent_host,
+                    },
+                    &config,
+                    colorize,
+                ),
                 Command::Serve { .. }
                 | Command::Setup { .. }
                 | Command::Update { .. }
@@ -1117,6 +1196,7 @@ fn read_stdin_text() -> Option<String> {
 fn cmd_check(
     args: &[String],
     explain: bool,
+    json: bool,
     config: &GatewayConfig,
     colorize: bool,
 ) -> Result<i32> {
@@ -1130,6 +1210,30 @@ fn cmd_check(
     // labels only, so enabling it cannot change what is masked.
     let explanations = explain.then(|| session.explain(&text));
     println!("{masked}");
+    if json {
+        // One machine-readable line on stderr, counts only: the contract
+        // `mask-guard` parses to decide "this message carries PII". stdout
+        // stays the masked text so `--json` composes with pipes.
+        let mut by_type = serde_json::Map::new();
+        for entity in &result.entities {
+            let entry = by_type
+                .entry(entity.kind.as_str().to_string())
+                .or_insert_with(|| json!(0));
+            if let Some(count) = entry.as_u64() {
+                *entry = json!(count + 1);
+            }
+        }
+        let suspicions = scan_suspicions(&text, &result);
+        eprintln!(
+            "{}",
+            serde_json::to_string(&json!({
+                "entities": result.entities.len(),
+                "by_type": by_type,
+                "suspicions": suspicions.len(),
+            }))?
+        );
+        return Ok(0);
+    }
     eprintln!("{}", paint("[mask check]", DIM, colorize));
     eprintln!("{}", render_check(&masked, &result, colorize));
     if let Some(explanations) = explanations {
@@ -1361,17 +1465,30 @@ pub struct QuickFlags {
     pub text: bool,
     /// exit 1 when a likely miss is found, like `mask audit --strict`
     pub strict: bool,
+    /// export: copy files this build cannot vouch for verbatim
+    pub copy_unknown: bool,
+    /// export/restore: run even though this shell belongs to an AI agent
+    pub allow_agent_host: bool,
+    /// export: the vault directory (default: the user config directory's)
+    pub vault_path: Option<PathBuf>,
 }
 
 fn parse_quick_args(args: &[String]) -> Result<(Vec<String>, QuickFlags), String> {
     let mut input = Vec::with_capacity(args.len());
     let mut flags = QuickFlags::default();
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--force" => flags.force = true,
             "--stdout" => flags.stdout = true,
             "--text" => flags.text = true,
             "--strict" => flags.strict = true,
+            "--copy-unknown" => flags.copy_unknown = true,
+            "--allow-agent-host" => flags.allow_agent_host = true,
+            "--vault-path" => match args.next() {
+                Some(path) => flags.vault_path = Some(PathBuf::from(path)),
+                None => return Err("--vault-path needs a directory".to_string()),
+            },
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!(
                     "unknown option {other} for quick mask — `mask --help` lists the commands"
@@ -1488,6 +1605,23 @@ fn cmd_quick_mask(
     config: &GatewayConfig,
     colorize: bool,
 ) -> Result<i32> {
+    // `mask DIR DST` is the cp-shaped export. A directory can never be
+    // quick-masked, so the shape is unambiguous; one directory argument keeps
+    // the old refusal (the message names the missing destination).
+    if args.len() == 2 && !flags.text && !flags.stdout {
+        let src = Path::new(&args[0]);
+        if src.is_dir() {
+            return cmd_export(src, Path::new(&args[1]), flags, config, colorize);
+        }
+    }
+    if args.len() == 1 && !flags.text && Path::new(&args[0]).is_dir() {
+        eprintln!("error: {} is a directory", args[0]);
+        eprintln!(
+            "hint: name the destination — `mask {} <dst>` writes a masked working copy there",
+            args[0]
+        );
+        return Ok(2);
+    }
     let input = match resolve_quick_input(args, flags) {
         Ok(input) => input,
         Err(message) => {
@@ -1630,6 +1764,13 @@ fn one_way_note(colorize: bool) -> String {
 /// Same shape as `mask dict add`: a reader never sees a half-written file, and
 /// the permissions are set on the open handle rather than after the fact.
 fn write_file_atomic(path: &Path, text: &str, mode: u32) -> Result<()> {
+    write_bytes_atomic(path, text.as_bytes(), mode)
+}
+
+/// The same write for a payload that is not text: an encrypted original can be
+/// any bytes, and `mask restore --original … -o FILE` must not round-trip them
+/// through `from_utf8_lossy`.
+fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
 
     let parent = path
@@ -1659,7 +1800,7 @@ fn write_file_atomic(path: &Path, text: &str, mode: u32) -> Result<()> {
         let mut file = options
             .open(&temp)
             .with_context(|| format!("cannot write {}", temp.display()))?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
     if let Err(error) = std::fs::rename(&temp, path) {
@@ -1678,6 +1819,9 @@ struct SetupOptions {
     upstream: Option<String>,
     allow_agent_host: bool,
     no_prompt: bool,
+    vault: bool,
+    vault_path: Option<PathBuf>,
+    import: Option<PathBuf>,
 }
 
 /// Default upstream for a new config, same as `GatewayConfig::default()`.
@@ -1690,6 +1834,14 @@ const PROXY_VARIABLES: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO
 fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Result<i32> {
     if opts.check {
         return cmd_setup_check(config, colorize);
+    }
+    if opts.vault {
+        return cmd_setup_vault(
+            opts.vault_path.as_deref(),
+            opts.import.as_deref(),
+            opts.allow_agent_host,
+            colorize,
+        );
     }
     // The file this writes holds the upstream key, so it is a human's action
     // for the same reason `mask serve` is. Checked before any file is read.
@@ -2593,6 +2745,494 @@ pub fn render_setup_check(path: &Path, lines: &[CheckLine], colorize: bool) -> S
     out.join("\n")
 }
 
+// --- vault workflow: setup --vault, export, restore --------------------------
+
+/// Resolve the vault directory: `--vault-path`, else the user config
+/// directory's `vault/` (mode 600, outside any checkout).
+fn vault_at(path: Option<&Path>) -> crate::vault::Vault {
+    match path {
+        Some(path) => crate::vault::Vault::at(path),
+        None => crate::vault::Vault::at(crate::vault::Vault::default_dir()),
+    }
+}
+
+/// Read a passphrase from the controlling terminal.
+///
+/// There is deliberately no flag, environment variable or file form: a
+/// passphrase that can arrive from anything but a human's keyboard can arrive
+/// from an agent's script, and this is the one secret that keeps the mapping
+/// table a human's alone. A non-terminal therefore fails instead of falling
+/// back to stdin.
+fn prompt_passphrase(label: &str) -> Result<String> {
+    use std::io::{BufRead, Write};
+    #[cfg(not(unix))]
+    {
+        // No `/dev/tty` to open: the terminal check is stdin's, and echo stays
+        // on. Both stated in the README; every other property (no flag,
+        // environment variable or file form) holds.
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "the passphrase is typed on a terminal only (no flag, environment variable \
+                 or file form)"
+            );
+        }
+        let mut out = std::io::stderr();
+        write!(out, "{label}: ")?;
+        out.flush()?;
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .context("cannot read the passphrase")?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    #[cfg(unix)]
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context(
+            "the passphrase is typed on a terminal only (no flag, environment variable or file form)",
+        )?;
+    let mut out = tty
+        .try_clone()
+        .context("cannot open the terminal for the passphrase")?;
+    let mut reader = std::io::BufReader::new(tty);
+    write!(out, "{label}: ")?;
+    out.flush()?;
+    let guard = EchoGuard::disable(out.try_clone()?);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line);
+    drop(guard);
+    writeln!(out)?;
+    out.flush()?;
+    read.context("cannot read the passphrase")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Turn terminal echo off while a passphrase is typed, and back on however
+/// this scope ends (including a read error).
+struct EchoGuard {
+    tty: std::fs::File,
+    disabled: bool,
+}
+
+impl EchoGuard {
+    #[cfg(unix)]
+    fn disable(tty: std::fs::File) -> Self {
+        let disabled = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::from(tty.try_clone().unwrap_or_else(
+                |_| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("/dev/tty")
+                        .expect("/dev/tty is open")
+                },
+            )))
+            .status()
+            .is_ok_and(|status| status.success());
+        EchoGuard { tty, disabled }
+    }
+
+    #[cfg(not(unix))]
+    fn disable(tty: std::fs::File) -> Self {
+        // Windows has no `stty`; the passphrase is read with echo on and the
+        // manual says so. Every other property (TTY only, no flag) holds.
+        EchoGuard {
+            tty,
+            disabled: false,
+        }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        if !self.disabled {
+            return;
+        }
+        if let Ok(clone) = self.tty.try_clone() {
+            let _ = std::process::Command::new("stty")
+                .arg("echo")
+                .stdin(std::process::Stdio::from(clone))
+                .status();
+        }
+    }
+}
+
+fn cmd_setup_vault(
+    dir: Option<&Path>,
+    import: Option<&Path>,
+    allow_agent_host: bool,
+    colorize: bool,
+) -> Result<i32> {
+    // The vault holds the re-identification key, so creating it is a human's
+    // action for the same reason `mask serve` is.
+    refuse_agent_host_for(
+        "create the vault",
+        &GatewayConfig::from_env(),
+        allow_agent_host,
+    )?;
+    let vault = vault_at(dir);
+    let mut passphrase = None;
+    if vault.exists() {
+        eprintln!(
+            "{}",
+            paint(
+                &format!(
+                    "[mask setup] a vault already exists at {} (setup never overwrites it)",
+                    vault.dir().display()
+                ),
+                DIM,
+                colorize
+            )
+        );
+    } else {
+        let first = prompt_passphrase("new vault passphrase")?;
+        let again = prompt_passphrase("repeat the vault passphrase")?;
+        if first != again {
+            eprintln!("error: the passphrases differ — nothing was written");
+            return Ok(1);
+        }
+        if first.chars().count() < 12 {
+            eprintln!(
+                "{}",
+                paint(
+                    "warning: a short passphrase is the weakest part of the offline-attack \
+                     boundary (there is no recovery: a lost passphrase loses the vault)",
+                    YELLOW,
+                    colorize
+                )
+            );
+        }
+        match vault.create(&first) {
+            Ok(()) => eprintln!(
+                "{}",
+                paint(
+                    &format!("[mask setup] vault created at {}", vault.dir().display()),
+                    GREEN,
+                    colorize
+                )
+            ),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(1);
+            }
+        }
+        passphrase = Some(first);
+    }
+    if let Some(src) = import {
+        let passphrase = match passphrase {
+            Some(passphrase) => passphrase,
+            None => prompt_passphrase("vault passphrase")?,
+        };
+        let table = match vault.open(&passphrase) {
+            Ok(table) => table,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(1);
+            }
+        };
+        match vault.import_originals(&passphrase, src) {
+            Ok(entries) => {
+                eprintln!(
+                    "{}",
+                    paint(
+                        &format!(
+                            "[mask setup] sealed {} file(s) from {} ({} record(s) in the table)",
+                            entries.len(),
+                            src.display(),
+                            table.records.len()
+                        ),
+                        DIM,
+                        colorize
+                    )
+                );
+                eprintln!(
+                    "{}",
+                    paint(
+                        "[mask setup] the plaintext was not deleted — removing it is your call",
+                        DIM,
+                        colorize
+                    )
+                );
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(1);
+            }
+        }
+    }
+    eprintln!(
+        "{}",
+        paint(
+            "next: `mask <src> <dst>` exports a masked working copy; `mask restore FILE` resolves it",
+            DIM,
+            colorize
+        )
+    );
+    Ok(0)
+}
+
+fn cmd_export(
+    src: &Path,
+    dst: &Path,
+    flags: &QuickFlags,
+    config: &GatewayConfig,
+    colorize: bool,
+) -> Result<i32> {
+    refuse_agent_host_for(
+        "export a masked working copy",
+        config,
+        flags.allow_agent_host,
+    )?;
+    let vault = vault_at(flags.vault_path.as_deref());
+    if !vault.exists() {
+        eprintln!("error: no vault at {}", vault.dir().display());
+        eprintln!(
+            "hint: create one with `mask setup --vault` (or name the directory with \
+             --vault-path) — the export records its mapping there, so `mask restore` \
+             can resolve it later"
+        );
+        return Ok(1);
+    }
+    let passphrase = prompt_passphrase("vault passphrase")?;
+    let mut table = match vault.open(&passphrase) {
+        Ok(table) => table,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return Ok(1);
+        }
+    };
+    let mut session = session_for(config)?;
+    let options = crate::export::ExportOptions {
+        copy_unknown: flags.copy_unknown,
+        force: flags.force,
+        ocr_models: config.ocr_models.as_deref(),
+    };
+    let report = match crate::export::export_tree(&mut session, src, dst, &options) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return Ok(1);
+        }
+    };
+
+    // Merge the new bindings into the vault. An existing token never rebinds:
+    // restoring a working copy must not substitute a different person.
+    let mut added = 0usize;
+    let mut conflicts = 0usize;
+    for record in session.pseudonyms.export_records() {
+        match table
+            .records
+            .iter_mut()
+            .find(|existing| existing.token == record.token)
+        {
+            Some(existing) if existing.value == record.value => {
+                existing.occurrences += record.occurrences;
+            }
+            Some(_) => conflicts += 1,
+            None => {
+                table.records.push(crate::vault::VaultRecord {
+                    token: record.token,
+                    value: record.value,
+                    occurrences: record.occurrences,
+                });
+                added += 1;
+            }
+        }
+    }
+    if let Err(error) = vault.save(&passphrase, &table) {
+        eprintln!("error: the working copy is written but the vault could not record it: {error}");
+        return Ok(1);
+    }
+
+    render_export_report(
+        &report,
+        added,
+        conflicts,
+        table.records.len(),
+        dst,
+        colorize,
+    );
+    if flags.strict && !report.is_clean() {
+        eprintln!(
+            "{}",
+            paint(
+                "[mask export] --strict: a likely miss was found — register the term before sharing",
+                YELLOW,
+                colorize
+            )
+        );
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn render_export_report(
+    report: &crate::export::ExportReport,
+    added: usize,
+    conflicts: usize,
+    vault_records: usize,
+    dst: &Path,
+    colorize: bool,
+) {
+    eprintln!(
+        "{}",
+        paint(
+            &format!(
+                "[mask export] {} masked, {} excluded, {} copied verbatim → {}",
+                report.masked.len(),
+                report.excluded.len(),
+                report.copied_unknown.len(),
+                dst.display()
+            ),
+            DIM,
+            colorize
+        )
+    );
+    for excluded in &report.excluded {
+        eprintln!("  excluded {} — {}", excluded.path, excluded.reason);
+    }
+    for copied in &report.copied_unknown {
+        eprintln!(
+            "  {} copied verbatim --copy-unknown — its contents were never examined",
+            copied
+        );
+    }
+    for (path, lines) in crate::export::group_suspicions(&report.suspicions) {
+        let numbers: Vec<String> = lines.iter().map(usize::to_string).collect();
+        eprintln!(
+            "  {} likely miss(es) at line {} — a name this lexicon did not know?",
+            path,
+            numbers.join(", ")
+        );
+    }
+    eprintln!(
+        "{}",
+        paint(
+            &format!(
+                "[mask export] vault: {added} new binding(s), {conflicts} kept from before, \
+                 {vault_records} record(s) total"
+            ),
+            DIM,
+            colorize
+        )
+    );
+    eprintln!(
+        "{}",
+        paint(
+            "[mask export] the source tree was not modified; `mask restore FILE` resolves \
+             the pseudonyms (a human's terminal, the vault passphrase)",
+            DIM,
+            colorize
+        )
+    );
+}
+
+struct RestoreOptions {
+    file: Option<PathBuf>,
+    original: Option<String>,
+    out: Option<PathBuf>,
+    vault_path: Option<PathBuf>,
+    allow_agent_host: bool,
+}
+
+fn cmd_restore(opts: RestoreOptions, config: &GatewayConfig, colorize: bool) -> Result<i32> {
+    // Restoring is the human's side of the vault: it produces the values
+    // themselves, so it belongs to a human's terminal exactly as `serve` does.
+    refuse_agent_host_for("restore the mapping table", config, opts.allow_agent_host)?;
+    let vault = vault_at(opts.vault_path.as_deref());
+    if !vault.exists() {
+        eprintln!("error: no vault at {}", vault.dir().display());
+        eprintln!("hint: create one with `mask setup --vault`");
+        return Ok(1);
+    }
+    let passphrase = prompt_passphrase("vault passphrase")?;
+    if let Some(name) = opts.original.as_deref() {
+        let bytes = match vault.open_original(&passphrase, name) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(1);
+            }
+        };
+        match &opts.out {
+            Some(path) => write_bytes_atomic(path, &bytes, 0o600)?,
+            None => {
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+            }
+        }
+        eprintln!(
+            "{}",
+            paint(
+                &format!("[mask restore] {name} — {} byte(s)", bytes.len()),
+                DIM,
+                colorize
+            )
+        );
+        return Ok(0);
+    }
+
+    let text = match &opts.file {
+        Some(path) if path.to_str() != Some("-") => std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?,
+        _ => match read_stdin_text() {
+            Some(text) => text,
+            None => {
+                eprintln!("error: no input: name a masked file or pipe the text");
+                return Ok(2);
+            }
+        },
+    };
+    let table = match vault.open(&passphrase) {
+        Ok(table) => table,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return Ok(1);
+        }
+    };
+    let mut map = crate::replace::PseudonymMap::with_capacity(table.records.len().max(1) as u32);
+    let mut invalid = 0usize;
+    for record in &table.records {
+        if map.import_record(&record.token, &record.value, record.occurrences)
+            == crate::replace::ImportStatus::Invalid
+        {
+            invalid += 1;
+        }
+    }
+    let restored = crate::restore::restore(&text, &map);
+    match &opts.out {
+        Some(path) => write_file_atomic(path, &restored.text, 0o600)?,
+        None => println!("{}", restored.text),
+    }
+    eprintln!(
+        "{}",
+        paint(
+            &format!(
+                "[mask restore] {} token(s) resolved, {} unresolved, {} record(s) in the vault{}",
+                restored.restored,
+                restored.unresolved_tokens.len(),
+                table.records.len(),
+                if invalid > 0 {
+                    format!(", {invalid} unusable record(s) skipped")
+                } else {
+                    String::new()
+                }
+            ),
+            DIM,
+            colorize
+        )
+    );
+    for warning in &restored.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(0)
+}
+
 fn cmd_setup_check(config: Option<&Path>, colorize: bool) -> Result<i32> {
     let resolved = match GatewayConfig::resolve_path(config) {
         Ok(resolved) => resolved,
@@ -3130,4 +3770,51 @@ async fn cmd_session(
     }
     println!("{}", render_session(&snapshot, full, values, colorize));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn quick_flags_are_read_from_the_tail() {
+        let (input, flags) =
+            parse_quick_args(&args(&["notes.md", "--force", "--strict"])).expect("parses");
+        assert_eq!(input, args(&["notes.md"]));
+        assert!(flags.force && flags.strict);
+        assert!(!flags.stdout && !flags.copy_unknown);
+    }
+
+    #[test]
+    fn the_vault_path_is_a_quick_flag_with_a_value() {
+        let (input, flags) =
+            parse_quick_args(&args(&["raw/", "work/", "--vault-path", "/tmp/vault"]))
+                .expect("parses");
+        assert_eq!(input, args(&["raw/", "work/"]));
+        assert_eq!(flags.vault_path, Some(PathBuf::from("/tmp/vault")));
+    }
+
+    #[test]
+    fn a_quick_flag_that_needs_a_value_says_so() {
+        let error = parse_quick_args(&args(&["raw/", "work/", "--vault-path"]))
+            .expect_err("refuses a missing value");
+        assert!(error.contains("--vault-path needs a directory"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_quick_flag_is_refused() {
+        let error = parse_quick_args(&args(&["notes.md", "--nope"])).expect_err("refuses");
+        assert!(error.contains("unknown option --nope"), "{error}");
+    }
+
+    #[test]
+    fn the_agent_override_is_a_quick_flag_too() {
+        let (_input, flags) =
+            parse_quick_args(&args(&["raw/", "work/", "--allow-agent-host"])).expect("parses");
+        assert!(flags.allow_agent_host);
+    }
 }

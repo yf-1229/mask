@@ -116,6 +116,43 @@ being only a line in a config file.
   and one leak-gate target set per process, while the masking itself does not
   depend on who the upstream is
 
+### The vault workflow — the boundary that needs no gateway
+
+The gateway masks the conversation. It does not cover the file an agent reads,
+the copy on disk, or the egress that never touches the model. A CLI-only
+boundary does: the working directory holds pseudonyms, and the way back is an
+encrypted vault only a human's terminal can open. The gateway stays, as a
+recorded posture choice, for anyone who wants conversation-level automation.
+
+- `mask setup --vault` creates the vault (`$XDG_CONFIG_HOME/mask/vault/`, mode
+  600): argon2id (256 MiB per attempt) + XSalsa20-Poly1305, the same
+  cryptography as the handoff envelope, with the opposite lifetime. It never
+  overwrites an existing vault. `--import DIR` seals the originals in as a copy
+  — nothing is deleted, and the plaintext stays where it is
+- `mask RAW/ WORK/` exports a cp-shaped masked working copy. Fail-closed per
+  file type: UTF-8 text is masked; images are excluded (with the `ocr` feature
+  their text is extracted and masked, and the pixels are never copied); other
+  binaries and symlinks are excluded and counted, `--copy-unknown` being the
+  recorded human override. The destination must be new or empty unless
+  `--force`, the source is never modified, and the report carries counts,
+  relative paths and likely-miss line numbers — never a value
+- `mask restore FILE` resolves the pseudonyms, `--original PATH` unseals one
+  imported original. Ten wrong passphrases lock the vault; `attempts.json` is
+  removed by hand, not by a command. A lost passphrase loses the vault: no
+  recovery code, because a recovery path is a second key
+- The passphrase is typed on a terminal only — no flag, environment variable or
+  file form — and `setup --vault`, the export and `restore` run the same agent
+  host guard as `mask serve`, so an agent's shell cannot reach the mapping table
+- `mask check --json` prints one counts-only JSON line on stderr (stdout stays
+  the masked text): the contract the guard parses
+- `harness/mask-guard/` is a Vibe plugin that is the last net: a `pre_agent`
+  tripwire scans the message with `mask check --json` and either halts it
+  (`on_violation = "halt"`, the default) or sends its masked text instead
+  (`"deny"`); `pre_tool` refuses every `mask` command except `check`/`audit`;
+  a resumed or forked session is re-scanned (counts only) because its markers
+  belong to a session id that no longer exists. Hooks are `strict = true`, so a
+  guard that cannot run denies instead of waving the call through
+
 ## 1.0.1 — 2026-12-05
 
 The crate is on crates.io: `cargo install mask-gateway` installs a `mask`
