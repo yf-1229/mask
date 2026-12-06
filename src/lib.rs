@@ -7,6 +7,7 @@
 
 pub mod cli;
 pub mod detect;
+pub mod export;
 pub mod gateway;
 pub mod images;
 pub mod normalize;
@@ -14,6 +15,7 @@ pub mod replace;
 pub mod restore;
 pub mod session;
 pub mod types;
+pub mod vault;
 
 pub use session::Session;
 pub use types::{DetectionResult, Entity, EntityType, Source};

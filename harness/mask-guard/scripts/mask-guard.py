@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""mask-guard — the last net under the vault workflow.
+
+Two protections, one policy (`on_violation`):
+
+- tripwire (pre_agent): the prompt is scanned by `mask check --json`
+  (offline, counts only). Raw PII in a message means a paste that slipped past
+  the discipline of masking first.
+- command guard (pre_tool): `mask` in a shell command is refused, always.
+  Only `mask check` and `mask audit` are allowed: they are offline and print
+  counts, never values. `mask restore`, `mask setup`, `mask serve` and friends
+  belong to a human's terminal.
+
+`on_violation = "halt"` (the default) refuses the item and asks for a human;
+`"deny"` refuses it and lets the turn continue, replacing a violating prompt
+with its masked text so the work can go on without the raw value.
+
+The guard never prints a detected value: it reads the count line from
+`mask check --json` and nothing else.
+
+Wire contract: JSON on stdin (a Vibe hook payload), a structured-response
+object on stdout, exit 0. A failure exits non-zero, which the hooks escalate to
+a denial because they run with `strict = true`.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+POLICY_DEFAULTS = {
+    "on_violation": "halt",  # "halt" | "deny"
+    "mask_binary": "mask",
+    "scan_prompt": True,
+    "scan_transcript_on_resume": True,
+    # A transcript bigger than this is scanned from the tail: the newest turns
+    # are the ones the model is about to read again, and the cost must stay
+    # bounded.
+    "transcript_scan_bytes": 2_000_000,
+    # Markers older than this are pruned (hygiene only; they are keyed by
+    # session id, so a stale one can never arm another session).
+    "marker_ttl_seconds": 7 * 24 * 3600,
+}
+
+ALLOWED_SUBCOMMANDS = {"check", "audit"}
+
+GUARD_WRAPPERS = {
+    "sudo",
+    "env",
+    "nohup",
+    "command",
+    "time",
+    "nice",
+    "stdbuf",
+    "setsid",
+}
+
+# Shell positions that start a new simple command.
+SEPARATORS = re.compile(r"(?:&&|\|\||[;|&\n()]|\$\(|`)")
+
+
+def plugin_root():
+    return os.environ.get("PLUGIN_ROOT") or os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))
+    )
+
+
+def plugin_data():
+    root = os.environ.get("PLUGIN_DATA")
+    if root:
+        return root
+    root = os.path.join(
+        os.path.expanduser("~"), ".vibe", "plugin-data", "mask-guard"
+    )
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def sessions_dir():
+    path = os.path.join(plugin_data(), "sessions")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def load_policy():
+    policy = dict(POLICY_DEFAULTS)
+    for base in (plugin_root(), plugin_data()):
+        path = os.path.join(base, "policy.toml")
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        try:
+            import tomllib  # Python 3.11+
+        except ModuleNotFoundError:  # pragma: no cover - older interpeters
+            tomllib = None
+        if tomllib is None:  # minimal fallback: key = value lines
+            for line in text.splitlines():
+                line = line.split("#", 1)[0].strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                _apply_policy_line(policy, key.strip(), value.strip())
+            continue
+        try:
+            parsed = tomllib.loads(text)
+        except Exception:
+            continue
+        for key, value in parsed.items():
+            if key in policy:
+                policy[key] = value
+    mode = str(policy.get("on_violation", "halt")).strip().lower()
+    policy["on_violation"] = mode if mode in {"halt", "deny"} else "halt"
+    return policy
+
+
+def _apply_policy_line(policy, key, value):
+    if key not in policy:
+        return
+    if value.lower() in {"true", "false"}:
+        policy[key] = value.lower() == "true"
+    elif value.isdigit():
+        policy[key] = int(value)
+    else:
+        policy[key] = value.strip("\"'")
+
+
+def mask_binary():
+    return os.environ.get("MASK_GUARD_MASK_BIN") or load_policy().get(
+        "mask_binary", "mask"
+    )
+
+
+def scan(text, policy):
+    """Run `mask check --json`. Returns (entities, suspicions, masked_text).
+
+    Raises GuardError when the answer cannot be trusted: a guard that cannot
+    scan must fail closed, not wave the message through.
+    """
+    binary = mask_binary()
+    try:
+        completed = subprocess.run(
+            [binary, "check", "--json"],
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise GuardError(f"cannot run `{binary} check --json`: {error}") from error
+    if completed.returncode != 0:
+        raise GuardError(f"`{binary} check --json` exited {completed.returncode}")
+    line = ""
+    for candidate in completed.stderr.splitlines():
+        candidate = candidate.strip()
+        if candidate.startswith("{"):
+            line = candidate
+            break
+    if not line:
+        raise GuardError("`mask check --json` printed no JSON line")
+    try:
+        parsed = json.loads(line)
+        entities = int(parsed.get("entities", 0))
+        suspicions = int(parsed.get("suspicions", 0))
+    except (ValueError, TypeError) as error:
+        raise GuardError(f"cannot parse the mask check JSON: {error}") from error
+    return entities, suspicions, completed.stdout.rstrip("\n")
+
+
+class GuardError(Exception):
+    pass
+
+
+def marker_path(session_id):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "unknown")
+    return os.path.join(sessions_dir(), safe + ".json")
+
+
+def arm(session_id, reason):
+    try:
+        with open(marker_path(session_id), "w", encoding="utf-8") as handle:
+            json.dump({"reason": reason, "at": int(time.time())}, handle)
+    except OSError:
+        pass  # the marker only adds a notice; the refusal itself already ran
+
+
+def is_armed(session_id):
+    path = marker_path(session_id)
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        age = int(time.time()) - int(data.get("at", 0))
+    except (OSError, ValueError, TypeError):
+        return False
+    return age < int(load_policy()["marker_ttl_seconds"])
+
+
+def clear_marker(session_id):
+    try:
+        os.remove(marker_path(session_id))
+    except OSError:
+        pass
+
+
+def prune_markers():
+    ttl = int(load_policy()["marker_ttl_seconds"])
+    now = int(time.time())
+    try:
+        names = os.listdir(sessions_dir())
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(sessions_dir(), name)
+        try:
+            if now - int(os.path.getmtime(path)) > ttl:
+                os.remove(path)
+        except OSError:
+            continue
+
+
+def emit(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+    sys.stdout.write("\n")
+
+
+def violation_reason(entities, suspicions):
+    parts = []
+    if entities:
+        parts.append(f"{entities} detected PII span(s)")
+    if suspicions:
+        parts.append(f"{suspicions} likely miss(es)")
+    return " and ".join(parts)
+
+
+# --- pre_agent: the paste tripwire ------------------------------------------
+
+
+def handle_pre_agent(payload):
+    policy = load_policy()
+    if not policy["scan_prompt"]:
+        return
+    prompt = payload.get("prompt") or ""
+    if not prompt.strip():
+        return
+    entities, suspicions, masked = scan(prompt, policy)
+    if entities == 0 and suspicions == 0:
+        return
+    session_id = payload.get("session_id")
+    summary = violation_reason(entities, suspicions)
+    arm(session_id, "prompt")
+    if policy["on_violation"] == "deny":
+        # Refuse the raw value, keep the work: the masked text goes upstream.
+        emit(
+            {
+                "decision": "allow",
+                "system_message": (
+                    f"mask-guard: {summary} — replaced with the masked text "
+                    "(policy: deny)"
+                ),
+                "hook_specific_output": {
+                    "prompt": masked,
+                    "additional_context": (
+                        "mask-guard replaced this message with masked text: it "
+                        "contained raw PII. The real values are in the vault; "
+                        "`mask restore` is a human-only command."
+                    ),
+                },
+            }
+        )
+        return
+    emit(
+        {
+            "decision": "deny",
+            "reason": (
+                f"the message carries {summary}: mask it first (`mask \"…\"` "
+                "or `mask <src> <dst>`), or ask the human to send it"
+            ),
+            "system_message": (
+                "mask-guard halted the message (policy: halt). Press on with "
+                "masked text, or switch on_violation = \"deny\" to auto-mask."
+            ),
+        }
+    )
+
+
+# --- pre_tool: the mask-command guard ---------------------------------------
+
+
+def command_of(tool_name, tool_input):
+    if not isinstance(tool_input, dict):
+        return None
+    for key in ("command", "cmd", "script"):
+        value = tool_input.get(key)
+        if isinstance(value, str):
+            return value
+    return None
+
+
+def mask_invocations(command):
+    """Yield the subcommand word of every `mask` at a command position."""
+    for segment in SEPARATORS.split(command):
+        words = segment.split()
+        # Drop `VAR=value` prefixes and wrappers (`sudo`, `env`, `nohup`, …).
+        index = 0
+        while index < len(words):
+            word = words[index]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+                index += 1
+                continue
+            if os.path.basename(word) in GUARD_WRAPPERS:
+                index += 1
+                # `timeout 30 mask …` and `env FOO=1 mask …` keep the shape
+                if os.path.basename(words[index - 1]) == "timeout" and index < len(words):
+                    if re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[index]):
+                        index += 1
+                continue
+            break
+        if index >= len(words):
+            continue
+        executable = os.path.basename(words[index].strip("'\""))
+        if executable != "mask":
+            continue
+        rest = [word.strip("'\"") for word in words[index + 1 :]]
+        subcommand = rest[0] if rest else ""
+        yield subcommand
+
+
+def handle_pre_tool(payload):
+    policy = load_policy()
+    tool_name = str(payload.get("tool_name") or "")
+    if not re.search(r"(^|\.)(bash|process_start|git_bash|powershell)$", tool_name):
+        return
+    command = command_of(tool_name, payload.get("tool_input") or {})
+    if not command:
+        return
+    session_id = payload.get("session_id")
+    violation = None
+    for subcommand in mask_invocations(command):
+        if subcommand in ALLOWED_SUBCOMMANDS:
+            continue
+        violation = subcommand or "(no subcommand)"
+        break
+    if violation is None:
+        return
+    if policy["on_violation"] == "deny":
+        emit(
+            {
+                "decision": "deny",
+                "reason": (
+                    "mask-guard: `mask` belongs to the human's terminal. Only "
+                    "`mask check` and `mask audit` are open to an agent. The "
+                    "vault (restore/setup) is not reachable from here."
+                ),
+                "system_message": "mask-guard denied a mask command (policy: deny)",
+            }
+        )
+        return
+    arm(session_id, f"command:{violation}")
+    emit(
+        {
+            "decision": "deny",
+            "reason": (
+                "mask-guard: a mask command is a human action and this session "
+                "is halted for review (policy: halt). Only `mask check` and "
+                "`mask audit` are open to an agent."
+            ),
+            "system_message": (
+                "mask-guard halted the session after a mask command. Ask the "
+                "human to run it, or set on_violation = \"deny\" to refuse "
+                "single calls instead."
+            ),
+        }
+    )
+
+
+# --- session_start / session_end --------------------------------------------
+
+
+def transcript_text(payload, policy):
+    path = payload.get("transcript_path")
+    if not path or not os.path.isfile(path):
+        return ""
+    limit = int(policy["transcript_scan_bytes"])
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            if size > limit:
+                handle.seek(size - limit)
+            raw = handle.read()
+    except OSError:
+        return ""
+    return raw.decode("utf-8", errors="replace")
+
+
+def handle_session_start(payload):
+    policy = load_policy()
+    source = str(payload.get("source") or "")
+    if source not in {"resume", "fork"}:
+        return
+    if not policy["scan_transcript_on_resume"]:
+        return
+    text = transcript_text(payload, policy)
+    if not text.strip():
+        return
+    entities, suspicions, _masked = scan(text, policy)
+    if entities == 0 and suspicions == 0:
+        return
+    session_id = payload.get("session_id")
+    arm(session_id, "resume")
+    summary = violation_reason(entities, suspicions)
+    emit(
+        {
+            "system_message": (
+                f"mask-guard: this session was opened from history containing "
+                f"{summary} — egress discipline applies (no web search, no "
+                "connectors, no raw values)"
+            ),
+            "hook_specific_output": {
+                "additional_context": (
+                    "mask-guard re-scanned the resumed transcript and found "
+                    f"{summary}. Treat this conversation as carrying PII: do not "
+                    "send its content to search, retrieval or connector tools, "
+                    "and do not invoke mask commands."
+                )
+            },
+        }
+    )
+
+
+def handle_session_end(payload):
+    clear_marker(payload.get("session_id"))
+    prune_markers()
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except (ValueError, OSError):
+        # strict = true turns this into a denial: a guard that cannot read its
+        # payload must not wave the gated action through.
+        sys.stderr.write("mask-guard: cannot read the hook payload\n")
+        return 2
+    try:
+        event = payload.get("hook_event_name")
+        if event == "pre_agent":
+            handle_pre_agent(payload)
+        elif event == "pre_tool":
+            handle_pre_tool(payload)
+        elif event == "session_start":
+            handle_session_start(payload)
+        elif event == "session_end":
+            handle_session_end(payload)
+    except GuardError as error:
+        sys.stderr.write(f"mask-guard: {error}\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
