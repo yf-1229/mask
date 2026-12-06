@@ -1,21 +1,11 @@
 # mask gateway configuration
 #
-# `mask setup` writes this file for you (mode 600, in the config directory) and
-# `mask setup --check` reports what it can and cannot do without printing a
-# value. This example stays the reference for every key.
-#
 # Where to put it — first match wins:
 #   --config <path>  >  $MASK_CONFIG  >  $XDG_CONFIG_HOME/mask/mask.toml
 #   (~/.config/mask/mask.toml)  >  ./mask.toml
 #
 # Prefer the config directory, mode 600: this file holds the upstream API key,
 # and a checkout is somewhere coding agents run. See AGENTS.md.
-#
-# Posture, recorded here by a human: this gateway is one entrance. The vault
-# workflow (`mask setup --vault`, `mask RAW/ WORK/`, `mask restore`) masks files
-# and keeps the mapping encrypted without any gateway running; this file keeps
-# the automatic conversation-level path available. Running both is a deliberate
-# choice — either alone is a complete workflow, and neither weakens the other.
 #
 # environment variables override this file:
 #   MASK_SERVER_HOST / MASK_SERVER_PORT / MASK_UPSTREAM_BASE_URL / MASK_UPSTREAM_API_KEY

@@ -78,19 +78,6 @@ For a value the session has **detected**:
 These are enforced structurally and covered by tests, including a canary suite
 that asserts no known PII appears in any byte a mock upstream received.
 
-For the **vault** — the copy of the mapping table that outlives the process —
-the same discipline holds:
-
-- the mapping table, and any originals sealed in with `mask setup --vault
-  --import`, exist on disk only as XSalsa20-Poly1305 ciphertext under an
-  argon2id key (256 MiB per attempt). A wrong passphrase or a tampered vault
-  fails authentication rather than half-opening
-- `mask restore`, `mask setup --vault` and `mask <src> <dst>` run the same
-  agent host guard as `serve`, and the passphrase has no flag, environment
-  variable or file form — an agent's script cannot supply one
-- ten failed passphrases lock the vault, and removing `attempts.json` by hand
-  is the only reset: a deliberate act on the filesystem, not a CLI command
-
 ## What mask does not guarantee
 
 - **Undetected values.** A value the detection layer never recognised is not
@@ -105,19 +92,6 @@ the same discipline holds:
 - **A compromised host.** mask runs in the same trust domain as the client. If
   the machine is compromised, the mapping table, the upstream API key and the
   plaintext are all reachable
-- **The vault on disk.** A copied vault is offline-attackable: the argon2id
-  cost, the passphrase strength and the failed-attempt lockout are what bound
-  it. A lost passphrase loses the vault by design — there is no recovery code,
-  because a recovery path is a second key. Unsealing the vault once also means
-  the plaintext existed in that process's memory
-- **Files the export cannot vouch for.** `mask <src> <dst>` excludes images
-  (unless the `ocr` feature reads their text), non-UTF-8 files and symlinks and
-  says so per file; `--copy-unknown` copies a binary verbatim, which is a
-  recorded human choice, not an examination
-- **The guard plugin's decisions.** `mask-guard` halts a message that carries
-  raw PII (default) or sends its masked text instead. Both rest on the same
-  detector as every other entrance, so a paste the detector misses passes as it
-  would anywhere else
 - **Offline attacks on a stolen envelope.** Lockout, expiry and single-use close
   decryption *through the gateway*. Someone holding a copy of the envelope and
   the passphrase can still attack it offline with their own software; argon2id's

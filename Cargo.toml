@@ -23,7 +23,6 @@ exclude = [
   ".github/",
   ".vibe/",
   "docs/",
-  "harness/",
   "packaging/",
   "paseo.json",
   "scripts/",
