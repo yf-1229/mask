@@ -283,31 +283,3 @@ async fn a_request_without_a_host_header_is_refused() {
     let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(payload["error"]["code"], "mask_admin_host");
 }
-
-/// `mask setup` writes the file that holds the upstream key, so it is an
-/// operator action for the same reason `mask serve` is. The agent's shell is
-/// refused *before* anything is read or written — a refusal that left a
-/// half-written config behind would be worse than no guard.
-#[test]
-fn setup_refuses_an_agents_shell_and_writes_nothing() {
-    let dir = common::temp_dir("guard-setup");
-    let config = dir.join("cfg").join("mask.toml");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mask"))
-        .env("CLAUDECODE", "1")
-        // The override is what a deliberate agent-hosted run would set; removing
-        // it is what makes this test exercise the refusal rather than the door.
-        .env_remove("MASK_ALLOW_AGENT_HOST")
-        .env_remove("MASK_CONFIG")
-        .env("XDG_CONFIG_HOME", dir.join("xdg"))
-        .args(["--no-color", "--config"])
-        .arg(&config)
-        .arg("setup")
-        .output()
-        .expect("cannot run mask");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("belongs to an AI agent"), "{stderr}");
-    assert!(stderr.contains("write the config"), "{stderr}");
-    assert!(stderr.contains("--allow-agent-host"), "{stderr}");
-    assert!(!config.exists(), "a refusal must not leave a file behind");
-}

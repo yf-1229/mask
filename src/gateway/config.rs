@@ -273,17 +273,6 @@ impl GatewayConfig {
         }
     }
 
-    /// Defaults plus the `MASK_*` environment overrides, with no file read.
-    ///
-    /// `mask setup` needs this: it has to answer before a config exists, and the
-    /// environment is half of the effective configuration (the precedence is
-    /// defaults < the file < `MASK_*` < CLI flags).
-    pub fn from_env() -> Self {
-        let mut config = GatewayConfig::default();
-        config.apply_env();
-        config
-    }
-
     /// Parse a TOML document (no environment overrides). Useful for tests.
     pub fn from_toml(text: &str) -> Result<Self> {
         let file: FileConfig =
@@ -480,11 +469,7 @@ impl GatewayConfig {
         }
     }
 
-    /// The path a load would read, or `None` when no config exists yet.
-    ///
-    /// Public because `mask setup` answers the same question: it writes to the
-    /// file in use rather than creating a second one that would shadow it.
-    pub fn resolve_path(path: Option<&Path>) -> Result<Option<PathBuf>> {
+    fn resolve_path(path: Option<&Path>) -> Result<Option<PathBuf>> {
         if let Some(path) = path {
             if !path.exists() {
                 bail!("config file not found: {}", path.display());

@@ -31,7 +31,3 @@ __pycache__/
 
 # Paseo workspace bookkeeping, written by the app per checkout
 paseo.json
-
-# Internal design notes for the vault workflow: a local copy only. The shipped
-# contract lives in README/SECURITY.md, the tests and the command help.
-docs/superpowers/specs/2026-12-06-mask-vault-workflow-design.md

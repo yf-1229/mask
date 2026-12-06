@@ -44,7 +44,7 @@ There is no weaker path.
 |---|---|---|
 | Proxy (OpenAI-compatible) | OpenAI-style harnesses and agents | `base URL = http://127.0.0.1:8080/v1` |
 | Proxy (Anthropic-compatible) | Claude Code and similar | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_API_KEY=<gateway.token>` |
-| Shell (CLI) | Humans | `mask FILE` / `mask '…'` (quick mask) / `mask check` / `mask audit` / `mask chat` / `mask status` / `mask session` / `mask dict` / `mask setup` / `mask update` / `mask serve` |
+| Shell (CLI) | Humans | `mask chat` / `mask check` / `mask audit` / `mask status` / `mask session` / `mask dict` / `mask serve` |
 
 ### Anthropic-compatible entrance (`/v1/messages`)
 
@@ -67,9 +67,6 @@ The Anthropic Messages protocol is accepted in a model-agnostic way:
 ### Shell entrance (`mask` command)
 
 ```sh
-mask notes.md                     # quick mask: notes_masked.md next to the original
-mask "090-1234-5678"              # quick mask a string (masked text on stdout)
-mask < notes.md                   # …or stdin
 mask chat "call 山田太郎 for me"   # one round trip; the answer is restored
 mask check "090-1234-5678"        # dry run: what would be masked (no network)
 mask audit notes.md               # mask files; report likely misses (line numbers)
@@ -80,29 +77,9 @@ mask session --values             # …with the raw values, local stdout only
 mask dict add 山田太郎             # register a term; a running gateway picks it up
 mask dict list                    # what the gateway knows (term<TAB>type)
 mask dict check                   # validate the file; counts and line numbers
-mask setup                        # write the config the first time, or --check the one you have
-mask setup --vault                # create the vault (`--import DIR` seals originals in too)
-mask RAW/ WORK/                   # cp-shaped export: WORK/ gets masked files only
-mask restore WORK/notes.txt       # resolve the pseudonyms (vault passphrase, human terminal)
-mask update                       # is this binary current, and which `mask` wins on PATH?
 mask serve                        # start the gateway
 ```
 
-- `mask FILE` is the quick path. The same detector runs, the masked text is
-  written to `<stem>_masked<ext>` next to the file (the original is never
-  modified), and the counts and likely-miss line numbers go to stderr. An
-  existing `_masked` file is refused unless `--force`; `--stdout` prints instead
-  of writing. One argument that names no file is taken as the text — and said
-  out loud (`no such file …`), so a typo'd path never passes for a masked file;
-  `--text` states the intent. `--strict` exits 1 when a likely miss is found,
-  the same gate `mask audit --strict` gives a docs CI. A first argument that
-  names a subcommand is always the subcommand, so a file called `check` is
-  masked as `mask ./check`.
-- **Quick mask is one-way, on purpose.** The mapping table lives in that process
-  and dies with it, so `notes_masked.md` cannot be restored — the same property
-  `mask audit` has, and the reason the output needs no table on disk and leaves
-  none behind. When the way back matters, use `mask chat` or a harness pointed
-  at `mask serve`.
 - `check` is a detection dry run: masked text on stdout, indicators (counts and
   types) on stderr, so it pipes cleanly. `check --explain` adds the raw detected
   values to stderr — the local, opt-in diagnostic. The gateway's leak-block
@@ -145,73 +122,6 @@ mask serve                        # start the gateway
   visible before a request is refused
 - No API-key spoofing to worry about: the CLI only uses `gateway.token` as a Bearer
 
-### The vault workflow (`mask RAW/ WORK/` and `mask restore`)
-
-A boundary that needs no gateway: the directory an LLM or an agent reads holds
-pseudonyms only, and the way back lives in an encrypted vault that only a
-human's terminal can open.
-
-```sh
-mask setup --vault                      # create the vault (passphrase typed twice, echo off)
-mask setup --vault --import RAW/        # …and seal the originals in (a copy; nothing is deleted)
-mask RAW/ WORK/                         # cp-shaped export: WORK/ gets masked files only
-mask restore WORK/notes.txt             # resolve the pseudonyms (a human's terminal)
-mask restore --original list.txt -o /tmp/list.txt   # unseal one original from the vault
-```
-
-- **`mask <src> <dst>` is the export.** `src` must be a directory; `dst` must
-  be new or empty (merging into an existing tree is refused unless `--force`,
-  because a half-masked mixed tree is the one output that looks complete and is
-  not). The source is never modified.
-- **Every file type fails closed.** UTF-8 text is masked. Images are excluded —
-  with the `ocr` feature and its models, the text inside is extracted and
-  masked instead, and the pixels are never copied. Anything else is excluded
-  and counted; `--copy-unknown` copies it verbatim as a recorded human choice.
-  Symlinks are never followed. The report carries counts, relative paths and
-  likely-miss line numbers, never a value; `--strict` exits 1 on a likely miss.
-- **The export is restorable; quick mask is not.** `mask <src> <dst>` records
-  its mapping in the vault, so `mask restore` resolves it next week. `mask FILE`
-  and `mask '…'` stay one-way, with no table on disk.
-- **The passphrase is typed on a terminal only.** There is no flag, environment
-  variable or file form: a passphrase that can arrive from a script can arrive
-  from an agent. Ten wrong attempts lock the vault; removing `attempts.json` by
-  hand is the only reset (a deliberate human act, and no CLI command does it).
-  **A lost passphrase means the vault is lost** — there is no recovery, by
-  design, because a recovery path is a second key.
-- `mask setup --vault`, `mask RAW/ WORK/` and `mask restore` refuse an AI
-  agent's shell exactly as `mask serve` does; `--allow-agent-host` is the
-  explicit override.
-- **`mask-guard`** (`harness/mask-guard/`, a Vibe plugin) is the last net: it
-  scans a prompt for raw PII with `mask check --json` (offline, counts only) and
-  refuses any `mask` command except `check`/`audit`. `on_violation = "halt"`
-  (the default) blocks the message and asks for a human; `"deny"` replaces the
-  message with its masked text and lets the work continue.
-
-### CLI contract
-
-One table for the shell entrance: what a command writes where, and what its exit
-status means. Tests pin it cell by cell (`tests/cli.rs`).
-
-| Command | stdout | stderr | 0 | 1 | 2 |
-|---|---|---|---|---|---|
-| `mask FILE…` | — (the masked text with `--stdout`) | report, one-way note | written / printed | an output file already exists, or `--strict` found a likely miss | ambiguous arguments, unknown flag |
-| `mask '…'` / `mask --text '…'` | masked text | report, one-way note, `no such file` note | always (finding PII is the tool working) | `--strict` found a likely miss | `--force` / `--stdout` given for text |
-| `mask < file` | masked text | report, one-way note | always | `--strict` found a likely miss | no input on stdin |
-| `mask setup` | panel — or only the export lines with `--print-env` | prompts, next steps | written | the config already exists and `--force` was not given | `--upstream` is not http(s) |
-| `mask setup --check` | the doctor panel, including the masking canary | — | nothing to fix | something to fix, or no config | — |
-| `mask setup --print-env` | export lines only | `left untouched` | printed | — | `--check` was also given |
-| `mask setup --vault` | — | created/kept messages, next steps | created, or kept as it was | the passphrases differ | `--check`/`--upstream`/`--no-prompt` were also given |
-| `mask RAW/ WORK/` | — | counts, exclusions, likely-miss lines, vault summary | written | a non-empty destination, a missing vault, `--strict` found a likely miss | not a directory, or a destination inside the source |
-| `mask restore FILE` | restored text (or the unsealed original) | counts only | resolved | — | no input |
-| `mask update` | PATH table, or `--json` | next steps | nothing to do (or `--offline`) | a newer release, a shadowing copy, or the lookup failed | — |
-
-Two rules behind the table:
-
-- **stdout is the result, stderr is the explanation.** Masked text and export
-  lines can be piped or redirected; counts, prompts and hints never join them.
-- **A refusal is not a success.** Exit 1 means "read this and act", exit 2 means
-  "the arguments did not make sense" — nothing was written in either case.
-
 ## How detection works (no model download)
 
 The rewrite replaces the Python stack's spaCy/ja_ginza pipeline with a built-in,
@@ -237,14 +147,6 @@ anything it misses belongs in `dictionary.tsv` — that is the highest-trust lay
 and beats the built-in detector on span ties. `mask audit` points at the likely
 misses in your own files (unmasked names before an honorific), registering one is
 `mask dict add`, and a running gateway takes it without losing the table.
-
-Recall is widened on purpose, not by accident: a miss in *your* files belongs in
-`dictionary.tsv`, and a miss mask should have caught belongs in the canary corpus
-(`tests/corpus/`) as a **shape** — the surrounding sentence with the value
-replaced, never the value itself. Widening the lexicon (`src/detect/surnames.txt`)
-and the corpus are separate, small changes; shipping a statistical model is an
-anti-goal, because a model download on first run is exactly the dependency this
-tool exists to remove.
 
 ## Images (`gateway.images`)
 
@@ -520,102 +422,20 @@ The package is `mask-gateway` because crates.io's `mask` belongs to another
 project; the installed binary is still `mask`. Needs the
 [Rust toolchain](https://rustup.rs) (1.88+).
 
-### First config — `mask setup`
-
-The config holds your upstream key, so it is the one file mask will not write
-without you. `mask setup` gets the rest out of the way in one command, from your
-own terminal:
-
-```sh
-mask setup                 # asks for the upstream URL and key, writes the config (600) + dictionary
-mask setup --check         # the doctor: what is missing, without printing a value
-mask setup --print-env     # export lines for a harness, pipeable
-```
-
-- It writes only what is missing: an existing config or dictionary is left
-  untouched, so re-running it is safe. `--force` regenerates the config and
-  keeps its upstream key and gateway token — regenerating never costs you a
-  secret you already have
-- It asks for the two upstream values **on your terminal**: the base URL with a
-  default you accept with Enter, then the key with **echo off**, read from
-  `/dev/tty` — not from stdin, so it cannot travel through a pipe, an argument
-  list, `ps`, your shell history or a log. If echo cannot be turned off, it
-  refuses rather than echo a key. Where there is no terminal to ask on (a pipe,
-  CI, Windows), it writes the scaffold with an empty key and says how to add
-  one; `--no-prompt` is that path, stated
-- `gateway.token` is generated (32 bytes of CSPRNG, base64) and printed once —
-  hand that to clients instead of the real upstream key
-- The file is created atomically with mode 600 — the temporary file is 600 from
-  the moment it exists, so the key is never in a world-readable file. That
-  replaces copying `mask.toml.example` by hand and `chmod`ing it. `mask setup
-  --check` re-reads the file and reports set / unset, scheme and counts — never a
-  value: the same discipline as `/status`
-- It ends with a **demonstration, not a promise**: the same detector the gateway
-  runs is applied to a fixed sample, and the masked result is printed
-  (`masking works — 「山田太郎さんに …」→「⟦人名1⟧さんに ⟦電話1⟧ …」`). No network,
-  no upstream key, no running gateway is involved. `mask setup --check` repeats
-  it, and fails if the sample ever comes back unmasked
-- Proxies stay where they belong, in the environment: setup reports whether
-  `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` are **set or unset**
-  (never the URL — it can carry credentials), because reqwest reads them for
-  upstream calls and `mask.toml` has no proxy key to hold a secret in
-- Like `mask serve`, it refuses an AI agent's shell (`--allow-agent-host` is the
-  deliberate way out): this is the file that holds your upstream key
-
-It does not start the gateway, and it does not edit your harness.
-
-### Updating
-
-`cargo install mask-gateway` does not replace a binary that is already there: it
-answers `already installed` and leaves the old one. A copy earlier on `PATH`
-(`~/.local/bin` from `cargo install --path . --root`, or `/usr/local/bin` from
-the `.deb`) keeps winning even after a fresh install. Both show up as "the
-version never changes".
-
-```sh
-mask update         # what is installed, what is published, which copy wins on PATH
-mask update --json  # {"installed", "latest", "up_to_date", …} for a script
-```
-
-`mask update` lists every `mask` on `PATH` with the version each one reports,
-then asks crates.io for the newest published version. It exits 1 when something
-needs doing (a shadowing copy, or a newer release) and 0 when nothing does, and
-it fails closed: an unreachable crates.io reads "could not be queried", never
-"up to date". `--offline` skips the lookup and only resolves `PATH`.
-
-Pick the route you installed with:
-
-| Installed with | Update with |
-|---|---|
-| `cargo install mask-gateway` | `cargo install mask-gateway --force` (replaces `~/.cargo/bin/mask`) |
-| `install.sh` | re-run `curl -fsSL https://mask.branchead.com/install.sh \| sh` |
-| `.deb` | download the newer `mask_amd64.deb`, `sudo apt install ./mask_amd64.deb` |
-| a checkout | `git pull && cargo install --path . --root "$HOME/.local"` |
-
-Then confirm which file your shell actually starts:
-
-```sh
-which -a mask     # every copy, in the order PATH tries them
-mask --version    # what the bare name resolves to
-```
-
-If a stale copy is listed first, remove it (`rm ~/.local/bin/mask`) or make the
-new one win; `mask update` names that case as "a stale copy wins".
-
 ### From source
 
 ```sh
 git clone https://github.com/yf-1229/mask.git && cd mask
 cargo build --release                    # target/release/mask(.exe)
-./target/release/mask setup              # ~/.config/mask/mask.toml, mode 600
-$EDITOR ~/.config/mask/mask.toml         # paste upstream.api_key
+
+# The config holds the upstream key, so it lives outside the checkout — that
+# is where coding agents run. mask.toml.example says the same at the top.
+mkdir -p ~/.config/mask
+cp mask.toml.example ~/.config/mask/mask.toml
+chmod 600 ~/.config/mask/mask.toml
+$EDITOR ~/.config/mask/mask.toml         # upstream.base_url / upstream.api_key
 ./target/release/mask serve              # from your own terminal
 ```
-
-The config lives outside the checkout on purpose — that is where coding agents
-run. `mask setup` is the one-command form of `cp mask.toml.example …`,
-`chmod 600`, and `mkdir dictionary.tsv`; `mask.toml.example` stays the reference
-for every key, and a hand-written file is read the same way.
 
 Resolution order, first match wins: `--config <path>`, `$MASK_CONFIG`,
 `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default), then
@@ -666,17 +486,8 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `neither curl nor wget is installed` / `no SHA-256 tool (sha256sum, shasum or openssl) — pass --no-verify to skip the check` | a minimal image with no downloader, no hasher, or both | install them (`apt install curl coreutils`), or use the `.deb` on Debian/Ubuntu |
 | `no prebuilt binary for Linux/riscv64 — build from source: cargo install --path . (or use the .deb)` | releases cover x86_64 and aarch64 only | `cargo install mask-gateway`, or build from source in a checkout |
 | `… is not writable — use --prefix DIR you own, or sudo for --system` | the prefix the installer tried belongs to another user | `sh install.sh --prefix "$HOME/.local"`, or `sudo sh install.sh --system` |
-| `mask --version` unchanged after installing, or cargo says `already installed` | cargo does not replace an existing binary, and a copy earlier on `PATH` wins over a newer one | `mask update` (it lists every copy), then `cargo install mask-gateway --force` — or remove the stale file it names |
-| `error: could not be queried: crates.io unreachable` | `mask update` could not reach crates.io: no route, or a proxy that does not answer | retry, or `mask update --offline` for the `PATH` half only |
-| `mask setup` → `refusing to write the config: this shell belongs to an AI agent` | the same guard as `mask serve`: setup writes the file that holds your upstream key | run it from a normal terminal, or pass `--allow-agent-host` deliberately |
-| `mask notes.md` → `notes_masked.md already exists` | quick mask never overwrites its own output, and never touches the original | `mask notes.md --force` to replace it, or `mask notes.md --stdout` to print instead |
-| `mask check '…'` runs but a file named `check` was expected | a first argument that names a subcommand is the subcommand | name the file as a path: `mask ./check` |
 
 ## Configuration (`mask.toml`)
-
-`mask setup` writes this file for you (mode 600, in the config directory) and
-`mask setup --check` reports what it can and cannot do without printing a value.
-The shape it writes, and every key it can hold:
 
 ```toml
 [server]
@@ -725,10 +536,6 @@ Environment variables override the file: `MASK_SERVER_HOST`, `MASK_SERVER_PORT`,
 `MASK_HANDOFF_KDF_OPSLIMIT`, `MASK_HANDOFF_KDF_MEMLIMIT`,
 `MASK_ADMIN_ALLOW_REMOTE`, `MASK_ADMIN_REQUIRE_HUMAN`, `MASK_AGENT_HOST_GUARD`,
 `MASK_ALLOW_AGENT_HOST`, `MASK_STATUS_PUBLIC`.
-
-`mask update` asks crates.io by default; `MASK_UPDATE_URL` points it at a mirror
-(or at a test server). The answer is a version number, so a wrong URL can only
-produce a wrong number — nothing else is read from it.
 
 The config is read from `--config <path>`, then `$MASK_CONFIG`, then
 `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml`), then

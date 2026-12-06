@@ -4,71 +4,6 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
-Setting up, masking a file, and finding out why `mask --version` never changes
-were all shell work the tool made you do by hand. Three commands now do it —
-and the one that writes the upstream key is guarded like `mask serve`, because
-it edits the file that holds it.
-
-- `mask setup` writes the config and the dictionary once: `~/.config/mask/`
-  (mode 600, atomic temp+rename), or wherever `--config`/`$MASK_CONFIG`/a
-  `./mask.toml` already points. Existing files are left alone (re-running is
-  safe); `--force` regenerates the config and carries the existing upstream key
-  and `gateway.token` over, so regenerating never loses a secret
-- The two upstream values are asked for **on the operator's terminal**: the base
-  URL with a default, the key with echo off, read from `/dev/tty` rather than
-  stdin so it cannot travel through a pipe, an argument list, `ps`, shell
-  history or a log. If echo cannot be turned off (`stty` unavailable) the read
-  is refused instead of echoing a key; with no terminal at all (a pipe, CI,
-  Windows) the scaffold is written with an empty key and says how to add one.
-  `--no-prompt` is that path, stated. `gateway.token` is 32 CSPRNG bytes, base64,
-  printed once for clients
-- Setup and the doctor both end with a **demonstration**: the detector the
-  gateway runs is applied to a fixed sample and the masked result is printed
-  (`masking works — …`), with no network, no upstream key and no running
-  gateway. A sample that comes back unmasked is a failure, not a warning
-- `mask setup --check` is the doctor: parses the file, then reports mode, URL
-  shape, set/unset of the key and token, dictionary counts and skipped lines,
-  the masking canary, image policy, the agent guard, the admin channel, the leak
-  gate, and whether `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` are set —
-  set/unset only, never a URL (a proxy URL can carry credentials). No value is
-  ever printed, the same discipline as `/status`. `--check` and `--print-env`
-  are mutually exclusive rather than one silently winning. `--print-env` puts
-  the harness export lines on stdout and the panel on stderr — and answers for an
-  existing config too, without `--force` and without rewriting it
-- `mask setup` refuses an AI agent's shell exactly like `mask serve`, with the
-  same `--allow-agent-host`/`MASK_ALLOW_AGENT_HOST` override: it writes the file
-  the upstream key goes into. It never starts the gateway and never edits a
-  harness
-- Quick mask: `mask notes.md` writes `notes_masked.md` next to the original
-  (never over it, and never over the original), with entity counts and
-  likely-miss line numbers on stderr; `--force` replaces an existing output,
-  `--stdout` prints instead. `mask '090-…'` and `mask < notes.md` behave like
-  `mask check`. A first argument that names a subcommand is still the
-  subcommand — `mask ./check` masks a file called `check`
-- Quick mask says what it did when it had to guess: an argument that names no
-  file is masked as text **and reported** (`no such file …`), so a typo'd path
-  never passes for a masked file, and `--text` states the intent. `--force` /
-  `--stdout` on text is a usage error instead of being ignored, and `--strict`
-  exits 1 on a likely miss — the same gate `mask audit --strict` gives a docs CI.
-  Quick mask is one-way by design and says so: the mapping table dies with the
-  process, which is why the output needs no table on disk and leaves none behind
-- Both READMEs carry one **CLI contract table** — stdout, stderr and exit 0/1/2
-  per command — and `tests/cli.rs` pins it cell by cell
-- `mask update` answers "is this binary the newest one, and which `mask` wins on
-  PATH?": it lists every copy on `PATH` with the version each reports (a 1.0.0
-  in `~/.local/bin` shadowing a freshly installed 1.0.1 is the reproduced
-  failure), then asks crates.io for the newest published version with the
-  User-Agent its policy asks for. `--json` is
-  `{"installed","latest","up_to_date",…}`; `--offline` skips the lookup. Exit 1
-  when something needs doing, and an unreachable crates.io is reported as
-  "could not be queried" with `up_to_date: null` — never as "up to date".
-  Self-update is deliberately not implemented
-- `scripts/version-check.sh` (plus a CI job) fails when `Cargo.toml` and the
-  newest released `CHANGELOG.md` heading disagree — the other direction from
-  release.yml, which already refuses a tag that disagrees with the manifest
-- `GatewayConfig::from_env()` and `GatewayConfig::resolve_path()` are public so
-  `setup` can answer before a config exists
-
 Images are the one content channel the text detector cannot read, and the two
 entrances disagreed about them: the Anthropic entrance dropped image blocks,
 the OpenAI entrance forwarded `image_url` parts unexamined — pixels with real
@@ -115,43 +50,6 @@ being only a line in a config file.
   provider on one gateway costs — one upstream, one mapping table, one id pool
   and one leak-gate target set per process, while the masking itself does not
   depend on who the upstream is
-
-### The vault workflow — the boundary that needs no gateway
-
-The gateway masks the conversation. It does not cover the file an agent reads,
-the copy on disk, or the egress that never touches the model. A CLI-only
-boundary does: the working directory holds pseudonyms, and the way back is an
-encrypted vault only a human's terminal can open. The gateway stays, as a
-recorded posture choice, for anyone who wants conversation-level automation.
-
-- `mask setup --vault` creates the vault (`$XDG_CONFIG_HOME/mask/vault/`, mode
-  600): argon2id (256 MiB per attempt) + XSalsa20-Poly1305, the same
-  cryptography as the handoff envelope, with the opposite lifetime. It never
-  overwrites an existing vault. `--import DIR` seals the originals in as a copy
-  — nothing is deleted, and the plaintext stays where it is
-- `mask RAW/ WORK/` exports a cp-shaped masked working copy. Fail-closed per
-  file type: UTF-8 text is masked; images are excluded (with the `ocr` feature
-  their text is extracted and masked, and the pixels are never copied); other
-  binaries and symlinks are excluded and counted, `--copy-unknown` being the
-  recorded human override. The destination must be new or empty unless
-  `--force`, the source is never modified, and the report carries counts,
-  relative paths and likely-miss line numbers — never a value
-- `mask restore FILE` resolves the pseudonyms, `--original PATH` unseals one
-  imported original. Ten wrong passphrases lock the vault; `attempts.json` is
-  removed by hand, not by a command. A lost passphrase loses the vault: no
-  recovery code, because a recovery path is a second key
-- The passphrase is typed on a terminal only — no flag, environment variable or
-  file form — and `setup --vault`, the export and `restore` run the same agent
-  host guard as `mask serve`, so an agent's shell cannot reach the mapping table
-- `mask check --json` prints one counts-only JSON line on stderr (stdout stays
-  the masked text): the contract the guard parses
-- `harness/mask-guard/` is a Vibe plugin that is the last net: a `pre_agent`
-  tripwire scans the message with `mask check --json` and either halts it
-  (`on_violation = "halt"`, the default) or sends its masked text instead
-  (`"deny"`); `pre_tool` refuses every `mask` command except `check`/`audit`;
-  a resumed or forked session is re-scanned (counts only) because its markers
-  belong to a session id that no longer exists. Hooks are `strict = true`, so a
-  guard that cannot run denies instead of waving the call through
 
 ## 1.0.1 — 2026-12-05
 

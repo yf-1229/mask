@@ -176,85 +176,6 @@ fn derive_key(
     Ok(key)
 }
 
-/// A sealed JSON object with no expiry attached: the cryptographic building
-/// block shared by the short-lived handoff envelope ([`seal`]) and the
-/// persistent vault (`crate::vault`).
-///
-/// The wire shape matches the envelope's `kdf` + `boxed` pair, so the same
-/// argon2id + XSalsa20-Poly1305 rules apply: a wrong passphrase or a tampered
-/// blob fails authentication, and the KDF parameters travel with the file so a
-/// future release can raise the cost without invalidating old ones.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SealedBox {
-    pub kdf: KdfDescriptor,
-    pub boxed: String,
-}
-
-/// Encrypt a JSON object under a passphrase with explicit KDF cost.
-pub fn box_seal(
-    object: &Map<String, Value>,
-    passphrase: &str,
-    params: KdfParams,
-) -> Result<SealedBox, SealError> {
-    if passphrase.is_empty() {
-        return Err(SealError::EmptyPassphrase);
-    }
-    let salt = random_bytes(KDF_SALT_BYTES)?;
-    let key = derive_key(passphrase, &salt, params.opslimit, params.memlimit)
-        .map_err(|e| SealError::Crypto(e.to_string()))?;
-    let plaintext = serde_json::to_vec(&Value::Object(object.clone()))
-        .map_err(|e| SealError::Crypto(e.to_string()))?;
-
-    let cipher =
-        XSalsa20Poly1305::new_from_slice(&key).map_err(|e| SealError::Crypto(e.to_string()))?;
-    let nonce_bytes = random_bytes(NONCE_BYTES)?;
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let mut buffer = plaintext;
-    let tag = cipher
-        .encrypt_in_place_detached(nonce, b"", &mut buffer)
-        .map_err(|e| SealError::Crypto(e.to_string()))?;
-
-    let mut boxed = Vec::with_capacity(NONCE_BYTES + TAG_BYTES + buffer.len());
-    boxed.extend_from_slice(&nonce_bytes);
-    boxed.extend_from_slice(tag.as_slice());
-    boxed.extend_from_slice(&buffer);
-
-    Ok(SealedBox {
-        kdf: KdfDescriptor {
-            name: "argon2id".to_string(),
-            salt: B64.encode(&salt),
-            opslimit: params.opslimit,
-            memlimit: params.memlimit,
-        },
-        boxed: B64.encode(&boxed),
-    })
-}
-
-/// Decrypt a [`SealedBox`] back to its JSON payload.
-pub fn box_open(kdf: &KdfDescriptor, boxed: &str, passphrase: &str) -> Result<Value, UnsealError> {
-    if kdf.name != "argon2id" {
-        return Err(UnsealError::Malformed("unsupported kdf".into()));
-    }
-    let salt = B64
-        .decode(&kdf.salt)
-        .map_err(|e| UnsealError::Malformed(format!("bad salt: {e}")))?;
-    let raw = B64
-        .decode(boxed)
-        .map_err(|e| UnsealError::Malformed(format!("bad ciphertext: {e}")))?;
-    if raw.len() < NONCE_BYTES + TAG_BYTES {
-        return Err(UnsealError::Malformed("ciphertext too short".into()));
-    }
-    let key = derive_key(passphrase, &salt, kdf.opslimit, kdf.memlimit)?;
-    let cipher = XSalsa20Poly1305::new_from_slice(&key).expect("32-byte key");
-    let nonce = Nonce::from_slice(&raw[..NONCE_BYTES]);
-    let tag = Tag::from_slice(&raw[NONCE_BYTES..NONCE_BYTES + TAG_BYTES]);
-    let mut buffer = raw[NONCE_BYTES + TAG_BYTES..].to_vec();
-    cipher
-        .decrypt_in_place_detached(nonce, b"", &mut buffer, tag)
-        .map_err(|_| UnsealError::Crypto)?;
-    serde_json::from_slice(&buffer).map_err(|e| UnsealError::Malformed(format!("bad payload: {e}")))
-}
-
 /// Encrypt a JSON-serializable payload under a passphrase with default cost.
 pub fn seal(payload: &Value, passphrase: &str, ttl_seconds: i64) -> Result<Envelope, SealError> {
     seal_with(payload, passphrase, ttl_seconds, KdfParams::MODERATE)
@@ -277,6 +198,9 @@ pub fn seal_with(
         return Err(SealError::InvalidTtl);
     }
     let exp = now_unix() + ttl_seconds;
+    let salt = random_bytes(KDF_SALT_BYTES)?;
+    let key = derive_key(passphrase, &salt, params.opslimit, params.memlimit)
+        .map_err(|e| SealError::Crypto(e.to_string()))?;
 
     let mut object: Map<String, Value> = match payload {
         Value::Object(map) => map.clone(),
@@ -289,13 +213,33 @@ pub fn seal_with(
         }
     };
     object.insert("exp".to_string(), Value::from(exp));
-    let sealed = box_seal(&object, passphrase, params)?;
+    let plaintext =
+        serde_json::to_vec(&Value::Object(object)).map_err(|e| SealError::Crypto(e.to_string()))?;
+
+    let cipher =
+        XSalsa20Poly1305::new_from_slice(&key).map_err(|e| SealError::Crypto(e.to_string()))?;
+    let nonce_bytes = random_bytes(NONCE_BYTES)?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let mut buffer = plaintext;
+    let tag = cipher
+        .encrypt_in_place_detached(nonce, b"", &mut buffer)
+        .map_err(|e| SealError::Crypto(e.to_string()))?;
+
+    let mut boxed = Vec::with_capacity(NONCE_BYTES + TAG_BYTES + buffer.len());
+    boxed.extend_from_slice(&nonce_bytes);
+    boxed.extend_from_slice(tag.as_slice());
+    boxed.extend_from_slice(&buffer);
 
     Ok(Envelope {
         v: ENVELOPE_VERSION,
         exp,
-        kdf: sealed.kdf,
-        boxed: sealed.boxed,
+        kdf: KdfDescriptor {
+            name: "argon2id".to_string(),
+            salt: B64.encode(&salt),
+            opslimit: params.opslimit,
+            memlimit: params.memlimit,
+        },
+        boxed: B64.encode(&boxed),
     })
 }
 
@@ -314,7 +258,33 @@ pub fn unseal(envelope: &Envelope, passphrase: &str) -> Result<Value, UnsealErro
     if now_unix() > envelope.exp {
         return Err(UnsealError::Expired);
     }
-    let payload = box_open(&envelope.kdf, &envelope.boxed, passphrase)?;
+    if envelope.kdf.name != "argon2id" {
+        return Err(UnsealError::Malformed("unsupported kdf".into()));
+    }
+    let salt = B64
+        .decode(&envelope.kdf.salt)
+        .map_err(|e| UnsealError::Malformed(format!("bad salt: {e}")))?;
+    let raw = B64
+        .decode(&envelope.boxed)
+        .map_err(|e| UnsealError::Malformed(format!("bad ciphertext: {e}")))?;
+    if raw.len() < NONCE_BYTES + TAG_BYTES {
+        return Err(UnsealError::Malformed("ciphertext too short".into()));
+    }
+    let key = derive_key(
+        passphrase,
+        &salt,
+        envelope.kdf.opslimit,
+        envelope.kdf.memlimit,
+    )?;
+    let cipher = XSalsa20Poly1305::new_from_slice(&key).expect("32-byte key");
+    let nonce = Nonce::from_slice(&raw[..NONCE_BYTES]);
+    let tag = Tag::from_slice(&raw[NONCE_BYTES..NONCE_BYTES + TAG_BYTES]);
+    let mut buffer = raw[NONCE_BYTES + TAG_BYTES..].to_vec();
+    cipher
+        .decrypt_in_place_detached(nonce, b"", &mut buffer, tag)
+        .map_err(|_| UnsealError::Crypto)?;
+    let payload: Value = serde_json::from_slice(&buffer)
+        .map_err(|e| UnsealError::Malformed(format!("bad payload: {e}")))?;
     let exp = payload.get("exp").and_then(Value::as_i64);
     match exp {
         // authoritative, tamper-evident check; missing exp fails closed
