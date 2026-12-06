@@ -1620,6 +1620,24 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
 
     let target = setup_target(config)?;
     if target.exists() && !opts.force {
+        // `--print-env` asks a question about the config that is already there,
+        // so it answers without writing anything: the client token lives in
+        // that file, and this is the operator taking their own copy of it.
+        if opts.print_env {
+            let existing = GatewayConfig::load(Some(&target))?;
+            for line in harness_exports(&endpoint(&existing), &existing.gateway_token) {
+                println!("{line}");
+            }
+            eprintln!(
+                "{}",
+                paint(
+                    &format!("[mask setup] {} left untouched", target.display()),
+                    DIM,
+                    colorize
+                )
+            );
+            return Ok(0);
+        }
         eprintln!(
             "{}",
             paint(
@@ -1632,7 +1650,7 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             )
         );
         eprintln!(
-            "hint: `mask setup --check` validates it without printing a value; --force regenerates it"
+            "hint: `mask setup --check` validates it without printing a value; --print-env prints the client exports; --force regenerates it"
         );
         return Ok(1);
     }
@@ -1722,8 +1740,7 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
     ];
     lines.push(format!("  proxy env       {}", proxy_env_summary(colorize)));
 
-    let runtime = GatewayConfig::from_env();
-    let base = format!("http://{}:{}", runtime.host, runtime.port);
+    let base = endpoint(&GatewayConfig::from_env());
     // `--print-env` is for `mask setup --print-env >> ~/.profile`: stdout then
     // carries the export lines and nothing else, so a pipe stays usable.
     if opts.print_env {
@@ -1756,13 +1773,31 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
 
 /// Harness export lines for copy-paste. Nothing is edited on the client side:
 /// those settings belong to the user.
+///
+/// With no `gateway.token`, an empty API key would be worse than useless (a
+/// harness may reject it, or the reader may paste it over a real one), so the
+/// key lines become a comment that says why no credential is needed.
 fn harness_exports(base: &str, token: &str) -> Vec<String> {
+    let key = |name: &str| {
+        if token.is_empty() {
+            format!(
+                "# {name}: gateway.token is not set (loopback only), so no credential is needed"
+            )
+        } else {
+            format!("export {name}={token}")
+        }
+    };
     vec![
         format!("export ANTHROPIC_BASE_URL={base}"),
-        format!("export ANTHROPIC_API_KEY={token}"),
+        key("ANTHROPIC_API_KEY"),
         format!("export OPENAI_BASE_URL={base}/v1"),
-        format!("export OPENAI_API_KEY={token}"),
+        key("OPENAI_API_KEY"),
     ]
+}
+
+/// Where clients reach a gateway running with this config.
+fn endpoint(config: &GatewayConfig) -> String {
+    format!("http://{}:{}", config.host, config.port)
 }
 
 const SETUP_DICTIONARY_STUB: &str = "\

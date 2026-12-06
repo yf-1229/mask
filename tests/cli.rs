@@ -920,6 +920,40 @@ mod setup {
     }
 
     #[test]
+    fn setup_print_env_also_answers_for_an_existing_config() {
+        // The common case is not a fresh scaffold: the config is already there
+        // and the operator needs the export lines again. That must not require
+        // --force, and must not rewrite anything.
+        let dir = crate::common::temp_dir("setup-print-env-existing");
+        assert_eq!(setup(&dir, &["--allow-agent-host"]).status.code(), Some(0));
+        let before = std::fs::read_to_string(config_path(&dir)).expect("config");
+
+        let output = setup(&dir, &["--allow-agent-host", "--print-env"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+        let stdout = stdout_of(&output);
+        assert!(
+            stdout.contains("export ANTHROPIC_BASE_URL=http://127.0.0.1:8080"),
+            "{stdout}"
+        );
+        // The token comes out of the file, so the line is usable as-is.
+        let token = before
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("token = "))
+            .map(|value| value.trim().trim_matches('"').to_string())
+            .expect("token line");
+        assert!(
+            stdout.contains(&format!("export OPENAI_API_KEY={token}")),
+            "{stdout}"
+        );
+        // Nothing written, and the panel stayed off stdout.
+        assert_eq!(
+            std::fs::read_to_string(config_path(&dir)).expect("config"),
+            before
+        );
+        assert!(stderr_of(&output).contains("left untouched"));
+    }
+
+    #[test]
     fn setup_check_reports_a_missing_config() {
         let dir = crate::common::temp_dir("setup-missing");
         let output = binary()
