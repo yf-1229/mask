@@ -93,6 +93,14 @@ struct Cli {
     #[arg(long)]
     stdout: bool,
 
+    /// quick mask: the arguments are text, even if one names an existing file
+    #[arg(long)]
+    text: bool,
+
+    /// quick mask: exit 1 when a likely detection miss is found
+    #[arg(long)]
+    strict: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -171,7 +179,7 @@ enum Command {
     /// write a config the first time, or validate the one you have
     Setup {
         /// validate the config as it stands (a doctor); writes nothing
-        #[arg(long)]
+        #[arg(long, conflicts_with = "print_env")]
         check: bool,
         /// overwrite an existing config (its upstream key and token are kept)
         #[arg(long)]
@@ -185,6 +193,10 @@ enum Command {
         /// write the config even though this shell belongs to an AI agent
         #[arg(long)]
         allow_agent_host: bool,
+        /// do not ask for the upstream values; write the scaffold with an
+        /// empty key (a pipe, CI, or a key supplied by the environment)
+        #[arg(long)]
+        no_prompt: bool,
     },
     /// is this binary the newest one, and which `mask` on PATH wins?
     Update {
@@ -267,6 +279,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             print_env,
             upstream,
             allow_agent_host,
+            no_prompt,
         }) => cmd_setup(
             SetupOptions {
                 check,
@@ -274,6 +287,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 print_env,
                 upstream,
                 allow_agent_host,
+                no_prompt,
             },
             cli.config.as_deref(),
             colorize,
@@ -299,28 +313,26 @@ async fn run(mut cli: Cli) -> Result<i32> {
         // whole tail over untouched, flags included, so `mask notes.md --force`
         // (the shape people type) reaches `parse_quick_args`.
         Some(Command::Quick(args)) => {
-            let (input, force, to_stdout) = match parse_quick_args(&args) {
+            let (input, flags) = match parse_quick_args(&args) {
                 Ok(parsed) => parsed,
                 Err(message) => {
                     eprintln!("error: {message}");
                     return Ok(2);
                 }
             };
+            let flags = QuickFlags {
+                force: flags.force || cli.force,
+                stdout: flags.stdout || cli.stdout,
+                text: flags.text || cli.text,
+                strict: flags.strict || cli.strict,
+            };
             let config = GatewayConfig::load(cli.config.as_deref())?;
-            cmd_quick_mask(
-                &input,
-                force || cli.force,
-                to_stdout || cli.stdout,
-                &config,
-                colorize,
-            )
+            cmd_quick_mask(&input, &flags, &config, colorize)
         }
         Some(command) => {
             let config = GatewayConfig::load(cli.config.as_deref())?;
             match command {
-                Command::Check { text, explain } => {
-                    cmd_check(&text, explain, &config, colorize, "[mask check]")
-                }
+                Command::Check { text, explain } => cmd_check(&text, explain, &config, colorize),
                 Command::Audit {
                     files,
                     strict,
@@ -1107,7 +1119,6 @@ fn cmd_check(
     explain: bool,
     config: &GatewayConfig,
     colorize: bool,
-    label: &str,
 ) -> Result<i32> {
     let Some(text) = read_prompt(args) else {
         eprintln!("error: no text given (pass it as an argument or pipe via stdin)");
@@ -1119,7 +1130,7 @@ fn cmd_check(
     // labels only, so enabling it cannot change what is masked.
     let explanations = explain.then(|| session.explain(&text));
     println!("{masked}");
-    eprintln!("{}", paint(label, DIM, colorize));
+    eprintln!("{}", paint("[mask check]", DIM, colorize));
     eprintln!("{}", render_check(&masked, &result, colorize));
     if let Some(explanations) = explanations {
         eprintln!("{}", paint("[explain]", DIM, colorize));
@@ -1338,19 +1349,29 @@ fn cmd_dict_check(file: Option<&Path>, config: &GatewayConfig, colorize: bool) -
 
 // --- quick mask (no subcommand) ---------------------------------------------
 
-/// Split a quick-mask invocation into its input and its two flags.
-///
-/// clap hands an unrecognized first token — and everything after it — over
-/// untouched, so a flag typed after the file arrives here instead of being
-/// parsed: `mask notes.md --force` is the order people write.
-fn parse_quick_args(args: &[String]) -> Result<(Vec<String>, bool, bool), String> {
+/// The flags a quick-mask invocation carries. clap hands an unrecognized first
+/// token — and everything after it — over untouched, so a flag typed after the
+/// file arrives here instead of being parsed: `mask notes.md --force` is the
+/// order people write.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct QuickFlags {
+    pub force: bool,
+    pub stdout: bool,
+    /// the arguments are text, file or not (`mask --text notes.md`)
+    pub text: bool,
+    /// exit 1 when a likely miss is found, like `mask audit --strict`
+    pub strict: bool,
+}
+
+fn parse_quick_args(args: &[String]) -> Result<(Vec<String>, QuickFlags), String> {
     let mut input = Vec::with_capacity(args.len());
-    let mut force = false;
-    let mut to_stdout = false;
+    let mut flags = QuickFlags::default();
     for arg in args {
         match arg.as_str() {
-            "--force" => force = true,
-            "--stdout" => to_stdout = true,
+            "--force" => flags.force = true,
+            "--stdout" => flags.stdout = true,
+            "--text" => flags.text = true,
+            "--strict" => flags.strict = true,
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!(
                     "unknown option {other} for quick mask — `mask --help` lists the commands"
@@ -1359,7 +1380,7 @@ fn parse_quick_args(args: &[String]) -> Result<(Vec<String>, bool, bool), String
             other => input.push(other.to_string()),
         }
     }
-    Ok((input, force, to_stdout))
+    Ok((input, flags))
 }
 
 /// What a no-subcommand invocation means.
@@ -1367,20 +1388,31 @@ fn parse_quick_args(args: &[String]) -> Result<(Vec<String>, bool, bool), String
 pub enum QuickInput {
     /// Every argument names an existing file.
     Files(Vec<PathBuf>),
-    /// One argument that names no file: the text itself.
-    Text(String),
+    /// The text itself. `missing_path` is the one guess the CLI makes, and the
+    /// caller says so out loud: a typo'd path must not look like a success.
+    Text { text: String, missing_path: bool },
     /// No argument, or `-`: stdin (never a terminal).
     Stdin,
 }
 
-/// Resolve `mask <input…>` without guessing between a file and a string.
+/// Resolve `mask <input…>` between a file and a string, and say which rule ran.
 ///
-/// - every argument is an existing file → file mode
-/// - exactly one argument that is not a file → string mode
+/// - `--text` → the arguments are the text, whatever they name
 /// - no argument (or `-`) → stdin mode; a terminal is never read
-/// - anything else (several strings, a directory) → refused, because guessing
+/// - every argument is an existing file → file mode
+/// - exactly one argument that names no file → string mode, reported on stderr
+/// - anything else (several non-files, a directory) → refused, because guessing
 ///   would mask something other than what the caller named
-pub fn resolve_quick_input(args: &[String]) -> Result<QuickInput, String> {
+pub fn resolve_quick_input(args: &[String], flags: &QuickFlags) -> Result<QuickInput, String> {
+    if flags.text {
+        if args.is_empty() {
+            return Err("--text needs the text: `mask --text '090-1234-5678'`".to_string());
+        }
+        return Ok(QuickInput::Text {
+            text: args.join(" "),
+            missing_path: false,
+        });
+    }
     if args.is_empty() {
         return Ok(QuickInput::Stdin);
     }
@@ -1398,14 +1430,42 @@ pub fn resolve_quick_input(args: &[String]) -> Result<QuickInput, String> {
             return Err(format!("{} is not a file", path.display()));
         }
         if args.len() == 1 {
-            return Ok(QuickInput::Text(arg.clone()));
+            return Ok(QuickInput::Text {
+                text: arg.clone(),
+                missing_path: true,
+            });
         }
         return Err(format!(
             "{arg:?} is not a file, and several arguments that are not files are \
-             ambiguous: name existing files, or quote the text as one argument"
+             ambiguous: name existing files, or use `mask --text '…'`"
         ));
     }
     Ok(QuickInput::Files(files))
+}
+
+/// Does this argument look like a path rather than a sentence?
+///
+/// Only the *note* depends on this — what gets masked is the same either way —
+/// so it can be a shape check rather than a promise: something with a separator,
+/// a leading `.`/`~`, or a short alphabetic extension is reported as a file name
+/// that was not found.
+pub fn looks_like_a_path(argument: &str) -> bool {
+    if argument.contains('/')
+        || argument.contains('\\')
+        || argument.starts_with('.')
+        || argument.starts_with('~')
+    {
+        return true;
+    }
+    match argument.rsplit_once('.') {
+        Some((stem, extension)) => {
+            !stem.is_empty()
+                && (1..=8).contains(&extension.len())
+                && extension.chars().all(|c| c.is_ascii_alphanumeric())
+                && extension.chars().any(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
 }
 
 /// `notes.md` → `notes_masked.md`, next to the original and never over it.
@@ -1424,29 +1484,68 @@ pub fn masked_path(path: &Path) -> PathBuf {
 
 fn cmd_quick_mask(
     args: &[String],
-    force: bool,
-    to_stdout: bool,
+    flags: &QuickFlags,
     config: &GatewayConfig,
     colorize: bool,
 ) -> Result<i32> {
-    let input = match resolve_quick_input(args) {
+    let input = match resolve_quick_input(args, flags) {
         Ok(input) => input,
         Err(message) => {
             eprintln!("error: {message}");
             return Ok(2);
         }
     };
+    // A flag that cannot mean anything is an error, not a shrug: `--force` on a
+    // string would read as if it had overwritten something.
+    let files = match &input {
+        QuickInput::Files(files) => files.clone(),
+        _ if flags.force || flags.stdout => {
+            eprintln!("error: --force and --stdout apply to files only (`mask notes.md`)");
+            return Ok(2);
+        }
+        _ => Vec::new(),
+    };
+    let mut session = session_for(config)?;
+    let mut suspicious = 0usize;
+    if !files.is_empty() && !flags.stdout && !flags.force {
+        // Refuse before masking anything: a stale `_masked` file is a delivery
+        // mistake, and half a run would leave the rest missing.
+        let existing: Vec<PathBuf> = files
+            .iter()
+            .map(|path| masked_path(path))
+            .filter(|target| target.exists())
+            .collect();
+        if !existing.is_empty() {
+            for target in &existing {
+                eprintln!(
+                    "error: {} already exists (the original file is never modified)",
+                    target.display()
+                );
+            }
+            eprintln!(
+                "hint: pass --force to overwrite, or --stdout to print the masked text instead"
+            );
+            return Ok(1);
+        }
+    }
     match input {
-        QuickInput::Text(text) => {
-            let code = cmd_check(
-                std::slice::from_ref(&text),
-                false,
-                config,
-                colorize,
-                "[quick mask]",
-            )?;
-            eprintln!("{}", one_way_note(colorize));
-            Ok(code)
+        QuickInput::Text { text, missing_path } => {
+            if missing_path && looks_like_a_path(&text) {
+                // The one guess in this path, said out loud: a typo'd file name
+                // must not read like a successful mask of that file. A sentence
+                // that merely names no file is not worth a warning.
+                eprintln!(
+                    "note: no such file `{text}` — masked it as text (`--text` says so explicitly)"
+                );
+            }
+            let (masked, result) = session.masked(&text)?;
+            let hints = scan_suspicions(&text, &result);
+            suspicious += hints.len();
+            println!("{masked}");
+            eprintln!(
+                "{}",
+                render_quick_mask("argument", None, &text, &result, &hints, colorize)
+            );
         }
         QuickInput::Stdin => {
             let Some(text) = read_stdin_text() else {
@@ -1455,49 +1554,26 @@ fn cmd_quick_mask(
                 );
                 return Ok(2);
             };
-            let mut session = session_for(config)?;
             let (masked, result) = session.masked(&text)?;
-            let suspicions = scan_suspicions(&text, &result);
+            let hints = scan_suspicions(&text, &result);
+            suspicious += hints.len();
             println!("{masked}");
             eprintln!(
                 "{}",
-                render_quick_mask("stdin", None, &text, &result, &suspicions, colorize)
+                render_quick_mask("stdin", None, &text, &result, &hints, colorize)
             );
-            eprintln!("{}", one_way_note(colorize));
-            Ok(0)
         }
         QuickInput::Files(files) => {
-            // Refuse before masking anything: a stale `_masked` file is a
-            // delivery mistake, and half a run would leave the rest missing.
-            if !to_stdout && !force {
-                let existing: Vec<PathBuf> = files
-                    .iter()
-                    .map(|path| masked_path(path))
-                    .filter(|target| target.exists())
-                    .collect();
-                if !existing.is_empty() {
-                    for target in &existing {
-                        eprintln!(
-                            "error: {} already exists (the original file is never modified)",
-                            target.display()
-                        );
-                    }
-                    eprintln!(
-                        "hint: pass --force to overwrite, or --stdout to print the masked text instead"
-                    );
-                    return Ok(1);
-                }
-            }
             let multiple = files.len() > 1;
-            let mut session = session_for(config)?;
             for path in &files {
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("cannot read {}", path.display()))?;
                 let (masked, result) = session.masked(&text)?;
-                let suspicions = scan_suspicions(&text, &result);
+                let hints = scan_suspicions(&text, &result);
+                suspicious += hints.len();
                 let label = path.display().to_string();
                 let target = masked_path(path);
-                if to_stdout {
+                if flags.stdout {
                     if multiple {
                         println!("==> {label} <==");
                     }
@@ -1507,27 +1583,31 @@ fn cmd_quick_mask(
                     }
                     eprintln!(
                         "{}",
-                        render_quick_mask(&label, None, &text, &result, &suspicions, colorize)
+                        render_quick_mask(&label, None, &text, &result, &hints, colorize)
                     );
                 } else {
                     write_file_atomic(&target, &masked, 0o600)?;
                     eprintln!(
                         "{}",
-                        render_quick_mask(
-                            &label,
-                            Some(&target),
-                            &text,
-                            &result,
-                            &suspicions,
-                            colorize
-                        )
+                        render_quick_mask(&label, Some(&target), &text, &result, &hints, colorize)
                     );
                 }
             }
-            eprintln!("{}", one_way_note(colorize));
-            Ok(0)
         }
     }
+    eprintln!("{}", one_way_note(colorize));
+    if flags.strict && suspicious > 0 {
+        eprintln!(
+            "{}",
+            paint(
+                "[quick mask] --strict: a likely miss was found — register the term before sharing",
+                YELLOW,
+                colorize
+            )
+        );
+        return Ok(1);
+    }
+    Ok(0)
 }
 
 /// The one thing a quick mask cannot do: it cannot be undone.
@@ -1597,6 +1677,7 @@ struct SetupOptions {
     print_env: bool,
     upstream: Option<String>,
     allow_agent_host: bool,
+    no_prompt: bool,
 }
 
 /// Default upstream for a new config, same as `GatewayConfig::default()`.
@@ -1650,22 +1731,28 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             )
         );
         eprintln!(
-            "hint: `mask setup --check` validates it without printing a value; --print-env prints the client exports; --force regenerates it"
+            "hint: `mask setup --check` validates it without printing a value; `--print-env` prints the client exports; `--force` regenerates it"
         );
         return Ok(1);
     }
 
-    // A regeneration must not lose the two secrets the operator already has.
-    let (kept_key, kept_token) = std::fs::read_to_string(&target)
+    // A regeneration must not lose the secret the operator already has.
+    let kept_key = std::fs::read_to_string(&target)
         .ok()
         .and_then(|text| GatewayConfig::from_toml(&text).ok())
         .map(|old| (old.upstream_api_key, old.gateway_token))
         .unwrap_or_default();
+    let (kept_key, kept_token) = kept_key;
 
-    let base_url = opts
-        .upstream
-        .unwrap_or_else(|| DEFAULT_UPSTREAM_BASE.to_string());
-    if let Err(message) = check_upstream_url(&base_url) {
+    let answers = ask_upstream(
+        opts.upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM_BASE),
+        &kept_key,
+        opts.no_prompt,
+        colorize,
+    )?;
+    // A URL that cannot work is a usage error (2), whether it came from a
+    // prompt or from `--upstream`, and nothing is written for it.
+    if let Err(message) = check_upstream_url(&answers.base_url) {
         eprintln!("error: {message}");
         return Ok(2);
     }
@@ -1683,11 +1770,8 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
         .with_context(|| format!("cannot create {}", parent.display()))?;
     let dictionary = absolute_path(&parent.join("dictionary.tsv"));
 
-    write_file_atomic(
-        &target,
-        &setup_config_text(&base_url, &kept_key, &token, &dictionary),
-        0o600,
-    )?;
+    let config_text = setup_config_text(&answers.base_url, &answers.api_key, &token, &dictionary);
+    write_file_atomic(&target, &config_text, 0o600)?;
     // Never overwritten, not even by --force: it holds the operator's own terms
     // and `mask dict add` wrote them.
     let dictionary_created = if dictionary.exists() {
@@ -1706,21 +1790,24 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             light(true, colorize),
             paint(&target.display().to_string(), DIM, colorize)
         ),
-        format!("  upstream        {}", paint(&base_url, DIM, colorize)),
         format!(
-            "{} upstream key   {}",
-            light(!kept_key.is_empty(), colorize),
-            if kept_key.is_empty() {
-                paint(
+            "  upstream        {}",
+            paint(&answers.base_url, DIM, colorize)
+        ),
+        format!(
+            "{} upstream key    {}",
+            light(!answers.api_key.is_empty(), colorize),
+            match answers.key_source {
+                KeySource::Prompted => "set (read from the terminal; never printed)".to_string(),
+                KeySource::Kept => "kept from the previous config (never printed)".to_string(),
+                KeySource::Empty => paint(
                     &format!(
                         "empty — paste it into {} (or set MASK_UPSTREAM_API_KEY)",
                         target.display()
                     ),
                     YELLOW,
-                    colorize,
-                )
-            } else {
-                "kept from the previous config (never printed)".to_string()
+                    colorize
+                ),
             }
         ),
         format!(
@@ -1737,9 +1824,29 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             "  client token    {}  (hand this to clients as their API key)",
             paint(&token, BOLD, colorize)
         ),
+        format!("  proxy env       {}", proxy_env_summary(colorize)),
     ];
-    lines.push(format!("  proxy env       {}", proxy_env_summary(colorize)));
-
+    // The "it works" line: the same detector the gateway runs, on a fixed
+    // sample, with no network and no upstream key involved. Parsed from the
+    // text that was just written, so what gets verified is the real file.
+    match GatewayConfig::from_toml(&config_text)
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|config| masking_canary(&config).map_err(|error| format!("{error:#}")))
+    {
+        Ok((masked, entities)) => lines.push(format!(
+            "{} masking         works — 「{}」→「{}」  ({} replac{}, local)",
+            light(true, colorize),
+            CANARY_SAMPLE,
+            masked,
+            entities,
+            if entities == 1 { "ement" } else { "ements" }
+        )),
+        Err(reason) => lines.push(format!(
+            "{} masking         {}",
+            light(false, colorize),
+            paint(&format!("not verified: {reason}"), RED, colorize)
+        )),
+    }
     let base = endpoint(&GatewayConfig::from_env());
     // `--print-env` is for `mask setup --print-env >> ~/.profile`: stdout then
     // carries the export lines and nothing else, so a pipe stays usable.
@@ -1752,7 +1859,11 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
         println!("{}", lines.join("\n"));
     }
     eprintln!("{}", paint("[mask setup] next", DIM, colorize));
-    eprintln!("  1. paste the upstream key:  $EDITOR {}", target.display());
+    if answers.api_key.is_empty() {
+        eprintln!("  1. paste the upstream key:  $EDITOR {}", target.display());
+    } else {
+        eprintln!("  1. upstream key: set — nothing to paste");
+    }
     eprintln!(
         "  2. verify without printing a value:  mask setup --check{}",
         if config.is_some() {
@@ -1769,6 +1880,238 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
         eprintln!("     {line}");
     }
     Ok(0)
+}
+
+/// Where the upstream key in the new config came from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeySource {
+    /// Typed into a hidden prompt on the operator's terminal.
+    Prompted,
+    /// Carried over from the config being regenerated.
+    Kept,
+    /// Nothing to write: the file says how to add one.
+    Empty,
+}
+
+struct UpstreamAnswers {
+    base_url: String,
+    api_key: String,
+    key_source: KeySource,
+}
+
+/// The fixed sample the canary masks. Synthetic on purpose: proving that
+/// masking works must not require — or reveal — anything of the operator's.
+const CANARY_SAMPLE: &str = "山田太郎さんに 090-1234-5678 で連絡する";
+
+/// Mask the sample through the same detector the gateway uses.
+///
+/// This is what makes "it works" observable at setup time: detection is local,
+/// so it needs no key, no network and no running gateway. It fails closed — a
+/// sample that comes back with a real value still in it is a failure, not a
+/// warning.
+fn masking_canary(config: &GatewayConfig) -> Result<(String, usize)> {
+    let mut session = session_for(config)?;
+    let (masked, result) = session.masked(CANARY_SAMPLE)?;
+    if masked.contains("山田太郎") || masked.contains("090-1234-5678") {
+        bail!("the sample came back unmasked; rules or dictionary are not being applied");
+    }
+    if result.entities.is_empty() {
+        bail!("the sample produced no entities; check `[mask].use_ner` and the dictionary");
+    }
+    Ok((masked, result.entities.len()))
+}
+
+/// Ask for the two upstream values on the operator's terminal.
+///
+/// The key is read with echo off, from `/dev/tty` rather than stdin, so it
+/// never travels through a pipe, a shell history, `ps`, or a log. When there is
+/// no terminal to ask on (a pipe, CI, Windows), the scaffold is written with an
+/// empty key and the file says how to add one — never read with echo on.
+fn ask_upstream(
+    default_base: &str,
+    kept_key: &str,
+    no_prompt: bool,
+    colorize: bool,
+) -> Result<UpstreamAnswers> {
+    if no_prompt || !terminal_ready() {
+        return Ok(UpstreamAnswers {
+            base_url: default_base.to_string(),
+            api_key: kept_key.to_string(),
+            key_source: if kept_key.is_empty() {
+                KeySource::Empty
+            } else {
+                KeySource::Kept
+            },
+        });
+    }
+    let prompt = format!("upstream base_url [{default_base}]: ");
+    let base_url = match prompt_line(&prompt)? {
+        Some(line) if !line.trim().is_empty() => line.trim().to_string(),
+        _ => default_base.to_string(),
+    };
+    let hint = if kept_key.is_empty() {
+        "upstream api_key (hidden, Enter to add it later): "
+    } else {
+        "upstream api_key (hidden, Enter keeps the current key): "
+    };
+    let typed = prompt_secret(hint)?.unwrap_or_default();
+    let (api_key, key_source) = classify_key(&typed, kept_key);
+    eprintln!(
+        "{}",
+        paint(
+            &format!(
+                "[mask setup] upstream key {}",
+                match key_source {
+                    KeySource::Prompted => "read from the terminal (never echoed, never logged)",
+                    KeySource::Kept => "kept from the existing config",
+                    KeySource::Empty => "left empty — add it to the file when you are ready",
+                }
+            ),
+            DIM,
+            colorize
+        )
+    );
+    Ok(UpstreamAnswers {
+        base_url,
+        api_key,
+        key_source,
+    })
+}
+
+/// Which key a new config gets, and where it came from.
+///
+/// The whole decision, with no terminal in it: a typed key wins, a blank answer
+/// keeps what the file already had, and nothing at all stays empty. Everything
+/// else in [`ask_upstream`] is the terminal plumbing around this answer.
+pub fn classify_key(typed: &str, kept: &str) -> (String, KeySource) {
+    let typed = typed.trim();
+    if !typed.is_empty() {
+        return (typed.to_string(), KeySource::Prompted);
+    }
+    if kept.is_empty() {
+        (String::new(), KeySource::Empty)
+    } else {
+        (kept.to_string(), KeySource::Kept)
+    }
+}
+
+/// Whether there is a terminal to ask on. Asking is never attempted otherwise:
+/// a prompt read from a pipe would put the key in a shell pipeline.
+#[cfg(unix)]
+fn terminal_ready() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn terminal_ready() -> bool {
+    // No portable way to turn echo off, and reading a key with echo on is worse
+    // than asking the operator to paste it into the file.
+    false
+}
+
+/// Read one line from the terminal (echo as usual).
+#[cfg(unix)]
+fn prompt_line(prompt: &str) -> Result<Option<String>> {
+    use std::io::{BufRead, Write};
+
+    let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return Ok(None);
+    };
+    write!(tty, "{prompt}")?;
+    tty.flush()?;
+    let mut reader = std::io::BufReader::new(tty);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line))
+}
+
+/// Read one line from the terminal with echo off.
+///
+/// If echo cannot be turned off, this fails instead of reading: an echoed key
+/// is on the terminal's scrollback, in a screen share, in a recording. The
+/// guard restores echo even when the read fails.
+#[cfg(unix)]
+fn prompt_secret(prompt: &str) -> Result<Option<String>> {
+    use std::io::{BufRead, Write};
+
+    let Ok(tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return Ok(None);
+    };
+    let mut out = tty
+        .try_clone()
+        .context("cannot use the terminal for input")?;
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let echo_off = EchoOff::disable()?;
+    let mut reader = std::io::BufReader::new(tty);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line);
+    drop(echo_off);
+    let _ = writeln!(out);
+    let _ = out.flush();
+    read.context("cannot read the terminal")?;
+    Ok(Some(line))
+}
+
+#[cfg(not(unix))]
+fn prompt_line(_prompt: &str) -> Result<Option<String>> {
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn prompt_secret(_prompt: &str) -> Result<Option<String>> {
+    Ok(None)
+}
+
+/// Turns terminal echo off for as long as it lives.
+struct EchoOff;
+
+impl EchoOff {
+    #[cfg(unix)]
+    fn disable() -> Result<Self> {
+        stty(&["-echo"])?;
+        Ok(EchoOff)
+    }
+
+    #[cfg(not(unix))]
+    fn disable() -> Result<Self> {
+        bail!("cannot hide terminal input on this platform")
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = stty(&["echo"]);
+    }
+}
+
+#[cfg(unix)]
+fn stty(args: &[&str]) -> Result<()> {
+    let tty = std::fs::File::open("/dev/tty").context("no terminal to configure")?;
+    let status = std::process::Command::new("stty")
+        .args(args)
+        .stdin(tty)
+        .status()
+        .context("cannot run stty to control terminal echo")?;
+    if !status.success() {
+        bail!("cannot control terminal echo (stty {args:?} failed)");
+    }
+    Ok(())
 }
 
 /// Harness export lines for copy-paste. Nothing is edited on the client side:
@@ -1892,7 +2235,7 @@ pub fn upstream_url_shape(url: &str) -> UrlShape {
     }
 }
 
-fn check_upstream_url(url: &str) -> Result<(), String> {
+pub fn check_upstream_url(url: &str) -> Result<(), String> {
     match upstream_url_shape(url) {
         UrlShape::Ok { .. } => Ok(()),
         UrlShape::Empty => Err("the upstream base URL is empty; pass --upstream <url>".to_string()),
@@ -2331,6 +2674,7 @@ fn cmd_setup_check(config: Option<&Path>, colorize: bool) -> Result<i32> {
         },
     });
     lines.push(dictionary_check_line(&loaded));
+    lines.push(masking_check_line(&loaded));
     lines.push(images_check_line(&loaded));
     lines.push(CheckLine {
         label: "agent guard",
@@ -2447,6 +2791,27 @@ fn dictionary_check_line(config: &GatewayConfig) -> CheckLine {
             label: "dictionary",
             ok: false,
             detail: format!("{} cannot be read ({})", path.display(), error.kind()),
+        },
+    }
+}
+
+/// The "does masking actually work here?" line of the doctor.
+///
+/// It runs the real detector on the fixed sample, so the answer is a
+/// demonstration rather than a reading of settings.
+fn masking_check_line(config: &GatewayConfig) -> CheckLine {
+    match masking_canary(config) {
+        Ok((masked, entities)) => CheckLine {
+            label: "masking",
+            ok: true,
+            detail: format!(
+                "works — sample → 「{masked}」  ({entities} entities, no network, no key)"
+            ),
+        },
+        Err(error) => CheckLine {
+            label: "masking",
+            ok: false,
+            detail: format!("not verified: {error:#}"),
         },
     }
 }

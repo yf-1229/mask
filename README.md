@@ -89,10 +89,12 @@ mask serve                        # start the gateway
   written to `<stem>_masked<ext>` next to the file (the original is never
   modified), and the counts and likely-miss line numbers go to stderr. An
   existing `_masked` file is refused unless `--force`; `--stdout` prints instead
-  of writing. One string (`mask "090-1234-5678"`) or stdin (`mask < notes.md`)
-  behaves like `mask check`: masked text on stdout. A first argument that names
-  a subcommand is always the subcommand, so a file called `check` is masked as
-  `mask ./check`.
+  of writing. One argument that names no file is taken as the text — and said
+  out loud (`no such file …`), so a typo'd path never passes for a masked file;
+  `--text` states the intent. `--strict` exits 1 when a likely miss is found,
+  the same gate `mask audit --strict` gives a docs CI. A first argument that
+  names a subcommand is always the subcommand, so a file called `check` is
+  masked as `mask ./check`.
 - **Quick mask is one-way, on purpose.** The mapping table lives in that process
   and dies with it, so `notes_masked.md` cannot be restored — the same property
   `mask audit` has, and the reason the output needs no table on disk and leaves
@@ -139,6 +141,28 @@ mask serve                        # start the gateway
   same pool `SessionFull` fails against, so token exhaustion from mask#10 is
   visible before a request is refused
 - No API-key spoofing to worry about: the CLI only uses `gateway.token` as a Bearer
+
+### CLI contract
+
+One table for the shell entrance: what a command writes where, and what its exit
+status means. Tests pin it cell by cell (`tests/cli.rs`).
+
+| Command | stdout | stderr | 0 | 1 | 2 |
+|---|---|---|---|---|---|
+| `mask FILE…` | — (the masked text with `--stdout`) | report, one-way note | written / printed | an output file already exists, or `--strict` found a likely miss | ambiguous arguments, unknown flag |
+| `mask '…'` / `mask --text '…'` | masked text | report, one-way note, `no such file` note | always (finding PII is the tool working) | `--strict` found a likely miss | `--force` / `--stdout` given for text |
+| `mask < file` | masked text | report, one-way note | always | `--strict` found a likely miss | no input on stdin |
+| `mask setup` | panel — or only the export lines with `--print-env` | prompts, next steps | written | the config already exists and `--force` was not given | `--upstream` is not http(s) |
+| `mask setup --check` | the doctor panel, including the masking canary | — | nothing to fix | something to fix, or no config | — |
+| `mask setup --print-env` | export lines only | `left untouched` | printed | — | `--check` was also given |
+| `mask update` | PATH table, or `--json` | next steps | nothing to do (or `--offline`) | a newer release, a shadowing copy, or the lookup failed | — |
+
+Two rules behind the table:
+
+- **stdout is the result, stderr is the explanation.** Masked text and export
+  lines can be piped or redirected; counts, prompts and hints never join them.
+- **A refusal is not a success.** Exit 1 means "read this and act", exit 2 means
+  "the arguments did not make sense" — nothing was written in either case.
 
 ## How detection works (no model download)
 
@@ -455,7 +479,7 @@ without you. `mask setup` gets the rest out of the way in one command, from your
 own terminal:
 
 ```sh
-mask setup                 # ~/.config/mask/mask.toml (mode 600) + dictionary.tsv
+mask setup                 # asks for the upstream URL and key, writes the config (600) + dictionary
 mask setup --check         # the doctor: what is missing, without printing a value
 mask setup --print-env     # export lines for a harness, pipeable
 ```
@@ -464,13 +488,25 @@ mask setup --print-env     # export lines for a harness, pipeable
   untouched, so re-running it is safe. `--force` regenerates the config and
   keeps its upstream key and gateway token — regenerating never costs you a
   secret you already have
-- The API key is left empty for you to paste (`$EDITOR <path>`): reading a secret
-  without echo would mean another dependency, and the file is yours to edit
+- It asks for the two upstream values **on your terminal**: the base URL with a
+  default you accept with Enter, then the key with **echo off**, read from
+  `/dev/tty` — not from stdin, so it cannot travel through a pipe, an argument
+  list, `ps`, your shell history or a log. If echo cannot be turned off, it
+  refuses rather than echo a key. Where there is no terminal to ask on (a pipe,
+  CI, Windows), it writes the scaffold with an empty key and says how to add
+  one; `--no-prompt` is that path, stated
 - `gateway.token` is generated (32 bytes of CSPRNG, base64) and printed once —
   hand that to clients instead of the real upstream key
-- The file is created atomically with mode 600, instead of `mask.toml.example`
-  hand-copied and `chmod`ed. `mask setup --check` re-reads it and reports set /
-  unset, scheme and counts — never a value: the same discipline as `/status`
+- The file is created atomically with mode 600 — the temporary file is 600 from
+  the moment it exists, so the key is never in a world-readable file. That
+  replaces copying `mask.toml.example` by hand and `chmod`ing it. `mask setup
+  --check` re-reads the file and reports set / unset, scheme and counts — never a
+  value: the same discipline as `/status`
+- It ends with a **demonstration, not a promise**: the same detector the gateway
+  runs is applied to a fixed sample, and the masked result is printed
+  (`masking works — 「山田太郎さんに …」→「⟦人名1⟧さんに ⟦電話1⟧ …」`). No network,
+  no upstream key, no running gateway is involved. `mask setup --check` repeats
+  it, and fails if the sample ever comes back unmasked
 - Proxies stay where they belong, in the environment: setup reports whether
   `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` are **set or unset**
   (never the URL — it can carry credentials), because reqwest reads them for

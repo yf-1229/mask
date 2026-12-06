@@ -550,7 +550,7 @@ mod quick {
     use std::path::Path;
     use std::process::Command;
 
-    use mask::cli::{masked_path, resolve_quick_input, QuickInput};
+    use mask::cli::{looks_like_a_path, masked_path, resolve_quick_input, QuickFlags, QuickInput};
 
     fn binary() -> Command {
         Command::new(env!("CARGO_BIN_EXE_mask"))
@@ -589,28 +589,143 @@ mod quick {
         let dir = crate::common::temp_dir("quick-resolve");
         let file = dir.join("notes.md");
         std::fs::write(&file, "x").expect("write");
+        let plain = QuickFlags::default();
 
         assert_eq!(
-            resolve_quick_input(&[file.display().to_string()]).expect("resolves"),
+            resolve_quick_input(&[file.display().to_string()], &plain).expect("resolves"),
             QuickInput::Files(vec![file.clone()])
         );
+        // A single argument that names no file is text, and says so.
         assert_eq!(
-            resolve_quick_input(&["090-1234-5678".to_string()]).expect("resolves"),
-            QuickInput::Text("090-1234-5678".to_string())
+            resolve_quick_input(&["090-1234-5678".to_string()], &plain).expect("resolves"),
+            QuickInput::Text {
+                text: "090-1234-5678".to_string(),
+                missing_path: true,
+            }
         );
         assert_eq!(
-            resolve_quick_input(&[]).expect("resolves"),
+            resolve_quick_input(&[], &plain).expect("resolves"),
             QuickInput::Stdin
         );
         assert_eq!(
-            resolve_quick_input(&["-".to_string()]).expect("resolves"),
+            resolve_quick_input(&["-".to_string()], &plain).expect("resolves"),
             QuickInput::Stdin
         );
         // A path plus a non-path, and a directory: refused rather than guessed.
-        assert!(
-            resolve_quick_input(&[file.display().to_string(), "not a path".to_string()]).is_err()
+        assert!(resolve_quick_input(
+            &[file.display().to_string(), "not a path".to_string()],
+            &plain
+        )
+        .is_err());
+        assert!(resolve_quick_input(&[dir.display().to_string()], &plain).is_err());
+    }
+
+    #[test]
+    fn text_flag_overrides_the_file_lookup() {
+        let dir = crate::common::temp_dir("quick-text-flag");
+        let file = dir.join("notes.md");
+        std::fs::write(&file, "x").expect("write");
+        let flags = QuickFlags {
+            text: true,
+            ..QuickFlags::default()
+        };
+        // `--text` says "this is the string, even though a file has that name".
+        assert_eq!(
+            resolve_quick_input(&[file.display().to_string()], &flags).expect("resolves"),
+            QuickInput::Text {
+                text: file.display().to_string(),
+                missing_path: false,
+            }
         );
-        assert!(resolve_quick_input(&[dir.display().to_string()]).is_err());
+        assert!(resolve_quick_input(&[], &flags).is_err());
+        // Two arguments become one text, which is what quoting would have done.
+        assert_eq!(
+            resolve_quick_input(&["山田".to_string(), "太郎".to_string()], &flags)
+                .expect("resolves"),
+            QuickInput::Text {
+                text: "山田 太郎".to_string(),
+                missing_path: false,
+            }
+        );
+    }
+
+    #[test]
+    fn only_a_path_shaped_argument_earns_the_missing_file_note() {
+        // The note is for the typo'd path; a sentence is not a mistake.
+        assert!(looks_like_a_path("notes.md"));
+        assert!(looks_like_a_path("./notes"));
+        assert!(looks_like_a_path("dir/notes"));
+        assert!(looks_like_a_path("~/.config/x"));
+        assert!(!looks_like_a_path("090-1234-5678 まで"));
+        assert!(!looks_like_a_path("鈴木一郎様へ"));
+        // A version number is not a file name.
+        assert!(!looks_like_a_path("1.5"));
+    }
+
+    #[test]
+    fn quick_mask_reports_a_path_that_does_not_exist() {
+        // The one guess in this path: masking the literal name must not look
+        // like masking that file.
+        let dir = crate::common::temp_dir("quick-typo");
+        let output = run(&dir, &["--no-color", "note.md"]);
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(stdout.contains("note.md"), "stdout: {stdout}");
+        assert!(stderr.contains("no such file"), "stderr: {stderr}");
+        assert!(stderr.contains("--text"), "stderr: {stderr}");
+        assert!(!dir.join("note_masked.md").exists());
+
+        // A sentence that names no file is masked without a note.
+        let sentence = run(&dir, &["--no-color", "090-1234-5678 まで"]);
+        assert_eq!(sentence.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&sentence.stderr).to_string();
+        assert!(!stderr.contains("no such file"), "stderr: {stderr}");
+    }
+
+    #[test]
+    fn file_only_flags_are_refused_for_text_and_stdin() {
+        let dir = crate::common::temp_dir("quick-bad-flags");
+        for args in [
+            vec!["--no-color", "--force", "090-1234-5678"],
+            vec!["--no-color", "--stdout", "090-1234-5678"],
+        ] {
+            let output = run(&dir, &args);
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            assert!(stderr.contains("files only"), "stderr: {stderr}");
+        }
+    }
+
+    #[test]
+    fn strict_exits_one_on_a_likely_miss() {
+        // `use_ner = false` makes the lexicon miss a name, which is the case
+        // `--strict` exists for: a docs CI can gate on it, exactly like
+        // `mask audit --strict`.
+        let config = crate::common::temp_file("quick-strict.toml", "[mask]\nuse_ner = false\n");
+        let dir = crate::common::temp_dir("quick-strict");
+
+        let lenient = binary()
+            .current_dir(&dir)
+            .args(["--no-color", "--config"])
+            .arg(&config)
+            .arg("鈴木一郎様へ")
+            .output()
+            .expect("cannot run mask");
+        assert_eq!(lenient.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&lenient.stderr).to_string();
+        assert!(stderr.contains("suspicious      1"), "stderr: {stderr}");
+
+        let strict = binary()
+            .current_dir(&dir)
+            .args(["--no-color", "--strict", "--config"])
+            .arg(&config)
+            .arg("鈴木一郎様へ")
+            .output()
+            .expect("cannot run mask");
+        assert_eq!(strict.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&strict.stderr).to_string();
+        assert!(stderr.contains("--strict"), "stderr: {stderr}");
     }
 
     #[test]
@@ -687,7 +802,7 @@ mod quick {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert!(stdout.contains('⟦'), "stdout: {stdout}");
         assert!(!stdout.contains("090-1234-5678"), "stdout: {stdout}");
-        assert!(stderr.contains("[quick mask]"), "stderr: {stderr}");
+        assert!(stderr.contains("quick mask"), "stderr: {stderr}");
         assert!(stderr.contains("one-way"), "stderr: {stderr}");
     }
 
@@ -765,6 +880,8 @@ mod quick {
 mod setup {
     use std::path::{Path, PathBuf};
 
+    use mask::cli::{check_upstream_url, classify_key, KeySource};
+
     fn binary() -> std::process::Command {
         std::process::Command::new(env!("CARGO_BIN_EXE_mask"))
     }
@@ -774,11 +891,17 @@ mod setup {
     }
 
     /// Run `mask setup` (or `setup --check`) against a temp config directory.
+    ///
+    /// `--no-prompt` is always passed: a test run under an interactive shell has
+    /// a `/dev/tty`, and prompting there would block on a human who is not
+    /// typing. The prompt itself is pinned by the terminal helpers' contract,
+    /// not by a test that would hang.
     fn setup(dir: &Path, extra: &[&str]) -> std::process::Output {
         binary()
             .args(["--no-color", "--config"])
             .arg(config_path(dir))
             .arg("setup")
+            .arg("--no-prompt")
             .args(extra)
             .env("XDG_CONFIG_HOME", dir.join("xdg"))
             .env_remove("MASK_CONFIG")
@@ -837,6 +960,11 @@ mod setup {
         assert!(stdout.contains("config"), "{stdout}");
         assert!(stdout.contains("client token"), "{stdout}");
         assert!(stderr_of(&output).contains("start the gateway"));
+        // The "it works" line: a demonstration on the fixed sample, so the
+        // operator sees masking work before starting anything.
+        assert!(stdout.contains("masking"), "{stdout}");
+        assert!(stdout.contains("works —"), "{stdout}");
+        assert!(stdout.contains('⟦'), "{stdout}");
 
         // A fresh scaffold has no upstream key yet: the doctor says so, once.
         let check = setup(&dir, &["--check"]);
@@ -845,6 +973,9 @@ mod setup {
         assert!(checked.contains("upstream key"), "{checked}");
         assert!(checked.contains("not set"), "{checked}");
         assert!(checked.contains("1 thing to fix"), "{checked}");
+        // The doctor proves masking too, rather than only reading settings.
+        assert!(checked.contains("masking"), "{checked}");
+        assert!(checked.contains("works —"), "{checked}");
 
         // What the operator does next: paste the key in their editor.
         let patched = text.replace("api_key = \"\"", "api_key = \"sk-not-a-real-key\"");
@@ -951,6 +1082,43 @@ mod setup {
             before
         );
         assert!(stderr_of(&output).contains("left untouched"));
+    }
+
+    #[test]
+    fn a_typed_key_is_used_and_a_blank_one_keeps_or_leaves() {
+        // The whole decision about the key, without a terminal in it.
+        assert_eq!(
+            classify_key("  sk-typed  ", "sk-kept"),
+            ("sk-typed".to_string(), KeySource::Prompted)
+        );
+        assert_eq!(
+            classify_key("", "sk-kept"),
+            ("sk-kept".to_string(), KeySource::Kept)
+        );
+        assert_eq!(classify_key("   ", ""), (String::new(), KeySource::Empty));
+    }
+
+    #[test]
+    fn upstream_urls_are_checked_by_shape() {
+        assert!(check_upstream_url("https://api.example.com/v1").is_ok());
+        assert!(check_upstream_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(check_upstream_url("ftp://example.com").is_err());
+        assert!(check_upstream_url("api.example.com/v1").is_err());
+        assert!(check_upstream_url("").is_err());
+    }
+
+    #[test]
+    fn setup_check_and_print_env_are_exclusive() {
+        // Two queries with different output shapes: clap refuses the pair
+        // instead of one silently winning.
+        let dir = crate::common::temp_dir("setup-exclusive");
+        let output = setup(&dir, &["--check", "--print-env"]);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = stderr_of(&output);
+        assert!(
+            stderr.contains("cannot be used with") || stderr.contains("--check"),
+            "stderr: {stderr}"
+        );
     }
 
     #[test]

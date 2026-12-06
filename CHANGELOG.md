@@ -13,16 +13,28 @@ it edits the file that holds it.
   (mode 600, atomic temp+rename), or wherever `--config`/`$MASK_CONFIG`/a
   `./mask.toml` already points. Existing files are left alone (re-running is
   safe); `--force` regenerates the config and carries the existing upstream key
-  and `gateway.token` over, so regenerating never loses a secret. The API key is
-  left empty to paste in — no new dependency for a hidden prompt — and
-  `gateway.token` is 32 CSPRNG bytes, base64, printed once for clients
+  and `gateway.token` over, so regenerating never loses a secret
+- The two upstream values are asked for **on the operator's terminal**: the base
+  URL with a default, the key with echo off, read from `/dev/tty` rather than
+  stdin so it cannot travel through a pipe, an argument list, `ps`, shell
+  history or a log. If echo cannot be turned off (`stty` unavailable) the read
+  is refused instead of echoing a key; with no terminal at all (a pipe, CI,
+  Windows) the scaffold is written with an empty key and says how to add one.
+  `--no-prompt` is that path, stated. `gateway.token` is 32 CSPRNG bytes, base64,
+  printed once for clients
+- Setup and the doctor both end with a **demonstration**: the detector the
+  gateway runs is applied to a fixed sample and the masked result is printed
+  (`masking works — …`), with no network, no upstream key and no running
+  gateway. A sample that comes back unmasked is a failure, not a warning
 - `mask setup --check` is the doctor: parses the file, then reports mode, URL
   shape, set/unset of the key and token, dictionary counts and skipped lines,
-  image policy, the agent guard, the admin channel, the leak gate, and whether
-  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` are set — set/unset only,
-  never a URL (a proxy URL can carry credentials). No value is ever printed, the
-  same discipline as `/status`. `--print-env` puts the harness export lines on
-  stdout and the panel on stderr, so `>> ~/.profile` stays clean
+  the masking canary, image policy, the agent guard, the admin channel, the leak
+  gate, and whether `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` are set —
+  set/unset only, never a URL (a proxy URL can carry credentials). No value is
+  ever printed, the same discipline as `/status`. `--check` and `--print-env`
+  are mutually exclusive rather than one silently winning. `--print-env` puts
+  the harness export lines on stdout and the panel on stderr — and answers for an
+  existing config too, without `--force` and without rewriting it
 - `mask setup` refuses an AI agent's shell exactly like `mask serve`, with the
   same `--allow-agent-host`/`MASK_ALLOW_AGENT_HOST` override: it writes the file
   the upstream key goes into. It never starts the gateway and never edits a
@@ -32,9 +44,16 @@ it edits the file that holds it.
   likely-miss line numbers on stderr; `--force` replaces an existing output,
   `--stdout` prints instead. `mask '090-…'` and `mask < notes.md` behave like
   `mask check`. A first argument that names a subcommand is still the
-  subcommand — `mask ./check` masks a file called `check`. Quick mask is
-  one-way by design and says so: the mapping table dies with the process, which
-  is why the output needs no table on disk and leaves none behind
+  subcommand — `mask ./check` masks a file called `check`
+- Quick mask says what it did when it had to guess: an argument that names no
+  file is masked as text **and reported** (`no such file …`), so a typo'd path
+  never passes for a masked file, and `--text` states the intent. `--force` /
+  `--stdout` on text is a usage error instead of being ignored, and `--strict`
+  exits 1 on a likely miss — the same gate `mask audit --strict` gives a docs CI.
+  Quick mask is one-way by design and says so: the mapping table dies with the
+  process, which is why the output needs no table on disk and leaves none behind
+- Both READMEs carry one **CLI contract table** — stdout, stderr and exit 0/1/2
+  per command — and `tests/cli.rs` pins it cell by cell
 - `mask update` answers "is this binary the newest one, and which `mask` wins on
   PATH?": it lists every copy on `PATH` with the version each reports (a 1.0.0
   in `~/.local/bin` shadowing a freshly installed 1.0.1 is the reproduced
