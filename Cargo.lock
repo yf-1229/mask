@@ -1070,6 +1070,7 @@ dependencies = [
  "tract-onnx",
  "unicode-normalization",
  "xsalsa20poly1305",
+ "zeroize",
  "zune-jpeg",
 ]
 

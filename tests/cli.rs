@@ -186,6 +186,30 @@ fn binary_check_masks_from_the_argument() {
 }
 
 #[test]
+fn binary_check_masks_what_the_detectors_could_not_vouch_for() {
+    // A key-shaped string is not something any detector claims. It leaves as a
+    // pseudonym, and the counts still name it, so the report says the net was
+    // used instead of pretending the detector caught it.
+    let output = binary()
+        .args([
+            "check",
+            "--no-color",
+            "--json",
+            "api_key=ghp_A1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWx",
+        ])
+        .output()
+        .expect("cannot run mask");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(!stdout.contains("ghp_A1b2"), "stdout: {stdout}");
+    assert!(stdout.contains("⟦秘密"), "stdout: {stdout}");
+    let counts: serde_json::Value = serde_json::from_str(stderr.trim()).expect("one json line");
+    assert_eq!(counts["suspicions"], 1, "{stderr}");
+    assert_eq!(counts["by_type"]["secret"], 1, "{stderr}");
+}
+
+#[test]
 fn binary_check_explain_names_the_rule_without_changing_the_output() {
     let output = binary()
         .args([

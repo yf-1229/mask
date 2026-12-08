@@ -22,7 +22,6 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::detect::suspect::scan as scan_suspicions;
 use crate::session::Session;
 
 /// What a run may do beyond the fail-closed defaults.
@@ -124,14 +123,17 @@ pub fn export_tree(
             match std::str::from_utf8(&bytes) {
                 Ok(text) => {
                     let text = text.to_string();
-                    let (masked, detected) = session
-                        .masked(&text)
+                    let (masked, _detected, suspicions) = session
+                        .masked_conservatively(&text)
                         .map_err(|full| anyhow::anyhow!("{full}"))?;
-                    for hint in scan_suspicions(&text, &detected) {
+                    // Not misses any more: the working copy carries a pseudonym
+                    // where the value was. They stay in the report so a human
+                    // registers the term instead of trusting the net.
+                    for suspicion in suspicions {
                         report.suspicions.push(SuspicionLine {
                             path: label.clone(),
-                            line: hint.line,
-                            label: hint.kind.label(),
+                            line: suspicion.line,
+                            label: suspicion.kind.label(),
                         });
                     }
                     write_private(&dst.join(&rel_path), masked.as_bytes())?;
@@ -242,8 +244,8 @@ impl ImageSupport {
                 ));
             }
             let text = lines.join("\n");
-            let (masked, _detected) = session
-                .masked(&text)
+            let (masked, _detected, _suspicions) = session
+                .masked_conservatively(&text)
                 .map_err(|full| anyhow::anyhow!("{full}"))?;
             Ok(ImageOutcome::Text(masked))
         }

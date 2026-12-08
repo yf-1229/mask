@@ -33,6 +33,7 @@ guard fail closed (the hooks are `strict = true`).
 ```toml
 on_violation = "halt"   # "halt" (default) | "deny"
 mask_binary = "mask"    # which binary `mask check --json` runs
+metrics = true          # count refusals in $PLUGIN_DATA/stats.json
 ```
 
 Both modes refuse the item. They differ in what happens next:
@@ -44,6 +45,42 @@ Both modes refuse the item. They differ in what happens next:
 
 `halt` is the fail-closed default. Loosening it to `deny` is a human's
 recorded choice in the policy file.
+
+## Metrics
+
+Every refusal and every auto-mask is counted, because a tripwire nobody
+measures becomes background noise: either it fires so often that the human
+waves it through unread, or it is switched off after one false positive that
+nobody could see. `stats.json` in `$PLUGIN_DATA` (next to `sessions/`) is what
+makes the answer countable instead of argued about — the same measurement loop
+as the gateway's `leak_false_positives`.
+
+```json
+{"v": 1, "updated_at": 1765000000, "halted_prompts": 3, "auto_masked_prompts": 1,
+ "denied_commands": 2, "resumed_scans": 0, "entities": 4, "suspicions": 1}
+```
+
+| counter | incremented when |
+|---|---|
+| `halted_prompts` | `pre_agent` found raw PII and refused the message (`halt`) |
+| `auto_masked_prompts` | `pre_agent` found raw PII and sent the masked text instead (`deny`) |
+| `denied_commands` | `pre_tool` refused a `mask` command, in either mode |
+| `resumed_scans` | a resume/fork transcript rescan found something |
+| `entities`, `suspicions` | added from the `mask check --json` counts of every scan that tripped |
+
+Read it as a ratio: `halted_prompts` against `auto_masked_prompts` says which
+mode the session is really in, and a tripwire is only worth keeping while a
+human still agrees with it. The guard cannot judge that itself, so the file
+records the trips and the human counts the ones that were wrong.
+
+**Counts only.** The file holds integers: no detected value, no session id, no
+file path, no reason string ever reaches it. That is why it can be read,
+copied into a report or shared without spilling what the guard stopped. It is
+written atomically (a temp file in the same directory, then a rename) with mode
+`0600`, so a crash mid-write leaves the previous counts rather than a truncated
+file, and a missing or corrupt file reads as zeros — a broken counter never
+turns a decision into a pass. `metrics = false` stops the recording; what the
+guard refuses is unchanged.
 
 ## What it does not do
 

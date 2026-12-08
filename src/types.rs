@@ -16,10 +16,14 @@ pub enum EntityType {
     /// be charged, an account can be drained, and the model is told which. The
     /// token label says so (`⟦カード7⟧`, not `⟦口座7⟧`).
     Card,
+    /// A string that is too random to be prose: an API key, a token, a private
+    /// key body. Nothing here knows what it is, only that it should not travel;
+    /// the label says that much rather than guessing a category.
+    Secret,
 }
 
 impl EntityType {
-    pub const ALL: [EntityType; 8] = [
+    pub const ALL: [EntityType; 9] = [
         EntityType::Person,
         EntityType::Org,
         EntityType::Location,
@@ -28,6 +32,7 @@ impl EntityType {
         EntityType::Email,
         EntityType::Account,
         EntityType::Card,
+        EntityType::Secret,
     ];
 
     /// Config/dictionary wire name (`person`, `org`, ...).
@@ -41,6 +46,7 @@ impl EntityType {
             EntityType::Email => "email",
             EntityType::Account => "account",
             EntityType::Card => "card",
+            EntityType::Secret => "secret",
         }
     }
 
@@ -55,6 +61,7 @@ impl EntityType {
             EntityType::Email => "メール",
             EntityType::Account => "口座",
             EntityType::Card => "カード",
+            EntityType::Secret => "秘密",
         }
     }
 

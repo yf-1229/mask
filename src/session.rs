@@ -1,5 +1,6 @@
 //! Top-level pipeline facade: detect -> mask -> (LLM) -> restore -> audit.
 
+use crate::detect::suspect::{self, Suspicion};
 use crate::detect::{detect, dictionary::UserDictionary, ner::NativeNer};
 use crate::replace::{mask_text, PseudonymMap, SessionFull, DEFAULT_SESSION_CAPACITY};
 use crate::restore::{audit_output, restore, RestoreResult};
@@ -40,6 +41,34 @@ impl Session {
         let result = detect(text, Some(&self.dictionary), self.ner.as_ref());
         let masked = mask_text(&result, &mut self.pseudonyms)?;
         Ok((masked, result))
+    }
+
+    /// Mask what the detectors could not vouch for, as well as what they found.
+    ///
+    /// The entrances a human points at their own data — the shell entrance and
+    /// the file export — use this instead of [`Self::masked`]: an unmasked
+    /// name-shaped run before an honorific, or a string too random to be prose,
+    /// gets a pseudonym rather than a report nobody reads in time. The
+    /// suspicions are returned so the report can name their lines and never
+    /// their values.
+    ///
+    /// The gateway keeps using [`Self::masked`]: its traffic is a conversation
+    /// with a live upstream, where a needless pseudonym costs the model's
+    /// understanding, and the leak gate is the fail-closed layer there.
+    pub fn masked_conservatively(
+        &mut self,
+        text: &str,
+    ) -> Result<(String, DetectionResult, Vec<Suspicion>), SessionFull> {
+        let mut result = detect(text, Some(&self.dictionary), self.ner.as_ref());
+        let suspicions = suspect::scan(text, &result);
+        if !suspicions.is_empty() {
+            result.entities.extend(suspect::entities(text, &suspicions));
+            result
+                .entities
+                .sort_by_key(|entity| (entity.start, entity.end));
+        }
+        let masked = mask_text(&result, &mut self.pseudonyms)?;
+        Ok((masked, result, suspicions))
     }
 
     pub fn unmasked(&self, llm_output: &str) -> RestoreResult {

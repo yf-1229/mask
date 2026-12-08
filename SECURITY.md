@@ -90,6 +90,10 @@ the same discipline holds:
   variable or file form — an agent's script cannot supply one
 - ten failed passphrases lock the vault, and removing `attempts.json` by hand
   is the only reset: a deliberate act on the filesystem, not a CLI command
+- the passphrase is held only for a short unlock window (60 s) inside the
+  process and then zeroized; after it closes the vault refuses until the
+  passphrase is typed again, so a shell left open does not carry a usable
+  unlock. Nothing about the window is stored on disk
 
 ## What mask does not guarantee
 
@@ -114,6 +118,12 @@ the same discipline holds:
   (unless the `ocr` feature reads their text), non-UTF-8 files and symlinks and
   says so per file; `--copy-unknown` copies a binary verbatim, which is a
   recorded human choice, not an examination
+- **Over-masking.** The conservative layer on the CLI entrances can mask a word
+  that was never a secret: `担当者様` reads as a name-shaped run, and a long
+  identifier reads as a key. That is the failure direction this project chooses
+  — a needless pseudonym appears in the report and in `mask restore`'s output,
+  while a missed value appears nowhere — but it is a real cost to readability,
+  and the line numbers in the report are the way to see it happening
 - **The guard plugin's decisions.** `mask-guard` halts a message that carries
   raw PII (default) or sends its masked text instead. Both rest on the same
   detector as every other entrance, so a paste the detector misses passes as it

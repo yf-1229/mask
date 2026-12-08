@@ -73,6 +73,18 @@ fn decision(output: &std::process::Output) -> Value {
     })
 }
 
+/// The counters file the guard writes next to its session markers.
+fn stats_text(data: &Path) -> String {
+    let path = data.join("stats.json");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("no stats.json at {}: {error}", path.display()))
+}
+
+fn stats(data: &Path) -> Value {
+    let text = stats_text(data);
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("bad stats.json ({error}): {text}"))
+}
+
 #[test]
 fn halt_blocks_a_prompt_carrying_raw_pii() {
     if !python_available() {
@@ -233,6 +245,8 @@ fn a_resumed_transcript_is_rescanned_without_naming_values() {
     assert!(decision["system_message"].is_string(), "{decision}");
     assert!(decision["hook_specific_output"]["additional_context"].is_string());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("090-1234-5678"));
+    // The rescan that found something is the one worth counting.
+    assert_eq!(stats(&root)["resumed_scans"], 1, "{:?}", stats(&root));
 }
 
 #[test]
@@ -262,4 +276,213 @@ fn a_missing_mask_binary_fails_closed() {
     // A non-zero exit is what `strict = true` escalates: the gated action is
     // denied instead of being waved through by a guard that could not run.
     assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
+}
+
+#[test]
+fn a_halted_prompt_is_counted_and_the_stats_file_holds_no_value() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-stats-halt");
+    let output = run(
+        json!({
+            "hook_event_name": "pre_agent",
+            "session_id": "s-stats-halt",
+            "prompt": "please call 090-1234-5678 about the Acme renewal",
+        }),
+        &data,
+        None,
+    );
+    assert!(output.status.success(), "{:?}", output.status);
+    assert_eq!(decision(&output)["decision"], "deny");
+
+    let stats = stats(&data);
+    assert_eq!(stats["v"], 1, "{stats}");
+    assert_eq!(stats["halted_prompts"], 1, "{stats}");
+    assert_eq!(stats["auto_masked_prompts"], 0, "{stats}");
+    assert_eq!(stats["denied_commands"], 0, "{stats}");
+    assert_eq!(stats["resumed_scans"], 0, "{stats}");
+    assert!(
+        stats["entities"].as_u64().unwrap_or(0) >= 1,
+        "the tripwire's own count is recorded: {stats}"
+    );
+    assert!(stats["updated_at"].as_u64().unwrap_or(0) > 0, "{stats}");
+
+    // The whole contract: integers only, and none of them the payload.
+    let text = stats_text(&data);
+    for raw in ["090-1234-5678", "Acme", "please call", "s-stats-halt"] {
+        assert!(!text.contains(raw), "stats.json leaks {raw:?}: {text}");
+    }
+    let object = stats.as_object().expect("stats.json is an object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "auto_masked_prompts",
+            "denied_commands",
+            "entities",
+            "halted_prompts",
+            "resumed_scans",
+            "suspicions",
+            "updated_at",
+            "v",
+        ],
+        "{stats}"
+    );
+    assert!(
+        object.values().all(Value::is_number),
+        "every field is a count: {stats}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data.join("stats.json"))
+            .expect("stats.json exists")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "the counters are not group- or world-readable"
+        );
+    }
+}
+
+#[test]
+fn an_auto_masked_prompt_is_counted_as_such() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-stats-deny");
+    let output = run(
+        json!({
+            "hook_event_name": "pre_agent",
+            "session_id": "s-stats-deny",
+            "prompt": "please call 090-1234-5678",
+        }),
+        &data,
+        Some("on_violation = \"deny\"\n"),
+    );
+    assert!(output.status.success(), "{:?}", output.status);
+    assert_eq!(decision(&output)["decision"], "allow");
+
+    let stats = stats(&data);
+    assert_eq!(stats["auto_masked_prompts"], 1, "{stats}");
+    assert_eq!(stats["halted_prompts"], 0, "{stats}");
+    assert!(stats["entities"].as_u64().unwrap_or(0) >= 1, "{stats}");
+    assert!(!stats_text(&data).contains("090-1234-5678"));
+}
+
+#[test]
+fn a_refused_mask_command_is_counted_and_check_is_not() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-stats-commands");
+    let tool = |command: &str| {
+        json!({
+            "hook_event_name": "pre_tool",
+            "session_id": "s-stats-cmd",
+            "tool_name": "file_system.bash",
+            "tool_input": { "command": command },
+        })
+    };
+
+    // The allowlisted subcommands are offline and never touch the counters.
+    for command in ["mask check '090-1234-5678'", "mask audit docs/"] {
+        let output = run(tool(command), &data, None);
+        assert!(output.status.success(), "{command}: {:?}", output.status);
+        assert!(
+            !data.join("stats.json").exists(),
+            "{command} wrote a counters file"
+        );
+    }
+
+    for (index, command) in ["mask restore notes.md", "mask serve"].iter().enumerate() {
+        let output = run(tool(command), &data, None);
+        assert!(output.status.success(), "{command}: {:?}", output.status);
+        assert_eq!(decision(&output)["decision"], "deny", "{command}");
+        assert_eq!(
+            stats(&data)["denied_commands"],
+            index as u64 + 1,
+            "{command}"
+        );
+    }
+    assert_eq!(stats(&data)["halted_prompts"], 0, "no prompt was halted");
+
+    // An allowed command after a counted one leaves the file byte for byte.
+    let before = stats_text(&data);
+    let output = run(tool("mask check '090-1234-5678'"), &data, None);
+    assert!(output.status.success(), "{:?}", output.status);
+    assert_eq!(
+        before,
+        stats_text(&data),
+        "an allowed command rewrote stats"
+    );
+}
+
+#[test]
+fn a_corrupt_stats_file_reads_as_zeros_and_still_decides() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-stats-corrupt");
+    for garbage in ["{\"v\":1,\"halted_prompts\":", "not json at all", "[]"] {
+        std::fs::write(data.join("stats.json"), garbage).unwrap();
+        let output = run(
+            json!({
+                "hook_event_name": "pre_agent",
+                "session_id": "s-stats-corrupt",
+                "prompt": "please call 090-1234-5678",
+            }),
+            &data,
+            None,
+        );
+        // Reading as zeros means the count lands on 1 and the file is written
+        // back in the documented shape instead of staying broken.
+        assert!(output.status.success(), "{garbage:?}: {:?}", output.status);
+        assert_eq!(
+            decision(&output)["decision"],
+            "deny",
+            "{garbage:?}: a corrupt counters file must not change the decision"
+        );
+        let stats = stats(&data);
+        assert_eq!(stats["halted_prompts"], 1, "{garbage:?}: {stats}");
+        assert_eq!(stats["auto_masked_prompts"], 0, "{garbage:?}: {stats}");
+        assert_eq!(stats["denied_commands"], 0, "{garbage:?}: {stats}");
+        assert!(
+            stats["entities"].as_u64().unwrap_or(0) >= 1,
+            "{garbage:?}: {stats}"
+        );
+    }
+}
+
+#[test]
+fn metrics_false_stops_the_counting_not_the_decision() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-stats-off");
+    let output = run(
+        json!({
+            "hook_event_name": "pre_agent",
+            "session_id": "s-stats-off",
+            "prompt": "please call 090-1234-5678",
+        }),
+        &data,
+        Some("metrics = false\n"),
+    );
+    assert!(output.status.success(), "{:?}", output.status);
+    assert_eq!(decision(&output)["decision"], "deny");
+    assert!(
+        !data.join("stats.json").exists(),
+        "metrics = false wrote a counters file"
+    );
 }

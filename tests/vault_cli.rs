@@ -32,7 +32,7 @@ fn the_round_trip_restores_through_the_vault() {
 
     let passphrase = "correct horse battery staple";
     let vault = Vault::at(root.join("vault"));
-    vault.create(passphrase).expect("creates the vault");
+    vault.create(Some(passphrase)).expect("creates the vault");
 
     let mut session = Session::new(
         UserDictionary::from_terms(vec![("山田太郎".to_string(), EntityType::Person)]),
@@ -54,7 +54,9 @@ fn the_round_trip_restores_through_the_vault() {
             })
             .collect(),
     };
-    vault.save(passphrase, &table).expect("saves the mapping");
+    vault
+        .save(Some(passphrase), &table)
+        .expect("saves the mapping");
 
     // The working copy carries pseudonyms only.
     let masked = std::fs::read_to_string(dst.join("notes.txt")).unwrap();
@@ -63,7 +65,7 @@ fn the_round_trip_restores_through_the_vault() {
 
     // Restore, the way `mask restore` does: open the vault, rebuild the map,
     // resolve the masked text.
-    let opened = vault.open(passphrase).expect("opens the vault");
+    let opened = vault.open(Some(passphrase)).expect("opens the vault");
     let mut map = PseudonymMap::with_capacity(opened.records.len().max(1) as u32);
     for record in &opened.records {
         assert_ne!(
@@ -75,7 +77,7 @@ fn the_round_trip_restores_through_the_vault() {
     assert_eq!(restored.text, original);
 
     // And the vault is sealed: the passphrase is the only way in.
-    assert!(vault.open("not the passphrase").is_err());
+    assert!(vault.open(Some("not the passphrase")).is_err());
 }
 
 #[test]
@@ -88,13 +90,16 @@ fn originals_survive_a_round_trip_and_the_plaintext_stays() {
 
     let passphrase = "another long passphrase";
     let vault = Vault::at(root.join("vault"));
-    vault.create(passphrase).expect("creates");
+    // The shape `mask setup --vault --import` uses: the passphrase opens the
+    // unlock window once, and the operations after it ask for nothing.
+    vault.unlock(passphrase).expect("unlocks");
+    vault.create(None).expect("creates");
 
-    let entries = vault.import_originals(passphrase, &src).expect("imports");
+    let entries = vault.import_originals(None, &src).expect("imports");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "list.txt");
 
-    let bytes = vault.open_original(passphrase, "list.txt").expect("opens");
+    let bytes = vault.open_original(None, "list.txt").expect("opens");
     assert_eq!(String::from_utf8(bytes).unwrap(), original);
     // A copy, never a move: removing the plaintext is the human's call.
     assert!(src.join("list.txt").is_file());

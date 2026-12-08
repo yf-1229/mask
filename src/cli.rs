@@ -1205,7 +1205,7 @@ fn cmd_check(
         return Ok(1);
     };
     let mut session = session_for(config)?;
-    let (masked, result) = session.masked(&text)?;
+    let (masked, result, suspicions) = session.masked_conservatively(&text)?;
     // Detection already ran in `masked`; explain re-runs the same layers for
     // labels only, so enabling it cannot change what is masked.
     let explanations = explain.then(|| session.explain(&text));
@@ -1223,7 +1223,6 @@ fn cmd_check(
                 *entry = json!(count + 1);
             }
         }
-        let suspicions = scan_suspicions(&text, &result);
         eprintln!(
             "{}",
             serde_json::to_string(&json!({
@@ -1672,8 +1671,7 @@ fn cmd_quick_mask(
                     "note: no such file `{text}` — masked it as text (`--text` says so explicitly)"
                 );
             }
-            let (masked, result) = session.masked(&text)?;
-            let hints = scan_suspicions(&text, &result);
+            let (masked, result, hints) = session.masked_conservatively(&text)?;
             suspicious += hints.len();
             println!("{masked}");
             eprintln!(
@@ -1688,8 +1686,7 @@ fn cmd_quick_mask(
                 );
                 return Ok(2);
             };
-            let (masked, result) = session.masked(&text)?;
-            let hints = scan_suspicions(&text, &result);
+            let (masked, result, hints) = session.masked_conservatively(&text)?;
             suspicious += hints.len();
             println!("{masked}");
             eprintln!(
@@ -2756,6 +2753,34 @@ fn vault_at(path: Option<&Path>) -> crate::vault::Vault {
     }
 }
 
+/// Open the vault's short unlock window for one command.
+///
+/// The passphrase is asked for once and then held (zeroized) until the window
+/// closes or the command calls `relock`; it is not threaded through the command
+/// as a local that outlives its use.
+fn unlock_vault(vault: &crate::vault::Vault) -> Result<()> {
+    let passphrase = prompt_passphrase("vault passphrase")?;
+    vault
+        .unlock(&passphrase)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+/// Record the mapping table, re-opening the window if it closed while a long
+/// export was running: the working copy is already written, and this table is
+/// the only way back to it.
+fn save_to_vault(vault: &crate::vault::Vault, table: &crate::vault::VaultTable) -> Result<()> {
+    match vault.save(None, table) {
+        Ok(()) => Ok(()),
+        Err(crate::vault::VaultError::Relocked { .. }) => {
+            unlock_vault(vault)?;
+            vault
+                .save(None, table)
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        }
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
+}
+
 /// Read a passphrase from the controlling terminal.
 ///
 /// There is deliberately no flag, environment variable or file form: a
@@ -2907,7 +2932,7 @@ fn cmd_setup_vault(
                 )
             );
         }
-        match vault.create(&first) {
+        match vault.create(Some(&first)) {
             Ok(()) => eprintln!(
                 "{}",
                 paint(
@@ -2928,14 +2953,18 @@ fn cmd_setup_vault(
             Some(passphrase) => passphrase,
             None => prompt_passphrase("vault passphrase")?,
         };
-        let table = match vault.open(&passphrase) {
+        if let Err(error) = vault.unlock(&passphrase) {
+            eprintln!("error: {error}");
+            return Ok(1);
+        }
+        let table = match vault.open(None) {
             Ok(table) => table,
             Err(error) => {
                 eprintln!("error: {error}");
                 return Ok(1);
             }
         };
-        match vault.import_originals(&passphrase, src) {
+        match vault.import_originals(None, src) {
             Ok(entries) => {
                 eprintln!(
                     "{}",
@@ -2998,8 +3027,8 @@ fn cmd_export(
         );
         return Ok(1);
     }
-    let passphrase = prompt_passphrase("vault passphrase")?;
-    let mut table = match vault.open(&passphrase) {
+    unlock_vault(&vault)?;
+    let mut table = match vault.open(None) {
         Ok(table) => table,
         Err(error) => {
             eprintln!("error: {error}");
@@ -3044,10 +3073,13 @@ fn cmd_export(
             }
         }
     }
-    if let Err(error) = vault.save(&passphrase, &table) {
-        eprintln!("error: the working copy is written but the vault could not record it: {error}");
+    if let Err(error) = save_to_vault(&vault, &table) {
+        eprintln!(
+            "error: the working copy is written but the vault could not record it: {error:#}"
+        );
         return Ok(1);
     }
+    vault.relock();
 
     render_export_report(
         &report,
@@ -3150,9 +3182,9 @@ fn cmd_restore(opts: RestoreOptions, config: &GatewayConfig, colorize: bool) -> 
         eprintln!("hint: create one with `mask setup --vault`");
         return Ok(1);
     }
-    let passphrase = prompt_passphrase("vault passphrase")?;
+    unlock_vault(&vault)?;
     if let Some(name) = opts.original.as_deref() {
-        let bytes = match vault.open_original(&passphrase, name) {
+        let bytes = match vault.open_original(None, name) {
             Ok(bytes) => bytes,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -3174,6 +3206,7 @@ fn cmd_restore(opts: RestoreOptions, config: &GatewayConfig, colorize: bool) -> 
                 colorize
             )
         );
+        vault.relock();
         return Ok(0);
     }
 
@@ -3188,13 +3221,14 @@ fn cmd_restore(opts: RestoreOptions, config: &GatewayConfig, colorize: bool) -> 
             }
         },
     };
-    let table = match vault.open(&passphrase) {
+    let table = match vault.open(None) {
         Ok(table) => table,
         Err(error) => {
             eprintln!("error: {error}");
             return Ok(1);
         }
     };
+    vault.relock();
     let mut map = crate::replace::PseudonymMap::with_capacity(table.records.len().max(1) as u32);
     let mut invalid = 0usize;
     for record in &table.records {

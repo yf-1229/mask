@@ -31,3 +31,10 @@ transcript_scan_bytes = 2000000
 # Markers older than this are pruned on `session_end` (hygiene only: a stale
 # marker is keyed by a session id that no longer exists).
 marker_ttl_seconds = 604800
+
+# Count refusals and auto-masks in `$PLUGIN_DATA/stats.json`, so alarm fatigue
+# is measurable (halted vs auto-masked, and how often a human confirms the
+# tripwire was right). Counts only: no detected value, session id, path or
+# reason is ever written. `false` stops the recording; the decisions are
+# unchanged either way.
+metrics = true

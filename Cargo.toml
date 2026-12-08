@@ -77,6 +77,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
 xsalsa20poly1305 = "0.9"
+# A passphrase held for the vault's short unlock window is zeroized when the
+# window closes, instead of waiting for the allocator to reuse the memory.
+zeroize = "1"
 
 [dev-dependencies]
 base64 = "0.22"

@@ -31,16 +31,31 @@
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::gateway::sharing::{box_open, box_seal, now_unix, KdfParams, SealedBox};
 
 pub const VAULT_VERSION: u32 = 1;
+
+/// How long an unlocked vault stays usable inside one process.
+///
+/// A CLI run is one command, so "unlocked" is a property of the process, not of
+/// a session: the window exists so the passphrase sits in a deadline-bound,
+/// zeroizing holder instead of an ordinary local for as long as the command
+/// runs, and so a long-lived holder (an embedder, a future GUI that wraps this
+/// CLI) has a deadline to inherit. When it closes, the held passphrase is
+/// zeroized and the next operation refuses with [`VaultError::Relocked`]; the
+/// CLI answers that with one more prompt, which is also what makes the window
+/// safe to keep short. Nothing is left on disk to expire.
+pub const DEFAULT_UNLOCK_TTL_SECONDS: u64 = 60;
 
 /// Failed passphrases tolerated before the vault locks itself shut. High
 /// enough for a human's typos, low enough that online guessing is pointless.
@@ -71,8 +86,17 @@ pub enum VaultError {
     Missing(PathBuf),
     Exists(PathBuf),
     EmptyPassphrase,
-    WrongPassphrase { remaining: u32 },
-    Locked { limit: u32, attempts_file: PathBuf },
+    WrongPassphrase {
+        remaining: u32,
+    },
+    Locked {
+        limit: u32,
+        attempts_file: PathBuf,
+    },
+    /// The short unlock window closed; the passphrase has to be typed again.
+    Relocked {
+        ttl_seconds: u64,
+    },
     Io(String),
     Crypto(String),
 }
@@ -107,6 +131,10 @@ impl fmt::Display for VaultError {
             ),
             VaultError::Io(message) => write!(f, "{message}"),
             VaultError::Crypto(message) => write!(f, "{message}"),
+            VaultError::Relocked { ttl_seconds } => write!(
+                f,
+                "the vault relocked after {ttl_seconds}s — type the passphrase again"
+            ),
         }
     }
 }
@@ -123,6 +151,23 @@ fn io(path: &Path, error: std::io::Error) -> VaultError {
 pub struct Vault {
     dir: PathBuf,
     params: KdfParams,
+    unlock_ttl: Duration,
+    unlocked: Arc<Mutex<Option<Unlocked>>>,
+}
+
+/// The passphrase held for the unlock window, and when that window closes.
+///
+/// `Debug` prints nothing of it: a stray `{:?}` on a [`Vault`] must not be able
+/// to put a passphrase into a log.
+struct Unlocked {
+    passphrase: Zeroizing<String>,
+    not_after: Instant,
+}
+
+impl fmt::Debug for Unlocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Unlocked { .. }")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,6 +191,8 @@ impl Vault {
         Vault {
             dir: dir.into(),
             params: KdfParams::MODERATE,
+            unlock_ttl: Duration::from_secs(DEFAULT_UNLOCK_TTL_SECONDS),
+            unlocked: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -155,17 +202,89 @@ impl Vault {
         crate::gateway::config::user_config_dir().join("vault")
     }
 
+    /// A different unlock window. Tests use a short one; an embedder that knows
+    /// how long its own command takes can raise it, but the default is the
+    /// posture and a longer window is a deliberate choice.
+    pub fn with_unlock_ttl(mut self, ttl: Duration) -> Self {
+        self.unlock_ttl = ttl;
+        self
+    }
+
     /// Cheap parameters for tests only. Never use in production.
     #[cfg(test)]
     fn testing(dir: impl Into<PathBuf>) -> Self {
         Vault {
             dir: dir.into(),
             params: KdfParams::TESTING,
+            unlock_ttl: Duration::from_secs(DEFAULT_UNLOCK_TTL_SECONDS),
+            unlocked: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Hold the passphrase for the unlock window.
+    ///
+    /// This does not save key derivations — every seal and open has its own
+    /// salt, so each one runs argon2id anyway. What it buys is a secret with a
+    /// deadline: the command does not carry a plain `String` passphrase around
+    /// for its whole life, and a holder that outlives the command relocks.
+    pub fn unlock(&self, passphrase: &str) -> Result<(), VaultError> {
+        if passphrase.is_empty() {
+            return Err(VaultError::EmptyPassphrase);
+        }
+        self.hold(Zeroizing::new(passphrase.to_string()));
+        Ok(())
+    }
+
+    /// Drop the held passphrase now. A command calls this when it is done, so
+    /// the window closes with the work rather than with the process.
+    pub fn relock(&self) {
+        *self.guard() = None;
+    }
+
+    fn hold(&self, passphrase: Zeroizing<String>) {
+        let not_after = Instant::now() + self.unlock_ttl;
+        *self.guard() = Some(Unlocked {
+            passphrase,
+            not_after,
+        });
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, Option<Unlocked>> {
+        // A panic elsewhere must not turn into "cannot open the vault": the
+        // value behind this lock is a passphrase, not an invariant.
+        self.unlocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The passphrase for one operation: the one supplied, or the one held
+    /// while the window is open. Expired means relocked — never "try anyway".
+    fn resolve(&self, supplied: Option<&str>) -> Result<Zeroizing<String>, VaultError> {
+        if let Some(passphrase) = supplied {
+            if passphrase.is_empty() {
+                return Err(VaultError::EmptyPassphrase);
+            }
+            let held = Zeroizing::new(passphrase.to_string());
+            self.hold(held.clone());
+            return Ok(held);
+        }
+        let mut guard = self.guard();
+        let current = match guard.as_ref() {
+            Some(unlocked) if Instant::now() < unlocked.not_after => {
+                Some(unlocked.passphrase.clone())
+            }
+            _ => None,
+        };
+        if current.is_none() {
+            *guard = None;
+        }
+        current.ok_or(VaultError::Relocked {
+            ttl_seconds: self.unlock_ttl.as_secs(),
+        })
     }
 
     fn table_path(&self) -> PathBuf {
@@ -190,19 +309,23 @@ impl Vault {
 
     /// Create an empty vault. Refuses when one exists: the mapping table is
     /// the re-identification key, and a second `setup` must never discard it.
-    pub fn create(&self, passphrase: &str) -> Result<(), VaultError> {
+    pub fn create(&self, passphrase: Option<&str>) -> Result<(), VaultError> {
         if self.exists() {
             return Err(VaultError::Exists(self.dir.clone()));
         }
-        let table = VaultTable::default();
-        self.save(passphrase, &table)?;
+        let passphrase = self.resolve(passphrase)?;
+        self.seal_table(&passphrase, &VaultTable::default())?;
         let _ = std::fs::remove_file(self.attempts_path());
         Ok(())
     }
 
     /// Open the mapping table, enforcing the failed-attempt lockout.
-    pub fn open(&self, passphrase: &str) -> Result<VaultTable, VaultError> {
-        let value = self.open_payload(&self.table_path(), passphrase)?;
+    ///
+    /// `None` means "the passphrase held by the unlock window"; a closed window
+    /// is [`VaultError::Relocked`], never an open vault.
+    pub fn open(&self, passphrase: Option<&str>) -> Result<VaultTable, VaultError> {
+        let passphrase = self.resolve(passphrase)?;
+        let value = self.open_payload(&self.table_path(), passphrase.as_str())?;
         let records = value
             .get("records")
             .cloned()
@@ -215,20 +338,22 @@ impl Vault {
 
     /// Replace the stored table. Sealing is atomic, so a crash mid-write
     /// leaves the previous table intact.
-    pub fn save(&self, passphrase: &str, table: &VaultTable) -> Result<(), VaultError> {
-        if passphrase.is_empty() {
-            return Err(VaultError::EmptyPassphrase);
-        }
+    pub fn save(&self, passphrase: Option<&str>, table: &VaultTable) -> Result<(), VaultError> {
+        let passphrase = self.resolve(passphrase)?;
+        self.seal_table(&passphrase, table)?;
+        // A successful save proves the passphrase: the counter it earned back
+        // is the same one a later open checks.
+        let _ = std::fs::remove_file(self.attempts_path());
+        Ok(())
+    }
+
+    fn seal_table(&self, passphrase: &str, table: &VaultTable) -> Result<(), VaultError> {
         let payload = json!({
             "v": VAULT_VERSION,
             "updated_at": now_unix(),
             "records": table.records,
         });
-        self.seal_into(&self.table_path(), &payload, passphrase)?;
-        // A successful save proves the passphrase: the counter it earned back
-        // is the same one a later open checks.
-        let _ = std::fs::remove_file(self.attempts_path());
-        Ok(())
+        self.seal_into(&self.table_path(), &payload, passphrase)
     }
 
     /// Seal `src` into the vault. Names are kept (metadata), contents are not:
@@ -237,12 +362,11 @@ impl Vault {
     /// removing it is the human's call.
     pub fn import_originals(
         &self,
-        passphrase: &str,
+        passphrase: Option<&str>,
         src: &Path,
     ) -> Result<Vec<OriginalEntry>, VaultError> {
-        if passphrase.is_empty() {
-            return Err(VaultError::EmptyPassphrase);
-        }
+        let passphrase = self.resolve(passphrase)?;
+        let passphrase = passphrase.as_str();
         if !src.is_dir() {
             return Err(VaultError::Io(format!(
                 "{} is not a directory",
@@ -306,7 +430,13 @@ impl Vault {
     }
 
     /// Decrypt one original by its vault-relative path.
-    pub fn open_original(&self, passphrase: &str, path: &str) -> Result<Vec<u8>, VaultError> {
+    pub fn open_original(
+        &self,
+        passphrase: Option<&str>,
+        path: &str,
+    ) -> Result<Vec<u8>, VaultError> {
+        let passphrase = self.resolve(passphrase)?;
+        let passphrase = passphrase.as_str();
         let entry = self
             .originals()
             .into_iter()
@@ -485,12 +615,16 @@ mod tests {
     #[test]
     fn round_trips_a_table_and_creates_no_plaintext_table() {
         let vault = temp_vault();
-        vault.create("correct horse battery").expect("creates");
+        vault
+            .create(Some("correct horse battery"))
+            .expect("creates");
         let table = VaultTable {
             records: vec![record("⟦人名1⟧", "山田太郎")],
         };
-        vault.save("correct horse battery", &table).expect("saves");
-        let opened = vault.open("correct horse battery").expect("opens");
+        vault
+            .save(Some("correct horse battery"), &table)
+            .expect("saves");
+        let opened = vault.open(Some("correct horse battery")).expect("opens");
         assert_eq!(opened, table);
 
         // The sealed file must not contain the raw value anywhere.
@@ -502,57 +636,61 @@ mod tests {
     #[test]
     fn refuses_to_overwrite_an_existing_vault() {
         let vault = temp_vault();
-        vault.create("passphrase one").expect("creates");
-        match vault.create("passphrase two") {
+        vault.create(Some("passphrase one")).expect("creates");
+        match vault.create(Some("passphrase two")) {
             Err(VaultError::Exists(_)) => {}
             other => panic!("expected Exists, got {other:?}"),
         }
         // The first passphrase still opens it: setup never discarded the table.
-        vault.open("passphrase one").expect("original passphrase");
+        vault
+            .open(Some("passphrase one"))
+            .expect("original passphrase");
     }
 
     #[test]
     fn counts_failed_attempts_and_locks_after_the_limit() {
         let vault = temp_vault();
-        vault.create("right").expect("creates");
+        vault.create(Some("right")).expect("creates");
 
         for expected in (1..DEFAULT_ATTEMPT_LIMIT).rev() {
-            match vault.open("wrong") {
+            match vault.open(Some("wrong")) {
                 Err(VaultError::WrongPassphrase { remaining }) => {
                     assert_eq!(remaining, expected)
                 }
                 other => panic!("expected WrongPassphrase, got {other:?}"),
             }
         }
-        match vault.open("wrong") {
+        match vault.open(Some("wrong")) {
             Err(VaultError::Locked { limit, .. }) => assert_eq!(limit, DEFAULT_ATTEMPT_LIMIT),
             other => panic!("expected Locked on the last attempt, got {other:?}"),
         }
         // Locked is sticky: even the right passphrase is refused until the
         // counter file is removed by hand.
-        match vault.open("right") {
+        match vault.open(Some("right")) {
             Err(VaultError::Locked { .. }) => {}
             other => panic!("expected Locked, got {other:?}"),
         }
         std::fs::remove_file(vault.attempts_path()).expect("reset by hand");
-        vault.open("right").expect("opens after the human reset");
+        vault
+            .open(Some("right"))
+            .expect("opens after the human reset");
     }
 
     #[test]
     fn a_successful_save_clears_the_counter() {
         let vault = temp_vault();
-        vault.create("right").expect("creates");
-        assert!(vault.open("wrong").is_err());
+        vault.create(Some("right")).expect("creates");
+        assert!(vault.open(Some("wrong")).is_err());
         vault
-            .save("right", &VaultTable::default())
+            .save(Some("right"), &VaultTable::default())
             .expect("save proves the passphrase");
-        vault.open("right").expect("counter cleared");
+        vault.open(Some("right")).expect("counter cleared");
     }
 
     #[test]
     fn refuses_a_tampered_table() {
         let vault = temp_vault();
-        vault.create("right").expect("creates");
+        vault.create(Some("right")).expect("creates");
         let path = vault.table_path();
         let mut file: VaultFile =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -561,7 +699,7 @@ mod tests {
         boxed[last] ^= 0x01;
         file.sealed.boxed = B64.encode(&boxed);
         std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-        match vault.open("right") {
+        match vault.open(Some("right")) {
             Err(VaultError::WrongPassphrase { .. }) | Err(VaultError::Locked { .. }) => {}
             other => panic!("tampered table must fail authentication, got {other:?}"),
         }
@@ -570,7 +708,7 @@ mod tests {
     #[test]
     fn seals_originals_and_opens_them_by_name() {
         let vault = temp_vault();
-        vault.create("right").expect("creates");
+        vault.create(Some("right")).expect("creates");
         let src = std::env::temp_dir().join(format!(
             "mask-vault-src-{}-{}",
             std::process::id(),
@@ -581,12 +719,18 @@ mod tests {
         std::fs::write(src.join("list.txt"), "山田太郎 090-1234-5678").unwrap();
         std::fs::write(src.join("sub/data.bin"), [0u8, 1, 2, 3]).unwrap();
 
-        let imported = vault.import_originals("right", &src).expect("imports");
+        let imported = vault
+            .import_originals(Some("right"), &src)
+            .expect("imports");
         assert_eq!(imported.len(), 2);
 
-        let text = vault.open_original("right", "list.txt").expect("opens");
+        let text = vault
+            .open_original(Some("right"), "list.txt")
+            .expect("opens");
         assert_eq!(String::from_utf8(text).unwrap(), "山田太郎 090-1234-5678");
-        let binary = vault.open_original("right", "sub/data.bin").expect("opens");
+        let binary = vault
+            .open_original(Some("right"), "sub/data.bin")
+            .expect("opens");
         assert_eq!(binary, vec![0u8, 1, 2, 3]);
 
         // The plaintext is untouched: importing is a copy, never a move.
@@ -602,9 +746,58 @@ mod tests {
     #[test]
     fn reports_a_missing_vault() {
         let vault = temp_vault();
-        match vault.open("anything") {
+        match vault.open(Some("anything")) {
             Err(VaultError::Missing(_)) => {}
             other => panic!("expected Missing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_unlock_window_closes_and_the_vault_relocks() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+
+        // A deliberately short window on the same directory. Creating a vault
+        // writes and fsyncs files, and that must not race the window this test
+        // is about, so the window gets its own handle.
+        let short =
+            Vault::testing(vault.dir().to_path_buf()).with_unlock_ttl(Duration::from_millis(120));
+        short.unlock("right").expect("unlocks");
+        assert!(short.resolve(None).is_ok(), "the window is open");
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            matches!(short.resolve(None), Err(VaultError::Relocked { .. })),
+            "the window closes on its own, with no call to relock"
+        );
+
+        // Relocked is not locked: the passphrase opens a new window, and a
+        // whole operation runs through it.
+        let generous =
+            Vault::testing(vault.dir().to_path_buf()).with_unlock_ttl(Duration::from_secs(30));
+        generous.unlock("right").expect("unlocks again");
+        assert!(generous.resolve(None).is_ok(), "a new window is open");
+        generous.open(None).expect("opens through the window");
+    }
+
+    #[test]
+    fn relock_closes_the_window_immediately() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        vault.relock();
+        match vault.open(None) {
+            Err(VaultError::Relocked { .. }) => {}
+            other => panic!("expected Relocked after an explicit relock, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_passphrase_never_opens_a_window() {
+        let vault = temp_vault();
+        assert!(matches!(vault.unlock(""), Err(VaultError::EmptyPassphrase)));
+        match vault.open(None) {
+            Err(VaultError::Relocked { .. }) => {}
+            other => panic!("expected Relocked, got {other:?}"),
         }
     }
 }

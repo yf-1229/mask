@@ -1,17 +1,23 @@
-//! Post-detection "did we miss someone?" hints, used by `mask audit`.
+//! The conservative fallback: what the detectors could not vouch for.
 //!
-//! This is deliberately **not** detection: it never masks, never blocks and
-//! never changes the guarantee. It points a human at the places the detector is
-//! most likely to have missed — an unmasked run of 2–4 kanji immediately
-//! followed by an honorific (`山田様`, `鈴木一郎さん`, …) — so the operator can
-//! register the term with `mask dict add`.
+//! The detectors are shaped like precision: a rule, a dictionary hit, a native
+//! name detector. This module adds the opposite direction — a run of 2–4 kanji
+//! left unmasked before an honorific (`山田様`, `鈴木一郎さん`, …), and a string
+//! too random to be prose. On the masking entrances (the shell entrance and the
+//! file export) they are masked like any other entity, because the failure this
+//! project prefers is a needless pseudonym, never a value that leaves:
+//! over-masking is visible in the report, a miss is not.
 //!
-//! The rule is narrow on purpose. A hint that fires on every name-like word
+//! `mask audit` uses the same scan as hints only. Its job is to point a human at
+//! the term to register in the dictionary, and it never masks anything —
+//! reporting is what a dictionary review needs.
+//!
+//! The rules are narrow on purpose. A hint that fires on every name-like word
 //! would be ignored; a hint that fires on an honorific without a mask is a
 //! near-certain miss in Japanese business text. Names written in kana, and
 //! names longer than four characters, are out of scope; the README states it.
 
-use crate::types::DetectionResult;
+use crate::types::{DetectionResult, Entity, EntityType, Source, BAND_EXACT};
 
 /// Honorifics that make an immediately preceding unmasked name suspicious.
 ///
@@ -33,17 +39,38 @@ const HONORIFICS: &[&str] = &[
 const MIN_NAME: usize = 2;
 const MAX_NAME: usize = 4;
 
+/// Shortest run treated as a possible credential, and how many distinct
+/// characters it needs before it reads as generated rather than written.
+///
+/// Blunt on both counts: a 32-character string that mixes letters with digits
+/// and uses a dozen distinct characters is a key, a token or a digest. Prose
+/// does not look like that, and a short hex id is not worth guessing about.
+const MIN_SECRET: usize = 32;
+const MIN_SECRET_DISTINCT: usize = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspicionKind {
     /// A 2–4 kanji run before an honorific that no detector claimed.
     HonorificName,
+    /// A run of characters that looks generated: a key, a token, a digest.
+    HighEntropy,
 }
 
 impl SuspicionKind {
-    /// Human-readable, value-free description for the audit report.
+    /// Human-readable, value-free description for the report.
     pub fn label(self) -> &'static str {
         match self {
             SuspicionKind::HonorificName => "unmasked name before an honorific",
+            SuspicionKind::HighEntropy => "high-entropy string (key or token shaped)",
+        }
+    }
+
+    /// What a masked span is recorded as, so the working copy says what was
+    /// there and a later restore resolves it like anything else.
+    pub fn entity_type(self) -> EntityType {
+        match self {
+            SuspicionKind::HonorificName => EntityType::Person,
+            SuspicionKind::HighEntropy => EntityType::Secret,
         }
     }
 }
@@ -59,8 +86,37 @@ pub struct Suspicion {
     pub kind: SuspicionKind,
 }
 
-/// Find unmasked name candidates before honorifics.
+/// Find every place the detectors left something they could not vouch for.
 pub fn scan(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
+    let mut found = scan_names(text, detected);
+    found.extend(scan_secrets(text, detected));
+    found.sort_by_key(|suspicion| suspicion.start);
+    found
+}
+
+/// Entities for the suspicions a masking entrance is about to mask.
+///
+/// `Source::Rule` because that is what this is — a deterministic rule, not a
+/// model — and these spans never overlap a detected entity, so its priority
+/// only matters if two rules claim the same run.
+pub fn entities(text: &str, suspicions: &[Suspicion]) -> Vec<Entity> {
+    suspicions
+        .iter()
+        .map(|suspicion| {
+            Entity::new(
+                suspicion.kind.entity_type(),
+                suspicion.start,
+                suspicion.end,
+                &text[suspicion.start..suspicion.end],
+                BAND_EXACT,
+                Source::Rule,
+            )
+        })
+        .collect()
+}
+
+/// An unmasked name candidate before an honorific.
+fn scan_names(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
     let mut found: Vec<Suspicion> = Vec::new();
     for (index, _) in text.char_indices() {
         if honorific_at(text, index).is_none() {
@@ -87,6 +143,65 @@ pub fn scan(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
         });
     }
     found
+}
+
+/// A run that reads as generated rather than written.
+fn scan_secrets(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
+    let mut found: Vec<Suspicion> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), '\n')))
+    {
+        if is_secret_char(c) {
+            start.get_or_insert(index);
+            continue;
+        }
+        let Some(begin) = start.take() else {
+            continue;
+        };
+        if !looks_generated(&text[begin..index]) {
+            continue;
+        }
+        if detected
+            .entities
+            .iter()
+            .any(|entity| entity.start < index && entity.end > begin)
+        {
+            continue;
+        }
+        found.push(Suspicion {
+            start: begin,
+            end: index,
+            line: line_of(text, begin),
+            kind: SuspicionKind::HighEntropy,
+        });
+    }
+    found
+}
+
+/// The alphabet a key, a token or a digest is written in. Anything outside it
+/// ends the run, so a Japanese sentence around a key is a boundary rather than
+/// part of the candidate.
+fn is_secret_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')
+}
+
+fn looks_generated(run: &str) -> bool {
+    let mut length = 0usize;
+    let mut digits = 0usize;
+    let mut letters = 0usize;
+    let mut distinct = std::collections::BTreeSet::new();
+    for c in run.chars() {
+        length += 1;
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else if c.is_ascii_alphabetic() {
+            letters += 1;
+        }
+        distinct.insert(c);
+    }
+    length >= MIN_SECRET && digits > 0 && letters > 0 && distinct.len() >= MIN_SECRET_DISTINCT
 }
 
 fn honorific_at(text: &str, index: usize) -> Option<&'static str> {
@@ -200,5 +315,48 @@ mod tests {
         let text = "山田様";
         let hints = scan(text, &detection(text, &[]));
         assert_eq!(hints.len(), 1);
+    }
+
+    #[test]
+    fn flags_a_key_shaped_string() {
+        let text = "token: ghp_A1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWx\n";
+        let hints = scan(text, &detection(text, &[]));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].kind, SuspicionKind::HighEntropy);
+        assert_eq!(hints[0].line, 1);
+    }
+
+    #[test]
+    fn flags_a_digest_shaped_hex_string() {
+        let text = "checksum 9f2c1d3e4a5b6c7d8e9f0a1b2c3d4e5f\n";
+        let hints = scan(text, &detection(text, &[]));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].kind, SuspicionKind::HighEntropy);
+    }
+
+    #[test]
+    fn ignores_prose_short_ids_and_single_class_runs() {
+        for text in [
+            "本日の会議は中止します。\n",
+            // Too short to guess about either way.
+            "sha256: 9f2c1d\n",
+            // Long, but one character class: a word, not a key.
+            "internationalizationinternationalisierung\n",
+            "1234567890123456789012345678901234567890\n",
+        ] {
+            let hints = scan(text, &detection(text, &[]));
+            assert!(hints.is_empty(), "{text:?} -> {hints:?}");
+        }
+    }
+
+    #[test]
+    fn entities_are_recorded_under_the_right_type() {
+        let text = "鈴木一郎様\n9f2c1d3e4a5b6c7d8e9f0a1b2c3d4e5f\n";
+        let hints = scan(text, &detection(text, &[]));
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        let found = entities(text, &hints);
+        assert_eq!(found[0].kind, EntityType::Person);
+        assert_eq!(&found[0].text, "鈴木一郎");
+        assert_eq!(found[1].kind, EntityType::Secret);
     }
 }

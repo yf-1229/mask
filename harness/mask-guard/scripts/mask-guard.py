@@ -18,6 +18,11 @@ with its masked text so the work can go on without the raw value.
 The guard never prints a detected value: it reads the count line from
 `mask check --json` and nothing else.
 
+Each refusal and each auto-mask is also counted in `stats.json` under
+PLUGIN_DATA (integers only, mode 0600, `metrics = false` turns it off), so that
+"the tripwire fired and a human agreed" is measurable instead of argued about —
+the same measurement loop as `leak_false_positives`.
+
 Wire contract: JSON on stdin (a Vibe hook payload), a structured-response
 object on stdout, exit 0. A failure exits non-zero, which the hooks escalate to
 a denial because they run with `strict = true`.
@@ -28,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 POLICY_DEFAULTS = {
@@ -35,6 +41,8 @@ POLICY_DEFAULTS = {
     "mask_binary": "mask",
     "scan_prompt": True,
     "scan_transcript_on_resume": True,
+    # Count refusals and auto-masks in `stats.json` (counts only).
+    "metrics": True,
     # A transcript bigger than this is scanned from the tail: the newest turns
     # are the ones the model is about to read again, and the cost must stay
     # bounded.
@@ -45,6 +53,19 @@ POLICY_DEFAULTS = {
 }
 
 ALLOWED_SUBCOMMANDS = {"check", "audit"}
+
+# The whole of what `stats.json` holds: integers. No value, session id, path or
+# reason ever goes in, so the file can be read, copied or shared without
+# spilling what the guard stopped.
+STATS_VERSION = 1
+STATS_COUNTERS = (
+    "halted_prompts",
+    "auto_masked_prompts",
+    "denied_commands",
+    "resumed_scans",
+    "entities",
+    "suspicions",
+)
 
 GUARD_WRAPPERS = {
     "sudo",
@@ -223,6 +244,74 @@ def prune_markers():
             continue
 
 
+def stats_path():
+    return os.path.join(plugin_data(), "stats.json")
+
+
+def load_stats():
+    """Read the counters. Absent, corrupt or foreign data reads as zeros.
+
+    This sits on the decision path, so it never raises: an unreadable counters
+    file must not become the error that turns a refusal into a pass.
+    """
+    stats = {name: 0 for name in STATS_COUNTERS}
+    try:
+        with open(stats_path(), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return stats
+    if not isinstance(data, dict):
+        return stats
+    for name in STATS_COUNTERS:
+        value = data.get(name)
+        # `True` is an int in Python; a flag is not a count.
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        stats[name] = value
+    return stats
+
+
+def record(policy, **increments):
+    """Add to `stats.json`. Only integers are ever passed in, never a value.
+
+    The file is replaced atomically (a temp file in the same directory, then
+    `os.replace`) so a crash mid-write leaves the previous counts intact, and
+    it is 0600: these are the guard's numbers, not the session's. Two hooks
+    racing each other can lose one increment; a lock on the decision path would
+    be the worse trade, since a count is not worth stalling a refusal for.
+    """
+    if not policy.get("metrics", True):
+        return
+    temp = None
+    try:
+        stats = load_stats()
+        for name, delta in increments.items():
+            if name in stats:
+                stats[name] += int(delta)
+        payload = {"v": STATS_VERSION, "updated_at": int(time.time())}
+        payload.update(stats)
+        path = stats_path()
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        handle_fd, temp = tempfile.mkstemp(
+            prefix=".stats-", suffix=".tmp", dir=directory
+        )
+        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        temp = None
+    except (OSError, TypeError, ValueError):
+        # Counting is an instrument: losing a count must never lose a refusal.
+        pass
+    finally:
+        if temp is not None:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+
+
 def emit(payload):
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))
     sys.stdout.write("\n")
@@ -255,6 +344,12 @@ def handle_pre_agent(payload):
     arm(session_id, "prompt")
     if policy["on_violation"] == "deny":
         # Refuse the raw value, keep the work: the masked text goes upstream.
+        record(
+            policy,
+            auto_masked_prompts=1,
+            entities=entities,
+            suspicions=suspicions,
+        )
         emit(
             {
                 "decision": "allow",
@@ -273,6 +368,7 @@ def handle_pre_agent(payload):
             }
         )
         return
+    record(policy, halted_prompts=1, entities=entities, suspicions=suspicions)
     emit(
         {
             "decision": "deny",
@@ -347,6 +443,7 @@ def handle_pre_tool(payload):
         break
     if violation is None:
         return
+    record(policy, denied_commands=1)
     if policy["on_violation"] == "deny":
         emit(
             {
@@ -413,6 +510,7 @@ def handle_session_start(payload):
     session_id = payload.get("session_id")
     arm(session_id, "resume")
     summary = violation_reason(entities, suspicions)
+    record(policy, resumed_scans=1, entities=entities, suspicions=suspicions)
     emit(
         {
             "system_message": (

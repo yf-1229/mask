@@ -110,13 +110,24 @@ mask serve                        # start the gateway
   value hash prefix, never the value or the raw key.
 - `chat` talks to a running gateway and prints the response body to stdout, with
   a reliability footer derived from the `X-Mask-*` headers
+- **The shell entrance masks what it cannot vouch for.** On top of the
+  detectors, `check`, quick mask and `mask RAW/ WORK/` mask two shapes no
+  detector claimed: a 2–4 kanji run left bare before an honorific
+  (`鈴木一郎様`), and a string too random to be prose — 32+ characters mixing
+  letters with digits and at least a dozen distinct characters, the shape of a
+  key or a token. They leave as `⟦人名…⟧` / `⟦秘密…⟧`. Over-masking is this
+  project's failure direction, and it stays visible: the report counts the spans
+  and `--strict` exits 1 so the term gets registered. `mask audit` still only
+  reports, and the gateway keeps the detector's own output — there a needless
+  pseudonym costs the model's understanding, while the leak gate is the
+  fail-closed layer.
 - `audit` runs the same detector over whole files (or stdin) and prints the
   masked text to stdout. On stderr it reports entity counts and the line numbers
   of **likely misses**: an unmasked run of 2–4 kanji immediately before an
   honorific (`鈴木一郎様`), which is the shape of a personal name the lexicon did
-  not know. The report carries no values — only counts and line numbers — and
-  `--strict` exits 1 so a docs CI can gate on it. A name written in kana, or
-  longer than four characters, is outside this hint
+  not know, and a key-shaped string. The report carries no values — only counts
+  and line numbers — and `--strict` exits 1 so a docs CI can gate on it. A name
+  written in kana, or longer than four characters, is outside this hint
 - `dict add` is the path from a detection miss to a registered term: it
   validates the term, keeps comments and line endings, and replaces
   `dictionary.tsv` atomically. A running gateway merges additions on the next
@@ -167,8 +178,9 @@ mask restore --original list.txt -o /tmp/list.txt   # unseal one original from t
   with the `ocr` feature and its models, the text inside is extracted and
   masked instead, and the pixels are never copied. Anything else is excluded
   and counted; `--copy-unknown` copies it verbatim as a recorded human choice.
-  Symlinks are never followed. The report carries counts, relative paths and
-  likely-miss line numbers, never a value; `--strict` exits 1 on a likely miss.
+  Symlinks are never followed. The report carries counts, relative paths and the
+  lines the conservative layer had to mask, never a value; `--strict` exits 1
+  when it had to.
 - **The export is restorable; quick mask is not.** `mask <src> <dst>` records
   its mapping in the vault, so `mask restore` resolves it next week. `mask FILE`
   and `mask '…'` stay one-way, with no table on disk.
@@ -194,14 +206,14 @@ status means. Tests pin it cell by cell (`tests/cli.rs`).
 
 | Command | stdout | stderr | 0 | 1 | 2 |
 |---|---|---|---|---|---|
-| `mask FILE…` | — (the masked text with `--stdout`) | report, one-way note | written / printed | an output file already exists, or `--strict` found a likely miss | ambiguous arguments, unknown flag |
-| `mask '…'` / `mask --text '…'` | masked text | report, one-way note, `no such file` note | always (finding PII is the tool working) | `--strict` found a likely miss | `--force` / `--stdout` given for text |
-| `mask < file` | masked text | report, one-way note | always | `--strict` found a likely miss | no input on stdin |
+| `mask FILE…` | — (the masked text with `--stdout`) | report, one-way note | written / printed | an output file already exists, or `--strict` had to mask a likely miss | ambiguous arguments, unknown flag |
+| `mask '…'` / `mask --text '…'` | masked text | report, one-way note, `no such file` note | always (finding PII is the tool working) | `--strict` had to mask a likely miss | `--force` / `--stdout` given for text |
+| `mask < file` | masked text | report, one-way note | always | `--strict` had to mask a likely miss | no input on stdin |
 | `mask setup` | panel — or only the export lines with `--print-env` | prompts, next steps | written | the config already exists and `--force` was not given | `--upstream` is not http(s) |
 | `mask setup --check` | the doctor panel, including the masking canary | — | nothing to fix | something to fix, or no config | — |
 | `mask setup --print-env` | export lines only | `left untouched` | printed | — | `--check` was also given |
 | `mask setup --vault` | — | created/kept messages, next steps | created, or kept as it was | the passphrases differ | `--check`/`--upstream`/`--no-prompt` were also given |
-| `mask RAW/ WORK/` | — | counts, exclusions, likely-miss lines, vault summary | written | a non-empty destination, a missing vault, `--strict` found a likely miss | not a directory, or a destination inside the source |
+| `mask RAW/ WORK/` | — | counts, exclusions, likely-miss lines, vault summary | written | a non-empty destination, a missing vault, `--strict` had to mask a likely miss | not a directory, or a destination inside the source |
 | `mask restore FILE` | restored text (or the unsealed original) | counts only | resolved | — | no input |
 | `mask update` | PATH table, or `--json` | next steps | nothing to do (or `--offline`) | a newer release, a shadowing copy, or the lookup failed | — |
 

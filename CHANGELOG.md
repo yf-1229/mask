@@ -153,6 +153,31 @@ recorded posture choice, for anyone who wants conversation-level automation.
   belong to a session id that no longer exists. Hooks are `strict = true`, so a
   guard that cannot run denies instead of waving the call through
 
+### The conservative layer, the vault's relock, and a guard that counts
+
+The design's remaining open items, finished before this release.
+
+- **The shell entrance and the export mask what they cannot vouch for.** A 2–4
+  kanji run left bare before an honorific, and a string too random to be prose
+  (32+ characters mixing letters with digits, at least a dozen distinct
+  characters), leave as `⟦人名…⟧` / `⟦秘密…⟧` instead of only being reported.
+  Over-masking is the chosen failure direction, and it stays visible: the counts
+  are in the report, `--strict` exits 1 on it, and `mask restore` resolves it
+  like any other token. `mask audit` still reports only; the gateway keeps the
+  detector's own output, because there a needless pseudonym costs the model's
+  understanding and the leak gate is the fail-closed layer
+- New entity type `secret` (`⟦秘密7⟧`; dictionary and config name `secret`)
+- **The vault relocks.** The passphrase lives in a zeroizing holder for a
+  60-second window (`DEFAULT_UNLOCK_TTL_SECONDS`) and is refused once it closes
+  with "type the passphrase again". The entrances call `relock` when the command
+  finishes, and a long export re-prompts instead of losing a working copy that is
+  already written
+- **`mask-guard` counts what it refuses.** `stats.json` beside the session
+  markers carries `halted_prompts`, `auto_masked_prompts`, `denied_commands`,
+  `resumed_scans`, `entities` and `suspicions` — counts only, never a value — so
+  alarm fatigue is measurable rather than suspected. `metrics = false` in
+  `policy.toml` turns the recording off
+
 ## 1.0.1 — 2026-12-05
 
 The crate is on crates.io: `cargo install mask-gateway` installs a `mask`
