@@ -2813,27 +2813,29 @@ fn prompt_passphrase(label: &str) -> Result<String> {
         return Ok(line.trim_end_matches(['\r', '\n']).to_string());
     }
     #[cfg(unix)]
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context(
-            "the passphrase is typed on a terminal only (no flag, environment variable or file form)",
-        )?;
-    let mut out = tty
-        .try_clone()
-        .context("cannot open the terminal for the passphrase")?;
-    let mut reader = std::io::BufReader::new(tty);
-    write!(out, "{label}: ")?;
-    out.flush()?;
-    let guard = EchoGuard::disable(out.try_clone()?);
-    let mut line = String::new();
-    let read = reader.read_line(&mut line);
-    drop(guard);
-    writeln!(out)?;
-    out.flush()?;
-    read.context("cannot read the passphrase")?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    {
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .context(
+                "the passphrase is typed on a terminal only (no flag, environment variable or file form)",
+            )?;
+        let mut out = tty
+            .try_clone()
+            .context("cannot open the terminal for the passphrase")?;
+        let mut reader = std::io::BufReader::new(tty);
+        write!(out, "{label}: ")?;
+        out.flush()?;
+        let guard = EchoGuard::disable(out.try_clone()?);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line);
+        drop(guard);
+        writeln!(out)?;
+        out.flush()?;
+        read.context("cannot read the passphrase")?;
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
 }
 
 /// Turn terminal echo off while a passphrase is typed, and back on however

@@ -288,17 +288,22 @@ fn validate_destination(src_canon: &Path, dst: &Path, force: bool) -> Result<()>
     } else {
         normalize_lexically(&std::env::current_dir()?.join(dst))
     };
-    if dst_abs.starts_with(src_canon) {
+    // Compare like with like: the source was canonicalized, and canonicalize
+    // also resolves symlinks (`/tmp` on macOS, `C:\Users\RUNNER~1` on Windows)
+    // and yields a `\\?\` verbatim path on Windows. A plain absolute path never
+    // matches that, which would let a destination inside the source through.
+    let dst_resolved = resolve_existing_prefix(&dst_abs);
+    if dst_resolved.starts_with(src_canon) {
         bail!(
             "destination {} is inside the source tree (the working copy must be a separate tree)",
             dst_abs.display()
         );
     }
-    if dst_abs.exists() {
-        if !dst_abs.is_dir() {
+    if dst_resolved.exists() {
+        if !dst_resolved.is_dir() {
             bail!("{} exists and is not a directory", dst_abs.display());
         }
-        let empty = std::fs::read_dir(&dst_abs)
+        let empty = std::fs::read_dir(&dst_resolved)
             .with_context(|| format!("cannot read {}", dst_abs.display()))?
             .next()
             .is_none();
@@ -328,6 +333,35 @@ fn normalize_lexically(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Canonicalize the longest existing prefix of `path` and append the rest.
+///
+/// The destination usually does not exist yet, so it cannot be canonicalized
+/// whole; but it has to be put through the same resolution as the source (which
+/// `export_tree` canonicalizes) before the two can be compared, because
+/// `canonicalize` resolves symlinks and, on Windows, returns a `\\?\` verbatim
+/// path. A plain absolute path never matches a verbatim one.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(mut canonical) = cursor.canonicalize() {
+            for part in missing.iter().rev() {
+                canonical.push(part);
+            }
+            return canonical;
+        }
+        match (cursor.file_name(), cursor.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_os_string());
+                cursor = parent;
+            }
+            // Nothing on this path exists (or it is a bare root): fall back to
+            // the lexical form, which is all the source check can then use.
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// Atomic, mode-600 write into the working copy.

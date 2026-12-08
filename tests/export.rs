@@ -166,6 +166,35 @@ fn refuses_a_destination_inside_the_source() {
     );
 }
 
+/// The same refusal has to survive a destination spelled differently from the
+/// canonical source: `export_tree` canonicalizes the source (resolving symlinks,
+/// and on Windows adding a `\\?\` prefix), so the destination is resolved the
+/// same way before the two are compared.
+#[cfg(unix)]
+#[test]
+fn refuses_a_destination_inside_the_source_spelled_through_a_symlink() {
+    let root = tree("export-inside-symlink");
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("a.txt"), "hello\n").unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let mut session = session();
+    let error = export_tree(
+        &mut session,
+        &link,
+        &link.join("work"),
+        &ExportOptions::default(),
+    )
+    .expect_err("destination inside the source");
+    assert!(
+        format!("{error:#}").contains("inside the source"),
+        "{error:#}"
+    );
+    assert!(!real.join("work").exists(), "nothing was written");
+}
+
 #[test]
 fn reports_a_likely_miss_by_line_without_naming_the_value() {
     let root = tree("export-suspicion");
