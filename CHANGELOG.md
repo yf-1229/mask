@@ -2,7 +2,7 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
-## Unreleased
+## 1.1.0 — 2026-12-08
 
 Setting up, masking a file, and finding out why `mask --version` never changes
 were all shell work the tool made you do by hand. Three commands now do it —
