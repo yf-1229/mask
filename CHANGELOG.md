@@ -137,6 +137,15 @@ terminal, and refuses a shell whose origin it cannot prove.**
   and the `mask` rules are judged after shell-quote removal
   (`mask 'dict' list` ran the refused command and used to be allowed) with every
   subcommand but `check` and `audit` refused
+- **the plugin guard cannot be disarmed from the directory it watches.**
+  `mask-guard` read its policy — `on_violation`, `scan_prompt`, `mask_binary` —
+  from `$PLUGIN_DATA` as well as from the plugin, so a file in the directory the
+  agent works in could silence the tripwire or point the scanner at a program
+  that answers "clean"; the enforcement keys are now read from the plugin's own
+  copy only, and a scanner that is not there is a refusal. The tools it watches
+  now include `process_write`, `bash_stdin` and `run_typescript`, whose command
+  arrives on stdin under `input`/`stdin`/`code`: a `mask restore` typed into a
+  shell that was already running was judged by nothing
 
 ### Verification
 
