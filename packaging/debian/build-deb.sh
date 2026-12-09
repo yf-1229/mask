@@ -9,11 +9,11 @@
 # only tool required, so the same script runs in CI, in a release container and
 # on a laptop.
 #
-# The package deliberately ships no systemd unit and no configuration file. The
-# gateway is started by a person from their own terminal (that is where the
-# operator token for /admin is printed), and mask.toml holds the upstream API
-# key, so it belongs in ~/.config/mask with mode 600 — not in /etc where a
-# package postinst would put it and where every user could read it.
+# The package deliberately ships no systemd unit and no configuration file.
+# There is no daemon to enable: mask is a command you run, and the config names
+# the dictionary and (optionally) the judge, so it belongs in ~/.config/mask
+# with mode 600 — not in /etc where a postinst would put it and where every user
+# could read it.
 
 set -eu
 # A package that depends on the builder's umask is not reproducible: fix the

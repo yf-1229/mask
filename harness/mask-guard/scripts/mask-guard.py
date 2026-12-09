@@ -8,15 +8,20 @@ Two protections, one policy (`on_violation`):
   the discipline of masking first.
 - command guard (pre_tool): `mask` in a shell command is refused, always.
   Only `mask check` and `mask audit` are allowed: they are offline and print
-  counts, never values. `mask restore`, `mask setup`, `mask serve` and friends
-  belong to a human's terminal.
+  counts, never values. `mask restore`, `mask setup` and an export
+  (`mask RAW/ WORK/`) belong to a human's terminal.
 
   "Always" is read from the command's shape, not from its first word: variable
   assignments and wrapper prefixes (`sudo`, `env`, `nice`, `timeout`, `xargs`,
   `stdbuf`, `command`, `time`, `setsid`, `exec`, `nohup`) are skipped together
   with their own options and durations, and a command string a wrapper or a shell
   carries (`bash -c '…'`, `env -S '…'`) is judged as the command it will run.
-  A prefix is a prefix, not a way past the allowlist.
+  A prefix is a prefix, not a way past the allowlist, and the command is read
+  from whichever key the tool uses (`command`, `input`, `stdin`, `code`): a shell
+  that is already running is fed its command on stdin, so `process_write` and
+  `bash_stdin` are judged like `bash`. A command tool whose payload carries no
+  command string at all is refused, because a shape this guard does not recognise
+  must not read as "nothing to judge".
 
 `on_violation = "halt"` (the default) refuses the item and asks for a human;
 `"deny"` refuses it and lets the turn continue, replacing a violating prompt
@@ -38,6 +43,7 @@ a denial because they run with `strict = true`.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,6 +52,11 @@ import time
 POLICY_DEFAULTS = {
     "on_violation": "halt",  # "halt" | "deny"
     "mask_binary": "mask",
+    # Honour `MASK_GUARD_MASK_BIN`. That variable belongs to the harness's
+    # environment, which the governed agent cannot set; it is how the project's
+    # own tests point the guard at a freshly built binary. A deployment that
+    # would rather not have the knob sets this to false in its own policy.
+    "allow_env_binary": True,
     "scan_prompt": True,
     "scan_transcript_on_resume": True,
     # Count refusals and auto-masks in `stats.json` (counts only).
@@ -58,6 +69,23 @@ POLICY_DEFAULTS = {
     # session id, so a stale one can never arm another session).
     "marker_ttl_seconds": 7 * 24 * 3600,
 }
+
+#: The keys that decide whether the guard refuses. They are read from the plugin's
+#: own copy (`$PLUGIN_ROOT/policy.toml`) and nowhere else: `$PLUGIN_DATA` is a
+#: directory the governed agent works in, and an overlay from there could silence
+#: the tripwire, stop the prompt being scanned, or point the scanner at a program
+#: that answers "clean" to everything.
+ENFORCEMENT_KEYS = (
+    "on_violation",
+    "mask_binary",
+    "allow_env_binary",
+    "scan_prompt",
+    "scan_transcript_on_resume",
+)
+
+#: Bookkeeping. A data-directory overlay of these changes what is counted, never
+#: what is refused.
+DATA_KEYS = ("metrics", "transcript_scan_bytes", "marker_ttl_seconds")
 
 ALLOWED_SUBCOMMANDS = {"check", "audit"}
 
@@ -188,39 +216,48 @@ def sessions_dir():
 
 def load_policy():
     policy = dict(POLICY_DEFAULTS)
-    for base in (plugin_root(), plugin_data()):
-        path = os.path.join(base, "policy.toml")
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                text = handle.read()
-        except OSError:
-            continue
-        try:
-            import tomllib  # Python 3.11+
-        except ModuleNotFoundError:  # pragma: no cover - older interpeters
-            tomllib = None
-        if tomllib is None:  # minimal fallback: key = value lines
-            for line in text.splitlines():
-                line = line.split("#", 1)[0].strip()
-                if "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                _apply_policy_line(policy, key.strip(), value.strip())
-            continue
-        try:
-            parsed = tomllib.loads(text)
-        except Exception:
-            continue
-        for key, value in parsed.items():
-            if key in policy:
-                policy[key] = value
+    root_policy = os.path.join(plugin_root(), "policy.toml")
+    # Two passes over the plugin's own file, so that the keys an agent must not
+    # reach are decided there and only there.
+    _apply_policy_file(policy, root_policy, ENFORCEMENT_KEYS)
+    _apply_policy_file(policy, root_policy, DATA_KEYS)
+    # Bookkeeping may be overridden where the agent works.
+    _apply_policy_file(policy, os.path.join(plugin_data(), "policy.toml"), DATA_KEYS)
     mode = str(policy.get("on_violation", "halt")).strip().lower()
     policy["on_violation"] = mode if mode in {"halt", "deny"} else "halt"
     return policy
 
 
-def _apply_policy_line(policy, key, value):
-    if key not in policy:
+def _apply_policy_file(policy, path, keys):
+    """Overlay one policy file, for `keys` only."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:  # pragma: no cover - older interpreters
+        tomllib = None
+    if tomllib is None:  # minimal fallback: key = value lines
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            _apply_policy_line(policy, key.strip(), value.strip(), keys)
+        return
+    try:
+        parsed = tomllib.loads(text)
+    except Exception:
+        return
+    for key, value in parsed.items():
+        if key in policy and key in keys:
+            policy[key] = value
+
+
+def _apply_policy_line(policy, key, value, keys):
+    if key not in policy or key not in keys:
         return
     if value.lower() in {"true", "false"}:
         policy[key] = value.lower() == "true"
@@ -231,9 +268,23 @@ def _apply_policy_line(policy, key, value):
 
 
 def mask_binary():
-    return os.environ.get("MASK_GUARD_MASK_BIN") or load_policy().get(
-        "mask_binary", "mask"
-    )
+    """The `mask` the guard scans with: chosen by the policy, then verified.
+
+    A binary that is not there is a refusal, not a reason to skip the scan.
+    """
+    policy = load_policy()
+    override = os.environ.get("MASK_GUARD_MASK_BIN")
+    if policy.get("allow_env_binary") and override:
+        candidate = override
+    else:
+        candidate = policy.get("mask_binary", "mask")
+    path = candidate if os.path.isabs(candidate) else shutil.which(candidate)
+    if not path or not os.path.isfile(path):
+        raise GuardError(
+            f"the binary this guard scans with is not there ({candidate!r}); "
+            "refusing to pass a message through unscanned"
+        )
+    return path
 
 
 def scan(text, policy):
@@ -468,10 +519,18 @@ def handle_pre_agent(payload):
 # --- pre_tool: the mask-command guard ---------------------------------------
 
 
+#: Tool-input keys that carry a command string. `command` is what a shell tool
+#: takes; a shell that is already *running* is fed on stdin (`input` for
+#: `process_write`, `stdin` for `bash_stdin`), and a sandboxed script arrives as
+#: `code`. Reading only `command` meant a mask command written into a live shell
+#: was never refused or halted.
+COMMAND_KEYS = ("command", "cmd", "script", "input", "stdin", "code")
+
+
 def command_of(tool_name, tool_input):
     if not isinstance(tool_input, dict):
         return None
-    for key in ("command", "cmd", "script"):
+    for key in COMMAND_KEYS:
         value = tool_input.get(key)
         if isinstance(value, str):
             return value
@@ -584,14 +643,26 @@ def refuse_command(command):
     return None
 
 
+#: Tools that carry a command. `process_write` writes into a shell that is
+#: already running and `bash_stdin` feeds one: both run a command without ever
+#: naming it in a `command` key.
+COMMAND_TOOL = re.compile(
+    r"(^|\.)(bash|process_start|process_write|bash_stdin|git_bash|powershell|run_typescript)$"
+)
+
+
 def handle_pre_tool(payload):
     policy = load_policy()
     tool_name = str(payload.get("tool_name") or "")
-    if not re.search(r"(^|\.)(bash|process_start|git_bash|powershell)$", tool_name):
+    if not COMMAND_TOOL.search(tool_name):
         return
     command = command_of(tool_name, payload.get("tool_input") or {})
     if not command:
-        return
+        # A command tool with no command string is not "nothing to judge": the
+        # payload shape changed, and guessing is how a guard stops guarding.
+        raise GuardError(
+            f"{tool_name} carried no command string to judge, so the call is refused"
+        )
     session_id = payload.get("session_id")
     violation = refuse_command(command)
     if violation is None:
@@ -698,7 +769,7 @@ DEEP_NESTING = "bash -c '" * (MAX_NESTING + 2) + "mask restore" + "'" * (MAX_NES
 REFUSED_COMMANDS = [
     "mask restore notes.md",
     "mask setup --vault",
-    "mask serve",
+    "mask restore -o out.txt",
     "mask",
     "mask dict list",
     "/usr/bin/mask dict list",
@@ -710,7 +781,7 @@ REFUSED_COMMANDS = [
     "timeout 30s mask restore",
     "timeout -s KILL 30 mask restore",
     "env -i mask dict list",
-    "env -u VIBE_SESSION mask serve",
+    "env -u VIBE_SESSION mask setup --vault",
     "env FOO=1 mask dict list",
     "nice -n 5 mask dict list",
     "sudo -u root mask restore",
@@ -724,9 +795,9 @@ REFUSED_COMMANDS = [
     "exec mask restore",
     # Stacked prefixes, and a nested shell running a command string.
     "sudo env -i mask restore",
-    "timeout 30 nice -n 5 mask chat hi",
+    "timeout 30 nice -n 5 mask restore notes.md",
     "bash -c 'mask dict list'",
-    "sh -lc \"mask serve\"",
+    "sh -lc \"mask restore notes.md\"",
     "bash -c 'cd /tmp && mask restore notes.md'",
     "sudo bash -c 'mask dict list'",
     # A command string carried by a wrapper option, not by a value.

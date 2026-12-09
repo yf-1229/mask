@@ -36,8 +36,13 @@ pub struct ExportOptions<'a> {
     /// existing tree is refused: a half-masked mixed tree is the one output
     /// that looks complete and is not.
     pub force: bool,
-    /// Model directory for the `ocr` feature (`gateway.ocr_models`).
+    /// Model directory for the `ocr` feature (`[mask] ocr_models`).
     pub ocr_models: Option<&'a Path>,
+    /// An OCR engine to use instead of resolving the model directory. `None`
+    /// (the CLI's choice) means the real PP-OCRv4 engine when this build has
+    /// the `ocr` feature; tests inject a fake so the policy is exercised in the
+    /// default build too.
+    pub ocr_engine: Option<std::sync::Arc<dyn crate::images::OcrEngine>>,
 }
 
 #[derive(Debug, Default)]
@@ -96,7 +101,7 @@ pub fn export_tree(
         .with_context(|| format!("cannot resolve {}", dst.display()))?;
 
     let mut report = ExportReport::default();
-    let mut images = image_support(options.ocr_models);
+    let mut images = image_support(options.ocr_models, options.ocr_engine.clone());
 
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_canon.clone(), PathBuf::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -147,15 +152,18 @@ pub fn export_tree(
                             label: suspicion.kind.label(),
                         });
                     }
+                    refuse_if_leaked(session, &label, &masked)?;
+                    refuse_if_name_leaked(session, &rel_path)?;
                     write_private(&dst_root, &rel_path, masked.as_bytes())?;
                     report.masked.push(label);
                 }
                 Err(_) => match images.extract(&label, &bytes, session)? {
-                    #[cfg(feature = "ocr")]
                     ImageOutcome::Text(masked) => {
                         // Pixels are never copied: the masked text is the only
                         // artifact, next to where the image was.
                         let target = PathBuf::from(format!("{label}.txt"));
+                        refuse_if_leaked(session, &target.to_string_lossy(), &masked)?;
+                        refuse_if_name_leaked(session, &target)?;
                         write_private(&dst_root, &target, masked.as_bytes())?;
                         report.masked.push(format!("{label}.txt"));
                         report.excluded.push(ExcludedFile {
@@ -166,6 +174,7 @@ pub fn export_tree(
                     }
                     ImageOutcome::NotAnImage(reason) => {
                         if options.copy_unknown {
+                            refuse_if_name_leaked(session, &rel_path)?;
                             write_private(&dst_root, &rel_path, &bytes)?;
                             report.copied_unknown.push(label);
                         } else {
@@ -180,6 +189,49 @@ pub fn export_tree(
         }
     }
     Ok(report)
+}
+
+/// The output gate, applied where the bytes are about to be written.
+///
+/// A value the session detected must not survive into the working copy: the
+/// tree an agent or an LLM is pointed at is the one artefact whose whole
+/// promise is that it carries pseudonyms. A hit stops the export rather than
+/// skipping the file, because a working copy with a hole in it reads as
+/// complete to whoever opens it, and the vault is not updated either — there is
+/// nothing restorable behind a tree that failed this check.
+fn refuse_if_leaked(session: &Session, output: &str, masked: &str) -> Result<()> {
+    let hits = crate::gate::scan(output, masked, &session.pseudonyms.raw_values());
+    if hits.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "output gate: a detected value survived masking — nothing further was written.\n{}\n\
+         the export stopped at {output}: the destination tree is incomplete and the vault was \
+         not updated, so do not use or share it",
+        crate::gate::render(&hits, false)
+    )
+}
+
+/// The output gate over the *names* this export creates below the destination
+/// root. A working copy whose file name still carries a real value leaks it just
+/// as plainly as its contents would, and `山田太郎_notes.md` is the ordinary case:
+/// a name copied from the source tree, not a directory the operator chose.
+fn refuse_if_name_leaked(session: &Session, rel_path: &Path) -> Result<()> {
+    let names: Vec<String> = rel_path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let hits = crate::gate::scan_names(&names, &session.pseudonyms.raw_values());
+    if hits.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "output gate: a detected value is part of a file name this export was about to \
+         create — nothing further was written.\n{}\n\
+         the export stopped there: the destination tree is incomplete and the vault was not \
+         updated, so do not use or share it",
+        crate::gate::render(&hits, false)
+    )
 }
 
 /// A pseudonym token the vault already binds to one value while the session
@@ -288,7 +340,6 @@ pub fn merge_into_vault(table: &mut VaultTable, session: &Session) -> Result<usi
 /// Why a binary file was not turned into text.
 enum ImageOutcome {
     /// OCR read the image and the session masked its words.
-    #[cfg(feature = "ocr")]
     Text(String),
     /// Not an image this build can read; the reason is for the report.
     NotAnImage(String),
@@ -304,20 +355,32 @@ fn is_image_name(label: &str) -> bool {
 }
 
 struct ImageSupport {
-    #[cfg(feature = "ocr")]
-    engine: Option<crate::images::pp_ocr::PpOcrEngine>,
+    engine: Option<std::sync::Arc<dyn crate::images::OcrEngine>>,
 }
 
-fn image_support(_models: Option<&Path>) -> ImageSupport {
+/// Resolve the OCR engine: an injected one (tests), else the real PP-OCRv4
+/// engine when this build has the feature and the model files are present.
+/// Absent means every image is excluded — pixels are never copied either way.
+fn image_support(
+    models: Option<&Path>,
+    injected: Option<std::sync::Arc<dyn crate::images::OcrEngine>>,
+) -> ImageSupport {
+    if injected.is_some() {
+        return ImageSupport { engine: injected };
+    }
     #[cfg(feature = "ocr")]
     {
-        let engine = crate::images::pp_ocr::resolve_model_dir(_models)
-            .and_then(|dir| crate::images::pp_ocr::PpOcrEngine::load(&dir).ok());
+        let engine = crate::images::pp_ocr::resolve_model_dir(models)
+            .and_then(|dir| crate::images::pp_ocr::PpOcrEngine::load(&dir).ok())
+            .map(|engine| {
+                std::sync::Arc::new(engine) as std::sync::Arc<dyn crate::images::OcrEngine>
+            });
         ImageSupport { engine }
     }
     #[cfg(not(feature = "ocr"))]
     {
-        ImageSupport {}
+        let _ = models;
+        ImageSupport { engine: None }
     }
 }
 
@@ -333,48 +396,35 @@ impl ImageSupport {
                 "binary (not UTF-8 text; its type cannot be vouched for)".to_string(),
             ));
         }
-        #[cfg(feature = "ocr")]
-        {
-            use crate::images::OcrEngine;
-            let Some(engine) = self.engine.as_ref() else {
-                return Ok(ImageOutcome::NotAnImage(
-                    "image (the ocr feature is built in, but its model directory was not found; \
-                     pixels are never copied)"
-                        .to_string(),
-                ));
-            };
-            let media_type = media_type_for(label);
-            let lines = match engine.read_text(bytes, media_type) {
-                Ok(lines) => lines,
-                Err(_) => {
-                    return Ok(ImageOutcome::NotAnImage(
-                        "image (OCR could not read it; pixels are never copied)".to_string(),
-                    ))
-                }
-            };
-            if lines.iter().all(|line| line.trim().is_empty()) {
-                return Ok(ImageOutcome::NotAnImage(
-                    "image (OCR found no text; pixels are never copied)".to_string(),
-                ));
-            }
-            let text = lines.join("\n");
-            let (masked, _detected, _suspicions) = session
-                .masked_conservatively(&text)
-                .map_err(|full| anyhow::anyhow!("{full}"))?;
-            Ok(ImageOutcome::Text(masked))
-        }
-        #[cfg(not(feature = "ocr"))]
-        {
-            let _ = (bytes, session);
-            Ok(ImageOutcome::NotAnImage(
-                "image (this build cannot read it; enable the `ocr` feature; pixels are never copied)"
+        let Some(engine) = self.engine.as_ref() else {
+            return Ok(ImageOutcome::NotAnImage(
+                "image (no OCR engine for this build or its model files are missing; pixels are \
+                 never copied)"
                     .to_string(),
-            ))
+            ));
+        };
+        let media_type = media_type_for(label);
+        let lines = match engine.read_text(bytes, media_type) {
+            Ok(lines) => lines,
+            Err(_) => {
+                return Ok(ImageOutcome::NotAnImage(
+                    "image (OCR could not read it; pixels are never copied)".to_string(),
+                ))
+            }
+        };
+        if lines.iter().all(|line| line.trim().is_empty()) {
+            return Ok(ImageOutcome::NotAnImage(
+                "image (OCR found no text; pixels are never copied)".to_string(),
+            ));
         }
+        let text = lines.join("\n");
+        let (masked, _detected, _suspicions) = session
+            .masked_conservatively(&text)
+            .map_err(|full| anyhow::anyhow!("{full}"))?;
+        Ok(ImageOutcome::Text(masked))
     }
 }
 
-#[cfg(feature = "ocr")]
 fn media_type_for(label: &str) -> &'static str {
     let lower = label.to_ascii_lowercase();
     if lower.ends_with(".png") {

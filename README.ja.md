@@ -1,430 +1,289 @@
-# mask — LLM API の前に置く PII 匿名化ゲートウェイ
+# mask — 実名を渡さずに、使えるデータにする PII 疑似名化 CLI
 
 [![CI](https://github.com/yf-1229/mask/actions/workflows/ci.yml/badge.svg)](https://github.com/yf-1229/mask/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-35d0ba.svg)](https://github.com/yf-1229/mask/blob/main/Cargo.toml)
-[![Windows · macOS · Linux](https://img.shields.io/badge/native-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-35d0ba.svg)](#セットアップ)
+[![Windows · macOS · Linux](https://img.shields.io/badge/native-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-35d0ba.svg)](#インストール)
 
-**実名は、LLMに渡らない。mask が帰り道も保証する。**
+**実名は、モデルにもエージェントにも渡らない。mask が帰り道も保つ。**
 
-`mask` は LLM API の前に置くネイティブなゲートウェイです。ユーザーは普段どおり
-名前・電話番号・住所を入力し、外部に出るのは `⟦人名7⟧` のような不透明な疑似名だけ。
-応答は自動的に実名へ復元して戻ります。
+`mask` は、検出した個人情報を `⟦人名7⟧` のような不透明な疑似名に置き換えてから、
+テキストをモデルやエージェントに渡せる形にする CLI です。目的は 1.x と同じ —
+実値がモデルに届かないこと — で、その手段だった中継は無くなりました。起動する
+サーバも、待ち受けるポートも、こちらが預かる鍵もありません。入口は CLI ひとつです。
 
 ```
-LLMクライアント ──(実名入り)──> mask gateway ──(疑似名のみ)──> LLM API
-LLMクライアント <──(実名に復元)── mask gateway <──(疑似名)── LLM API
+実データ ──▶ mask ──▶ 疑似名 ──▶ モデル / エージェント
+notes.md / RAW/ / 貼る前のテキスト        ⟦人名7⟧ ⟦電話12⟧
+
+成果物（疑似名） ──▶ mask restore ──▶ 実値
+                    ▲
+                    パスフレーズは人の端末で打つ（フラグ・環境変数・ファイルの形は無い）
 ```
 
 - **Windows / macOS (Intel・Apple silicon) / Linux (x86_64・aarch64) の
-  単一実行ファイル** — Python もインタプリタも OpenSSL も cmake も不要
-- OpenAI 互換 (`/v1/chat/completions`) と **Anthropic 互換 (`/v1/messages`)** の
-  両プロトコルでエージェントを受け付けます (Claude Code は base URL を変えるだけ)
-- 本物の API キーはゲートウェイだけが持つ (クライアントにはダミーキーを配る)
-- マッピングテーブルはプロセス内メモリのみ。LLM には疑似名しか渡らない
-- シェルからは `mask` CLI、人間向けにも同じ保証の入口を提供
-- **信頼性インジケータ**: リクエスト毎の `X-Mask-*` ヘッダ、`/status` スナップショット、
-  `mask status` パネル — 「守れている」ことを見える化 (数値のみ、実値なし)
+  単一ネイティブバイナリ** — Python もインタプリタも OpenSSL も cmake も不要
+- サーバもポートも上流キーも無い。常駐するプロセスが無いので、状態を問い合わせる
+  相手もいない
+- 帰り道は暗号化された vault に置く。パスフレーズは人の端末で打ち、対応表は
+  argon2id (256MiB/回) + XSalsa20-Poly1305 で封緘される
+- 報告は**数値と行番号だけ**。実値も、対応表の中身も、ログやレポートに出ない
+- **判定 AI は任意で、ローカルのみ。** ルールで決まらない候補だけを、このマシン上の
+  モデルかコマンドに尋ねる。無くても正しく動く
 
 **branchead** シリーズの一員です — シリーズの認証ポリシー: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
 
 English README: [README.md](https://github.com/yf-1229/mask/blob/main/README.md) ／ 公式サイト: **https://mask.branchead.com/** ／
 質問・利用相談: **[Discussions](https://github.com/yf-1229/mask/discussions)**
 
-## 三つの入口、一つの保証
+## 入口はひとつ — CLI
 
-どの入口から入っても、マスク層・リークゲート・インジケータは同じ経路で効きます。
-弱い経路は存在しません。
+mask 2.0 が提供するのは 6 つのコマンドと、サブコマンドを書かないクイックマスクです。
+どれも同じ検出器を使い、同じ出力ゲートを通ります。弱い経路はありません。
 
-| 入口 | 対象 | 使い方 |
-|---|---|---|
-| プロキシ (OpenAI互換) | OpenAI 系ハーネス/エージェント | `base URL = http://127.0.0.1:8080/v1` |
-| プロキシ (Anthropic互換) | Claude Code など | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`、`ANTHROPIC_API_KEY=<gateway.token>` |
-| シェル (CLI) | 人間 | `mask chat` / `mask check` / `mask audit` / `mask status` / `mask session` / `mask dict` / `mask serve` |
-
-### Anthropic 互換入口 (`/v1/messages`)
-
-エージェントハーネスの Anthropic Messages プロトコルを
-モデルに依存しない形で受け付けます:
-
-- リクエストは OpenAI chat 形式に翻訳してからマスク・リークゲートを通ります
-  (低い経路を作らない)。未対応ブロック (thinking 等) は破棄 — デフォルト拒否。
-  base64 画像ブロックは OpenAI の `image_url` に変換され、OpenAI 入口と同じ
-  画像ポリシー (下記) を通ります
-- `tools` / `tool_use` / `tool_result` を含むエージェントループを翻訳。
-  ツール引数はローカル実行のため**復元して**返します。ツール結果は
-  次のターンで他の入力と同様にマスクされます
-- `stream: true` は上流のテキスト差分を到着ごとに復元し、Anthropic SSE
-  イベント列を逐次返します。チャンク境界で分かれたトークンは次チャンクで
-  完成するまで保持し、上流終了時に残りをフラッシュしてから `message_stop`
-  (OpenAI 経路は `finish_reason`) で閉じます
-- 認証は `Authorization: Bearer` と `x-api-key` の両スロットで受け付けます
-
-### シェル入口 (`mask` コマンド)
-
-```sh
-mask notes.md                         # クイックマスク: 同じ場所に notes_masked.md
-mask "090-1234-5678 です"             # 文字列をその場でマスク (結果は stdout)
-mask < notes.md                       # …または stdin
-mask chat "山田太郎さんに連絡して"     # 1往復。応答は復元済み
-mask check "090-1234-5678 です"       # 事前確認: 何がマスクされるか (ネット不要)
-mask audit notes.md                   # 文書をまとめて点検 (取りこぼし候補を行番号で)
-mask status                           # 信頼性インジケータパネル
-mask status --json                    # /status の生スナップショット
-mask session                          # このセッションで何をマスクしたか (既定はハッシュ)
-mask session --values                 # …実値つき (ローカル stdout のみ)
-mask dict add 山田太郎                 # 用語を登録 (稼働中のゲートウェイが即座に拾う)
-mask dict list                        # 登録済みの用語 (用語<TAB>タイプ)
-mask dict check                       # ファイル検証 (件数と行番号のみ)
-mask setup                            # 初回の設定を書く / --check で現状を点検
-mask setup --vault                    # ヴォールトを作成 (--import DIR で元データも封入)
-mask RAW/ WORK/                       # cp 的なエクスポート: WORK/ はマスク済みだけ
-mask restore WORK/notes.txt           # 擬似名を復元 (ヴォールトのパスフレーズ、人間の端末)
-mask update                           # このバイナリは最新か、PATH 上のどれが勝つか
-mask serve                            # ゲートウェイ起動
-```
-
-- `mask ファイル` がクイックマスクです。同じ検出器を通し、マスク済みの本文を
-  `<元の名前>_masked<拡張子>` に書き出し (元ファイルは絶対に書き換えません)、
-  検出数と取りこぼし候補の行番号を stderr に出します。既存の `_masked` は
-  既定で拒否し (`--force` で上書き)、`--stdout` ならファイルを作らず stdout へ
-  出します。文字列1つ (`mask "090-1234-5678 です"`) と stdin
-  (`mask < notes.md`) は `mask check` と同じ挙動です。存在しない1引数は
-  文字列として扱いますが、`no such file …` と必ず言うので、打ち間違えた
-  パスが「マスクできた」ように見えることはありません (明示は `--text`)。
-  `--strict` は取りこぼし候補があれば exit 1 — `mask audit --strict` と同じ
-  ゲートです。サブコマンド名と同名の第1引数は常にサブコマンドなので、
-  `check` という名前のファイルは `mask ./check` とパスで指定します
-- **クイックマスクは片道です。** 対応表はそのプロセスのメモリにしか無く、
-  プロセスと一緒に消えるため `notes_masked.md` は復元できません (`mask audit` と
-  同じ性質です)。だからこそディスクに対応表を持たせず、残しもしません。
-  復元まで必要なときは `mask chat`、あるいは `mask serve` に繋いだ harness を
-  使ってください
-- `check` は検出のドライラン。stdout にマスク済みテキスト、stderr に
-  インジケータ (検出数・タイプ)。パイプで繋げます。`check --explain` は
-  検出した実値を stderr に追加します (ローカル限定のオプトイン)。ゲートウェイの
-  遮断応答と WARN ログは常に `key#<sha256先頭8>` のパスと値のハッシュ接頭辞のみで、
-  生値も生キーも出しません
-- `chat` は稼働中のゲートウェイに繋ぎ、応答本文を stdout へ。
-  `X-Mask-*` ヘッダから信頼性フッタも表示
-- **シェルの入口は「保証できないもの」もマスクします。** 検出器の上に、
-  `check`・クイックマスク・`mask RAW/ WORK/` は検出器が拾わなかった2つの形を
-  マスクします: 敬称の直前にある未マスクの漢字2〜4文字 (`鈴木一郎様`) と、
-  文章とは思えないほどランダムな文字列 — 英字と数字を混ぜ、12種類以上の文字を
-  使う32文字以上 (鍵・トークンの形) — です。出力は `⟦人名…⟧` / `⟦秘密…⟧` に
-  なります。過剰マスクはこのプロジェクトが選ぶ失敗の向きで、しかも可視です:
-  レポートが件数を出し、`--strict` が exit 1 になるので用語を登録できます。
-  `mask audit` は従来どおり報告のみ、ゲートウェイは検出器自身の出力のままです
-  (会話では不要な擬似名がモデルの理解を損ない、漏洩ゲートが fail-closed の層)
-- `audit` は同じ検出器をファイル全体 (または stdin) に通し、マスク済み本文を
-  stdout に出します。stderr には検出数と、**取りこぼし候補の行番号**を出します
-  (敬称の直前にある未マスクの漢字2〜4文字 = 辞書が知らない姓・名の形、および
-  鍵の形をした文字列)。
-  レポートに実値は含めず、件数と行番号だけです。`--strict` は候補が1件でも
-  あれば exit 1 なので、文書の CI ゲートに使えます。かな表記の名前や5文字以上の
-  名前はこのヒントの対象外です
-- `dict add` は「取りこぼし → 登録」の一本道です。用語を検証し、コメントと
-  改行コードを保ったまま `dictionary.tsv` をアトミックに置き換えます。稼働中の
-  ゲートウェイは次のリクエストから追加分をマージし、**再起動も対応表のロストも
-  ありません**。
-  `dict check` は読み飛ばされた行を番号だけで報告するので、タイプミスが
-  再現率の静かな低下にならず、その場で失敗します
-- `session` は「このセッションで何がマスクされたか」をゲートウェイの生きた
-  対応表から答えます。読むのは `GET /admin/session` で、export/import と同じ
-  オペレータトークンと loopback クライアントだけを受け付けます (`/status` は
-  従来どおり数値のみ)。実値は既定では sha256 接頭辞で、`--values` を明示した
-  ときだけ stdout に出ます (ログと `/status` には出ません)。長いセルは
-  `--full` まで切り詰め、`--json` は同じ内容を `jq` 向けに出します。
-  `--admin-token` はゲートウェイの端末に表示されたトークンです:
-
-  ```
-  $ mask session --admin-token "<ゲートウェイ端末のトークン>"
-  mask session — global  (2 entities, 3 occurrences · id pool 254/256 left)
-    kind    token        occurrences  value
-    person  ⟦人名17⟧   2            sha256:1a2b3c4d
-    phone   ⟦電話201⟧  1            sha256:9f8e7d6c
-  ```
-
-  JSON の `remaining` / `capacity` (表の "id pool … left") は `SessionFull` が
-  失敗するのと同じプールなので、mask#10 のトークン枯渇をリクエストが拒否される
-  前に確認できます
-- API キー Spoofing の心配なし: CLI は `gateway.token` を Bearer に使うだけ
-
-## 信頼性インジケータ
-
-「絶対に外に出さない」は、見えなければ検証できません。三つの面で常時表示します。
-いずれも**数値のみ** — 実値・トークン・エンティティパスは決して含みません。
-
-1. **レスポンスヘッダ (1リクエスト毎)** — すべての応答に付加:
-
-   ```
-   X-Mask: on
-   X-Mask-In: v1/messages          # どの入口を通ったか
-   X-Mask-Leak-Gate: block
-   X-Mask-Masked: 3                # 置換した実値の数
-   X-Mask-Restored: 2              # 復元したトークン数
-   X-Mask-Fuzzy-Repaired: 0        # 破損トークンの修復数
-   X-Mask-Unresolved: 0            # 復元できなかったトークン (要注目)
-   X-Mask-Nonce: 734dc18c9d7a      # この応答用に鋳造 (キャッシュ検出用)
-   ```
-
-   リークゲート遮断時は `X-Mask-Leak-Blocked: true` も付きます。
-
-2. **`GET /status`** — 姿勢 (leak gate モード、session scope、NER、辞書語数、
-   マッピングテーブル件数、トークン設定、upstream) とプロセス累積カウンタ
-   (リクエスト数、マスク/復元数、リーク遮断数、パス拒否数、認証拒否数、
-   封筒統計、uptime)。`gateway.token` 設定時は他の入口と同じくトークンが必要。
-   `gateway.status_public = true` を明示すると公開スナップショット (数字のみ)
-   になります。fail-closed 既定: false。
-
-3. **CLI パネル (`mask status`)** — `/status` を引いてランプ付きで表示:
-
-   ```
-   ● leak gate        block  (fail-closed)
-   ● session          global  (mapping table: 2 records)
-   ● ner              built-in name detection on
-   ● dictionary       0 terms
-   ● gateway token    required (both entrances)
-     requests         2 / entities masked 2 / tokens restored 2 / unresolved 0
-   ```
-
-## リーク防止の多層防御
-
-「絶対に外に出さない」を、マスクの出来不出来に依存しない構造で保証します。
-
-1. **マスク層** — `messages[].content` (文字列/パーツ) と
-   `tool_calls[].function.arguments` (JSON 文字列を再帰的にマスク) を置換。
-   NFKC 正規化で全角/半角の変種も同じ実体に束ねます。
-2. **デフォルト拒否のルーティング** — 上流に転送するのは `/v1/chat/completions`
-   (OpenAI互換入口からの内部変換後のリクエストを含む) と
-   `gateway.passthrough_allowlist` に列挙したパスのみ。他は 403 で拒否
-   (embeddings 等の未対応スキーマに PII が流れることを構造的に防ぐ)。
-3. **送信前リークゲート** — 送信直前にペイロード全体 (キー含む) と転送ヘッダを
-   ウォークし、セッションが一度でも検出した実値 (NFKC 正規化、語単位一致) が
-   残っていればリクエストを破棄 (fail-closed)。マスク漏れ・未知のフィールド・
-   検出取りこぼしの再出現すべて、同じ失敗 (送信されない) に収束する。
-   一致は語単位なので、より長い語の一部は再言及とみなさない (`田中町` の
-   `田中`)。2 文字の値は本文 (`content`、`prompt` など) でのみ判定し、キー・
-   ヘッダ・`model`/`stop` などのメタデータでは判定しない。
-4. **ゲートウェイトークン** — `gateway.token` を設定すれば、クライアントは
-   それを API キーとして送る必要がある。LAN 公開時の保護。照合は定数時間比較。
-5. **カナリアテスト** — モック上流が受け取った全バイトに既知 PII が含まれない
-   ことを検証する結合テスト (`tests/gateway.rs`、`tests/agent_entry.rs`)。
-   回帰は CI (Linux / macOS / Windows) で止まります。
-
-保証されること: セッションが検出した値は、どのフィールド・パス・ヘッダ経由でも
-外部に出ない。保証できないこと: 一度も検出されていない値 (未知の未知)。
-これは検出層の担当で、カナリアコーパスが回帰ゲートになる。
-ログとリーク遮断応答には実値を書かない (オブジェクトキーは `key#<sha256先頭8>`、
-各リークは値のハッシュ接頭辞)。実値を見られるのはローカルで明示的に選んだ
-`mask check --explain` だけです。
-
-## 稼働中のゲートウェイを AI エージェントから守る
-
-mask はエージェントを*クライアント*として迎える設計です (ハーネスの base URL を
-向けるのが本来の使い方)。逆方向には壁が要ります。人間が起動したプロセスこそ、
-上流 API キーと生きた対応表が交わる場所だからです。
-
-4つのゲートのうち、オペレータトークン・`Host` 検査・リポジトリ側フックは
-それ単体で fail-closed。エージェント起動ガードは既定ケースを拒否し、解除時は
-解除したことを明示します:
-
-| ゲート | 何を止めるか |
+| コマンド | 用途 |
 |---|---|
-| `mask serve` がエージェントのシェルを拒否 | エージェントがあなたの資格情報で勝手に起動すること。`VIBE_SESSION` / `CLAUDECODE` / `CODEX_SANDBOX` 等を検出し、`--allow-agent-host` が明示的な解除手段 |
-| `/admin/*` のオペレータトークン | 任意のローカルプロセス (エージェント、スクリプト、別ユーザのシェル) が対応表を持ち出すこと。トークンは起動端末にしか現れず、端末がなければ存在しない |
-| ループバック `Host` 検査 | DNS リバインディングのページが `evil.example` として管理チャネルを叩くこと (名前はアドレスとして解釈し、`Host` 欠落も拒否) |
-| リポジトリ契約 (`AGENTS.md`) + `scripts/agent-guard.sh` | このリポジトリで作業するエージェントが `mask serve`・`curl :8080`・`cat mask.toml`・`/admin/export` を実行すること。コマンド実行前に拒否 (Vibe / Claude Code のフック) |
+| `mask check` | テキストをドライラン。何が疑似名化されるかを出す。ネットワーク不要 |
+| `mask audit` | ファイル（または stdin）をまとめて点検し、取りこぼし候補を行番号で指す |
+| `mask dict` | 用語の登録 (`add`)、一覧 (`list`)、辞書ファイルの検証 (`check`) |
+| `mask setup` | 初回の設定を書く。`--check` は現状の点検、`--vault` は vault の作成 |
+| `mask update` | このバイナリが最新か、`PATH` 上のどの `mask` が勝つか |
+| `mask restore` | 疑似名を実値に戻す（vault のパスフレーズ、人間の端末） |
 
-状態は何も開かずに確認できます: `/status` の `posture.admin_channel`
-(`human` / `closed` / `off`)、`posture.agent_host_guard`、
-`admin_gate_refusals` カウンタ (いずれも数値のみ)。
-
-## 対応表の共有 (暗号化ハンドオフ)
-
-マッピングテーブルは再識別の鍵。共有は**暗号文 (封筒)** でのみ行い、
-受け手のゲートウェイで復号まで完了する。
+サブコマンドを書かなければクイックマスクです。引数が 2 つで第 1 引数がディレクトリ
+なら、エクスポートになります。
 
 ```sh
-# 送り手: 対応表をパスフレーズで封緘 (gateway.token + 端末のオペレータトークン)
-curl -s -X POST http://127.0.0.1:8080/admin/export \
-  -H "Authorization: Bearer <gateway.token>" -H "x-mask-admin: <起動端末に出たトークン>" \
-  -H "Content-Type: application/json" \
-  -d '{"passphrase": "<チームのパスフレーズ>"}' > handoff.maskbox
-
-# 受け手: 復号して自セッションに取り込み — これで完了
-curl -s -X POST http://127.0.0.1:8080/admin/import \
-  -H "Authorization: Bearer <gateway.token>" -H "x-mask-admin: <起動端末に出たトークン>" \
-  -H "Content-Type: application/json" \
-  -d "$(jq '. + {passphrase: "<パスフレーズ>"}' handoff.maskbox)"
+mask notes.md                 # クイックマスク: 同じ場所に notes_masked.md
+mask '090-1234-5678 です'     # 文字列をその場でマスク（結果は stdout）
+mask < notes.md               # …または stdin
+mask check '090-1234-5678'    # 事前確認（ネット不要、ファイルは作らない）
+mask audit notes.md           # 文書の点検（取りこぼし候補は行番号で）
+mask setup                    # 初回の設定 / --check で点検 / --vault で vault 作成
+mask RAW/ WORK/               # エクスポート: WORK/ はマスク済みだけ（vault が要る）
+mask restore WORK/notes.txt   # 擬似名を復元（人間の端末、vault のパスフレーズ）
+mask update                   # このバイナリは最新か、PATH 上のどれが勝つか
 ```
 
-- **人間が輪の中にいる**: `mask serve` は起動時にオペレータトークンを発行し、
-  **起動した端末にだけ**表示する (stdout・ログ・`/status` には出さない)。
-  export/import はこれを `x-mask-admin` として要求するので、`mask.toml` の
-  コピーやシェル履歴、同じマシンの資格情報を持つエージェントからは
-  対応表を引き出せない。端末を持たない起動 (systemd・CI) ではトークンが
-  存在せず、管理チャネルは**閉じたまま**になる
+`mask check --explain` は検出した実値を stderr に足します（ローカル限定の
+オプトイン）。`mask check --json` は件数だけの 1 行を stderr に出し、stdout は
+マスク済み本文のままです。ログ・レポート・件数表示に実値が出ることはありません。
 
-- 暗号: argon2id (パスフレーズ→鍵、256MiB/回のMODERATEグレード) +
-  XSalsa20-Poly1305 (認証付き)。封筒は暗号文なのでどんな経路で渡しても
-  安全。パスフレーズは別経路 (パスワードマネージャ等) で共有する
-- **時間切れ**: 封筒には有効期限 (既定1時間、export 時に `ttl_seconds`
-  で変更可) が暗号化ペイロード内に封印される。期限を過ぎると正しい
-  パスフレーズでも復号不可能 (410 Gone)
-- **認証失敗**: パスフレーズ誤りは封筒単位でカウントされ、規定回数
-  (既定3回、`handoff_max_attempts`) に達するとその封筒は恒久的に
-  ロック (423 Locked)。正しいパスフレーズでも以後不可能。再発行
-  (再 export) が必要。試行カウンタはプロセス内メモリのみ
-- **使い捨て**: import に成功した封筒は消費済みになり、二度と
-  import できない (410)。渡し先が複数ならその人数分 export する
-- KDF コストは `gateway.handoff_kdf_opslimit` / `handoff_kdf_memlimit` で調整可
-  (256MiB/回を払えないホスト向け)。復号は封筒に記録されたコストを使うので、
-  他所で封緘された対応表もそのまま開けます
-- **管理APIはループバック限定** (既定): `gateway.admin_allow_remote = true`
-  を明示しない限り、export/import は localhost からのみ受け付ける。
-  ネットワークを渡るのは封筒ファイルだけ
-- 取り込み後、同じ値は同じトークンにマスクされ、送り手の成果物が
-  受け手のゲートウェイでそのまま復元される
-- トークンIDの衝突 (別の値が同じID) は上書きしない: `conflict` として
-  報告されローカルの束縛が優先 (誤った人物への復元を構造的に防止)
-- 取り込んだ値はリークゲートの対象にもなる (実値の送出は引き続き拒否)
-- 管理エンドポイントは `gateway.token` 未設定なら 403 (fail-closed)。
-  トークン照合は定数時間比較
-
-方針: ハンドオフは「壊れたらやり直せばいい」便利機能。封筒の失効・
-ロック・使い捨てで困ったら、再マスク→LLM→復元を最初から実行するか、
-封筒を再発行する。可用性をセキュリティに譲る設計。
-
-注意: ロック・消費・期限はゲートウェイ経由の復号を封じるもの。封筒の
-コピーとパスフレーズを持つ者が独自ソフトでオフライン総当たりする
-可能性は、argon2id のコスト (1回あたり256MiB)・パスフレーズ強度・
-有効期限の短さで抑える。
-
-### ヴォールトのワークフロー (`mask RAW/ WORK/` と `mask restore`)
-
-ゲートウェイを要さない境界です。LLM やエージェントが読むディレクトリには
-擬似名だけを置き、戻り道は人間の端末からしか開けない暗号化ヴォールトに
-置きます。
+### クイックマスク
 
 ```sh
-mask setup --vault                      # ヴォールト作成 (パスフレーズは2回・エコーなしで入力)
-mask setup --vault --import RAW/        # …元データも封入 (コピー。削除はしません)
-mask RAW/ WORK/                         # cp 的なエクスポート: WORK/ はマスク済みだけ
-mask restore WORK/notes.txt             # 擬似名を復元 (人間の端末)
-mask restore --original list.txt -o /tmp/list.txt   # ヴォールトの元データを1つ開ける
+mask notes.md                 # → notes_masked.md（元ファイルは絶対に書き換えない）
+mask '090-1234-5678 です'     # → マスク済みテキストを stdout へ
+mask < notes.md               # → stdin から読んで stdout へ
+mask ./check                  # サブコマンド名と同名のファイルはパスで指定する
 ```
 
-- **`mask <src> <dst>` がエクスポートです。** `src` はディレクトリ、`dst` は
-  新規または空のみ (既存ツリーへのマージは `--force` 無しで拒否。半分だけ
-  マスクされた混在ツリーは「完成して見えて完成していない」唯一の出力だから)。
-  元ツリーは絶対に変更しません。
-- **ファイル種別ごとに fail-closed。** UTF-8 テキストはマスクして出力。
-  画像は既定で除外 (feature `ocr` とモデルがあれば中のテキストを抽出して
-  マスクし、ピクセルは絶対にコピーしません)。それ以外は除外して件数報告、
-  `--copy-unknown` は人間の記録された選択としてそのままコピー。シンボリック
-  リンクは辿りません。レポートは件数・相対パス・保守的な層がマスクした行番号
-  のみで、実値は出しません。`--strict` はそれが1件でもあれば exit 1。
-- **エクスポートは復元可能、クイックマスクは片道。** `mask <src> <dst>` は
-  対応表をヴォールトに記録するので、後日 `mask restore` で戻せます。
-  `mask ファイル` / `mask '…'` は従来どおり片道で、ディスクに対応表を残しません。
-- **パスフレーズは端末からの入力のみ。** フラグ・環境変数・ファイルの形は
-  ありません。スクリプトから渡せるパスフレーズはエージェントからも渡せる、
-  ということだからです。10回間違えるとヴォールトは施錠され、`attempts.json`
-  を手で消すのが唯一の解除手段です (CLI に解除コマンドはありません)。
-  **パスフレーズを失うとヴォールトは失われます** — 復旧経路は作りません。
-  復旧経路は2本目の鍵だからです。
-- `mask setup --vault` / `mask RAW/ WORK/` / `mask restore` は `mask serve` と
-  同じく AI エージェントのシェルを拒否します (`--allow-agent-host` が明示的な
-  上書き)。
-- **`mask-guard`** (`harness/mask-guard/`、Vibe プラグイン) が最後の網です。
-  プロンプトを `mask check --json` (オフライン、件数のみ) で走査し、`mask` の
-  うち `check`/`audit` 以外のコマンドを拒否します。`on_violation = "halt"`
-  (既定) はメッセージを止めて人間に確認を求め、`"deny"` はメッセージを
-  マスク済み本文に置き換えて作業を続けます。
+- 書き出すのは `<元の名前>_masked<拡張子>` で、元ファイルは触りません。書き込みは
+  アトミックで、mode 600（作られた瞬間から owner-only）
+- 既存の `_masked` は既定で拒否します（`error: … already exists` と「元ファイルは
+  書き換えない」という注記が出て exit 1）。`--force` で上書き、`--stdout` で
+  ファイルを作らず stdout へ。`--force` と `--stdout` はファイル専用で、文字列や
+  stdin に付けると exit 2 です
+- 1 引数が実在しないときは文字列として扱います。パスの形をしていれば
+  `note: no such file … — masked it as text` と必ず言うので、打ち間違えたパスが
+  「マスクできた」ように見えることはありません。明示は `--text`
+  (`mask --text '…'`)
+- `--strict` は取りこぼし候補が 1 件でもあれば exit 1 — `mask audit --strict` と
+  同じゲートです。文書の CI に使えます
+- ディレクトリを 1 つだけ渡すと exit 2 で宛先を促します（クイックマスクは
+  ディレクトリを扱いません）
+- **クイックマスクは片道です。** 対応表はそのプロセスのメモリにしか無く、プロセスと
+  一緒に消えるため `notes_masked.md` は復元できません。だからこそディスクに対応表を
+  持たせず、残しもしません。復元まで必要なら `mask RAW/ WORK/` でエクスポートして
+  ください（対応表は vault に記録されます）
+
+### vault のワークフロー
+
+LLM やエージェントが読むディレクトリには疑似名だけを置き、戻り道は人間の端末からしか
+開けない暗号化 vault に置きます。
+
+```sh
+mask setup --vault                                 # vault 作成（パスフレーズは2回・エコーなし）
+mask setup --vault --import RAW/                   # …元データも封入（コピー。削除はしない）
+mask RAW/ WORK/                                     # エクスポート: WORK/ はマスク済みだけ
+mask restore WORK/notes.txt                         # 擬似名を復元（人間の端末）
+mask restore --original list.txt -o /tmp/list.txt   # 封入した原本を1つ開ける
+```
+
+- **`mask SRC/ DST/` がエクスポートです。** `SRC` はディレクトリ、`DST` は新規または
+  空のみ（既存ツリーへのマージは `--force` 無しで拒否。半分だけマスクされた混在
+  ツリーは「完成して見えて完成していない」唯一の出力だから）。元ツリーは絶対に
+  変更しません。vault が無ければ exit 1 で、作り方を言います
+- **ファイル種別ごとに fail-closed。** UTF-8 テキストはマスクして出力。画像は既定で
+  除外（`ocr` フィーチャとモデルがあれば中のテキストを抽出してマスクし、`.txt` として
+  書く。ピクセルは絶対にコピーしません）。それ以外は除外して理由を 1 行ずつ報告、
+  `--copy-unknown` は人間の記録された選択としてそのままコピー。**シンボリックリンクは
+  辿りません**（`symlink (never followed)` として除外）。`DST` の中のシンボリック
+  サブディレクトリも拒否します
+- レポートは件数・相対パス・除外理由・取りこぼし候補の行番号だけで、実値は出しません。
+  `--strict` はそれが 1 件でもあれば exit 1
+- **エクスポートは復元可能、クイックマスクは片道。** エクスポートは対応表を vault に
+  記録するので、後日 `mask restore` で戻せます。トークン id は vault の既存の束縛に
+  対して割り当てるので、別の人物に同じ疑似名が渡ることはありません（id が尽きたら
+  エクスポートは失敗します。黙って再利用はしません）
+- **`--vault-path DIR`** で vault の場所を指定できます。既定は
+  `$XDG_CONFIG_HOME/mask/vault`（`~/.config/mask/vault`）
+- **パスフレーズは端末からの入力のみ。** フラグ・環境変数・ファイルの形はありません。
+  スクリプトから渡せるパスフレーズはエージェントからも渡せる、ということだからです。
+  Unix では `/dev/tty` からエコーを切って読みます。Windows には `/dev/tty` が無いので
+  stdin が端末のときだけ読み、エコーは切れません（この違いはここに書いておきます）
+- 10 回間違えると vault は施錠され、`attempts.json` を手で消すのが唯一の解除手段です
+  （CLI に解除コマンドはありません）。**パスフレーズを失うと vault は失われます** —
+  復旧経路は作りません。復旧経路は 2 本目の鍵だからです
+- 解錠は 1 コマンドの間だけです。時間が切れると「もう一度入力してください」と
+  聞き直します（この再入力は、綴りを間違えたまま保存しないための確認も兼ねます）
+- `mask setup --vault` / `mask SRC/ DST/` / `mask restore` は AI エージェントのシェルを
+  拒否します（`--allow-agent-host` が明示的な上書き）。下の「vault を AI エージェントの
+  手の届かないところに置く」を参照
+
+### 出力ゲート
+
+mask が**書き出す**バイトは、書く直前に必ず読み直されます。1.x では上流へ出る手前に
+ゲートがありました。外へ出る HTTP が無くなったので、同じ制御が反対側の端に移りました。
+
+- 読み直す対象: クイックマスクが書く `_masked` ファイル、`mask check` / `mask audit` の
+  stdout、エクスポートの各ファイル
+- 比較は NFKC 正規化したうえでの**語単位**一致。セッションが束縛した実値が残っていれば
+  ヒットです（`田中` は `田中様` に当たり、`田中町` には当たりません）
+- ヒットしたら: その出力は書きません。エクスポートはそこで停止し、vault も更新しません
+  （復元できない中途半端なツリーを「完成」に見せないため）。コマンドは exit 1
+- レポートは**行番号と `sha256:<prefix>` だけ**。実値は出しません。実値を繰り返す
+  レポートは、報告している漏洩そのものになるからです
+- `warn` モードはありません。追加するフラグもありません。マスクをすり抜けた値は、
+  設定で黙らせるものではなく、見たい不具合です
+
+### 判定 AI（任意・ローカルのみ）
+
+`[judge]` は、**ルールで決まらない候補だけ**をローカルの AI に尋ねます。ルールと辞書の
+ヒットは決着済みなので通りません（正確なはずの層に推測を混ぜないため）。
+
+- 尋ね方は 2 形態。このマシン上の OpenAI 互換 `endpoint` + `model`、または任意の
+  ローカル `command`（候補が stdin、判定 1 語が stdout）
+- endpoint は loopback（`127.0.0.1`、`::1`、`localhost`）に限ります。候補は実値を運ぶ
+  ので、マシンの外に置くと本末転倒です。設定読み込み時に拒否されます。
+  `allow_remote = true` は「外に出す」ことを人間が記録する例外です
+- 判定は `confirm` / `reject` / `ambiguous`。**タイムアウト・異常終了・答えなし・
+  解釈できない答えはすべて `ambiguous`** で、これはマスクします。黙って `reject`
+  になる経路はありません
+- `ambiguous` のものは端末（`/dev/tty`）で人間に確認します:
+
+  ```
+    value      山田太郎
+    as         person name (lexicon surname in a name position)
+    context    山田太郎さんに確認。佐藤花子も来る。
+    [y] mask  [n] skip  [a] always mask  [d] register in dictionary >
+  ```
+
+  `[y]` マスクする / `[n]` そのまま / `[a]` この実行の残りでは聞かずにマスクする /
+  `[d]` 用語として登録する（`mask dict add` と同じ検証）
+- 端末が無いとき（パイプ、CI、リダイレクト）、または `-y` / `--yes`
+  （`--no-interactive`）のときは何も聞かず、候補をマスクします
+- 判定 AI を設定しなければ、`ambiguous` はすべてマスクされ、報告されます。
+  **判定 AI 無しも正しい運用です**（保守的な層と人間の確認が、その選択を安全側に
+  保ちます）
+- stderr のレポートに数値だけの 1 行が増えます:
+
+  ```
+  judge           confirm=0 reject=0 ambiguous=1 / answered=0 (masked fail-closed: 1)
+  ```
+
+- `mask setup --check` は、設定された判定 AI に合成の候補を 1 回だけ投げて疎通を
+  確かめます（あなたのデータは使いません）
 
 ### CLI 契約
 
-シェル入口の約束を1枚にまとめます。どのコマンドがどこへ書き、終了コードが
-何を意味するか。テスト (`tests/cli.rs`) がこの表を1マスずつ固定しています。
+どのコマンドがどこへ書き、終了コードが何を意味するか。テスト
+（`tests/cli.rs`、`tests/export.rs`）がこの表を 1 マスずつ固定しています。
 
 | コマンド | stdout | stderr | 0 | 1 | 2 |
 |---|---|---|---|---|---|
-| `mask ファイル…` | — (`--stdout` ならマスク済み本文) | レポート、片道の注意 | 書き出し/出力した | 出力先が既にある、または `--strict` で取りこぼしをマスク | 引数が曖昧、未知のフラグ |
-| `mask '…'` / `mask --text '…'` | マスク済み本文 | レポート、片道の注意、`no such file` の注記 | 常に (PII を検出するのは正常動作) | `--strict` で取りこぼしをマスク | 文字列に `--force` / `--stdout` |
-| `mask < ファイル` | マスク済み本文 | レポート、片道の注意 | 常に | `--strict` で取りこぼしをマスク | stdin に入力が無い |
-| `mask setup` | パネル (`--print-env` なら export 行のみ) | プロンプト、次の一手 | 書き出した | 設定が既にあり `--force` 無し | `--upstream` が http(s) でない |
-| `mask setup --check` | doctor パネル (canary 込み) | — | 直すところが無い | 直すところがある、または設定が無い | — |
-| `mask setup --print-env` | export 行のみ | `left untouched` | 出力した | — | `--check` と併用 |
-| `mask setup --vault` | — | 作成/既存の案内、次の一手 | 作成した、または既存を維持 | パスフレーズが一致しない | `--check`/`--upstream`/`--no-prompt` と併用 |
-| `mask RAW/ WORK/` | — | 件数・除外理由・マスクした取りこぼしの行番号・ヴォールト要約 | 書き出した | 出力先が空でない、ヴォールトが無い、`--strict` で取りこぼしをマスク | ディレクトリでない、出力先がソース内 |
-| `mask restore ファイル` | 復元済み本文 (または封入した元データ) | 件数のみ | 復元した | — | 入力が無い |
-| `mask update` | PATH 表、または `--json` | 次の一手 | やることが無い (または `--offline`) | 新しい版・影を作るコピー・照会失敗 | — |
+| `mask ファイル…` | —（`--stdout` ならマスク済み本文） | 件数、取りこぼしの行番号、judge 行、片道の注意 | 書き出した | `_masked` が既にある、出力ゲートが拒否、`--strict` で取りこぼし | 引数を解決できない、未知のフラグ |
+| `mask '…'` | マスク済み本文 | 同上（出力先は stdout） | 常に（検出は正常動作） | 出力ゲート、`--strict` | `--force`／`--stdout` を付けた、`--text` に本文が無い |
+| `mask < ファイル` | マスク済み本文 | 同上 | 常に | 出力ゲート、`--strict` | 入力が無い（端末からは読まない） |
+| `mask SRC/ DST/` | — | マスク件数、除外理由、取りこぼし、vault の要約 | 書き出した | vault が無い、DST が空でない、DST が SRC の中、出力ゲートが停止、id が衝突、`--strict` | 宛先を書かずにディレクトリを 1 つ渡した |
+| `mask check` | マスク済み本文 | パネル（件数・タイプ）、judge 行、`--explain` の内訳、`--json` の 1 行 | 検出してもしなくても 0 | テキストが無い、出力ゲート | — |
+| `mask audit` | マスク済み本文（`--no-output` なら出さない） | ファイルごとの件数と取りこぼしの行番号 | 点検した | 出力ゲート、`--strict` で取りこぼし | — |
+| `mask dict add` | 1 行（`added person <用語>` と件数） | 注意（設定が別ファイルを指している等） | 登録した | 書き込めない | タイプ名が不正、用語が不正 |
+| `mask dict list` | `用語<TAB>タイプ` の行 | 件数のみ | 常に | — | — |
+| `mask dict check` | 検証レポート（件数と行番号） | 飛ばした行があるときの注記 | 問題なし | ファイルが無い、飛ばした行がある | — |
+| `mask setup` | パネル（設定・辞書・proxy env・マスクの実演・judge） | 次の一手 | 書いた | 既にあり `--force` 無し、エージェントのシェルを拒否、パスフレーズ不一致 | — |
+| `mask setup --check` | doctor パネル | — | 直すところが無い | 直すところがある、設定が無い | — |
+| `mask setup --vault` | — | 作成・封入の案内、次の一手 | 作成した、または既存を維持 | パスフレーズが一致しない、エージェントのシェルを拒否 | `--check` との併用 |
+| `mask restore` | 復元済み本文（`--original` はバイト列） | 件数のみ | 復元した | vault が無い、パスフレーズが違う、施錠されている | 入力が無い |
+| `mask update` | PATH 表、または `--json` | 次の一手（やることがあるとき） | やることが無い、または `--offline` | 新しい版がある、新しい方を隠しているコピーがある、照会できない | — |
 
-裏にある規則は2つだけです:
+裏にある規則は 2 つだけです:
 
-- **stdout は結果、stderr は説明。** マスク済み本文と export 行はパイプ・
-  リダイレクトできます。件数・プロンプト・ヒントはそこに混ざりません
-- **拒否は成功ではない。** exit 1 は「読んで対処してください」、exit 2 は
-  「引数が意味を成していません」。どちらも何も書きません
+- **stdout は結果、stderr は説明。** マスク済み本文はパイプ・リダイレクトできます。
+  件数・プロンプト・ヒントはそこに混ざりません
+- **拒否は成功ではない。** exit 1 は「読んで対処してください」、exit 2 は「引数が
+  意味を成していません」。どちらも何も書きません
 
-## 検出の仕組み (モデルダウンロードなし)
+## 検出の仕組み（モデル配布なし）
 
-Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した依存なしの
-検出器に置き換わりました:
+Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した依存なしの検出器に
+置き換わりました。層は 4 つです。
 
-1. **ルール** — メール、電話番号 (ハイフン・括弧・全角)、郵便住所、口座・
-   カード番号。境界ガードを明示しているので `2019-04-01` のような日付が
-   電話番号として拾われることはありません。
-2. **ユーザー辞書** — `dictionary.tsv` (`用語<TAB>タイプ`)。最長一致優先。
-   業務で重要な名前はここに入れます。`mask dict add 山田太郎` で追記でき、
-   稼働中のゲートウェイはファイルを読み直して追加分をマージします
-   (追加のみ。削除は再起動待ち — 再起動は対応表も消すため)。
-3. **組み込みの人名検出** — 540語超の姓辞書 (`src/detect/surnames.txt`) +
-   敬称・機能語で止まる名前拡張。
-   モデルファイル不要で起動は即時です。
+1. **ルール** — メール、電話番号（ハイフン・括弧・全角）、郵便住所、口座・カード番号。
+   境界ガードを明示しているので `2019-04-01` のような日付が電話番号として拾われる
+   ことはありません。
+2. **ユーザー辞書** — `dictionary.tsv`（`用語<TAB>タイプ`）。最長一致優先で、同じ
+   スパンなら最も信頼の高い層が勝ちます。業務で重要な名前はここに入れます。
+   `mask dict add` が書き、**コマンドは開始時に一度だけ読みます** — 常駐プロセスが
+   無いので、読み直し（ライブリロード）という概念自体がありません。
+   **設定された辞書が読めないのは、空の辞書ではなくエラーです**（fail-closed:
+   黙ってマスクが減るのが最悪の結果だから）。
+3. **組み込みの人名検出** — 540 語超の姓辞書（`src/detect/surnames.txt`）+
+   敬称・機能語で止まる名前拡張。モデルのダウンロードは無く、起動は即時です。
+4. **疑惑層（保守的）** — どのルールも取らなかったスパンに `Source::Suspect` を
+   付けます。敬称の直前にある未マスクの漢字 2〜4 文字（`鈴木一郎様`）と、文章とは
+   思えないほどランダムな文字列 — 英字と数字を混ぜ、12 種類以上の文字を使う 32 文字
+   以上（鍵・トークンの形）です。
 
-トレードオフも明記します: 統計的 NER モデルの方が未知の名前への再現率は高い。
-このツールが主張する再現率はカナリアコーパス (`tests/pipeline.rs`、
-`tests/gateway.rs`、`tests/dictionary.rs`) で固定されており、取りこぼした名前は
-`dictionary.tsv` に入れるのが正解です (最高信頼の層で、同じスパンなら組み込み
-検出より優先)。`mask audit` が自分の文書の取りこぼし候補を指し、登録は `mask dict add` の
-1 コマンドで済み、稼働中のゲートウェイも対応表を失わずに受け取ります。
+過剰マスクはこのプロジェクトが選ぶ失敗の向きで、しかも可視です。レポートが件数を
+出し、`--strict` が exit 1 になり、判定 AI はまさにこの層の候補にだけ尋ねます。
 
-再現率は意図して広げます。**自分の文書**の取りこぼしは `dictionary.tsv` に、
-mask が拾うべきだった取りこぼしはカナリアコーパス (`tests/corpus/`) に
-**形だけ** — 値を伏せた前後の文 — で足します。値そのものはテストに固定しません。
-辞書 (`src/detect/surnames.txt`) の拡充とコーパスの追記は別々の小さな変更で、
-統計モデルの同梱はアンチゴールです (初回起動のモデルダウンロードは、この
-ツールが無くそうとしている依存そのもの)。
+トレードオフも明記します: 統計的 NER モデルの方が未知の名前への再現率は高い。この
+ツールが主張する再現率はカナリアコーパス（`tests/corpus/`、`tests/pipeline.rs`、
+`tests/dictionary.rs`）で固定されており、取りこぼした名前は `dictionary.tsv` に
+入れるのが正解です。`mask audit` が自分の文書の取りこぼし候補を指し、登録は
+`mask dict add` の 1 コマンドで済みます。
 
-## 画像 (`gateway.images`)
+再現率は意図して広げます。**自分の文書**の取りこぼしは `dictionary.tsv` に、mask が
+拾うべきだった取りこぼしはカナリアコーパス（`tests/corpus/`）に**形だけ** — 値を
+伏せた前後の文 — で足します。値そのものはテストに固定しません。辞書
+（`src/detect/surnames.txt`）の拡充とコーパスの追記は別々の小さな変更で、統計モデル
+の同梱はアンチゴールです（初回起動のモデルダウンロードは、このツールが無くそうと
+している依存そのもの）。
 
-画像はテキスト検出器が読めない唯一のコンテンツ経路です。両入口は同じ
-1つのポリシーを共有します。設定は `mask.toml`、報告は `/status` と応答ヘッダ
-`X-Mask-Images` (件数のみ、内容は出ません):
+## 画像
 
-| `gateway.images` | 挙動 |
-|---|---|
-| `"drop"` (既定) | 画像のピクセルは絶対に上流へ出ない。モデルが画像の存在を知れるよう、中立的な注記に差し替え |
-| `"ocr"` | 追加機能: 画像内テキストを OCR して他のテキストと同じ検出器に通す。エンティティを検出したらピクセルはやはり破棄し、**マスク済み OCR テキスト**を代わりに送る (内容は渡り、値は渡らない)。読み取れない・25MP/32MiB 超過・テキストなしはすべて破棄 |
-| `"pass"` | 無検査で通す — 明示的な、人間が mask.toml に記録する保証の放棄 |
+画像はテキスト検出器が読めない唯一のコンテンツ経路です。ポリシーは 1 つで、切り替えは
+ありません。
 
-URL 画像はゲートウェイが取得しない (SSRF 経路になるため) ので、どの設定でも破棄します。
+- **ピクセルは外に出ず、コピーされません。** マスクできない画像は届けません
+- `--features ocr` とモデルディレクトリがある場合だけ、画像内のテキストを抽出し、
+  他のテキストと同じ検出器に通します。値が入っていれば**マスク済みのテキスト**を
+  `<名前>.txt` として画像の隣に書き、ピクセルは破棄します（内容は渡り、値は渡らない）
+- 読めない、25MP / 32MiB を超える、テキストが無い画像は除外して件数で報告します。
+  通しません
+- モデルディレクトリの指定は `[mask] ocr_models`、または既定の探索順（バイナリ横の
+  `ocr-models/` → `~/.config/mask/ocr-models/`）。`mask setup --check` は
+  「モデルディレクトリがあるか」だけを報告します
+- **`pass` モードはありません。** 持てるのは「除外」か「中のテキストを出して
+  ピクセルを捨てる」かだけです
 
-### `ocr` 機能 (追加機能・opt-in)
-
-既定のビルドに OCR はありません: `cargo install mask-gateway` は `drop` / `pass`
-のみです。`--features ocr` でビルドすると、pure Rust の ONNX 推論 (tract —
-onnxruntime も Python も不要、単一バイナリの看板は維持) で PP-OCRv4
-(検出: `ch_PP-OCRv4_det`、認識: `japan_PP-OCRv4_rec`、いずれも Apache-2.0) が
-動きます。
-
-モデルは `dictionary.tsv` と同じ位置づけのデータファイルです。`det.onnx`、
-`rec.onnx`、`japan_dict.txt` を1つのディレクトリに置き、`gateway.ocr_models = "…"`
-で指定するか、既定の探索順 (バイナリ横の `ocr-models/` →
-`~/.config/mask/ocr-models/`) に置いてください。初回の取得は1回だけ
-(公式 PP-OCRv4 モデルの Apache-2.0 ミラー):
+`ocr` フィーチャは追加機能（既定のビルドには入りません）。有効にすると pure Rust の
+ONNX 推論（tract — onnxruntime も Python も不要、単一バイナリの看板は維持）で
+PP-OCRv4（検出: `ch_PP-OCRv4_det`、認識: `japan_PP-OCRv4_rec`、いずれも Apache-2.0）が
+動きます。モデルは `dictionary.tsv` と同じ位置づけのデータファイルです。
+`det.onnx`、`rec.onnx`、`japan_dict.txt` を 1 つのディレクトリに置き、`[mask] ocr_models`
+で指定するか、既定の探索順に置いてください。初回の取得は 1 回だけ:
 
 ```sh
 mkdir ocr-models
@@ -436,18 +295,73 @@ curl -sL -o ocr-models/japan_dict.txt \
   https://huggingface.co/cycloneboy/japan_PP-OCRv4_rec_infer/resolve/main/japan_dict.txt
 ```
 
-機能なしのビルドで
-`gateway.images = "ocr"` を指定すると黙って通さず起動時に拒否します。
-機能ありのビルドでモデルが見つからない・壊れている場合は `pass` ではなく
-`drop` に落ちて、起動ログと posture で知らせます。
+コストも明記します: OCR はエクスポートの経路で動き、CPU で画像 1 枚あたり数百
+ミリ秒〜数秒です。読めるテキストがない写真は保証できないので、`ocr` でも除外します。
 
-コストも明記します: OCR はリクエスト経路で動き、CPU で画像1枚あたり
-数百ミリ秒〜数秒です。また、読めるテキストがない写真は保証できないので、
-`"ocr"` でも破棄します (通しません)。
+## なぜ fail-closed なのか
 
-## セットアップ
+このツールの主張は「検出した値は、書き出された成果物に残らない」です。その主張を、
+マスクの出来不出来に依存しない構造で支えています。
 
-入り口は4つ。上の2つはツールチェーン不要です。
+1. **検出** — 設定された辞書が読めなければエラー。判定 AI の答えが読めなければ
+   `ambiguous`（＝マスク）。迷ったらマスクする側に倒します
+2. **出力ゲート** — 書き出すバイトを、書く直前に NFKC 正規化 + 語単位で読み直す。
+   実値が残っていれば書かない（エクスポートなら停止し、vault も更新しない）
+3. **vault の暗号** — argon2id（256MiB/回、MODERATE）+ XSalsa20-Poly1305。復号は
+   改竄を検出して中途半端に開かず、認証に失敗します。解錠できるのは人の端末だけで、
+   パスフレーズにフラグ・環境変数・ファイルの形はありません。10 回失敗で施錠され、
+   解除は `attempts.json` を手で消すという人間の行為だけです
+4. **アトミックで owner-only の書き込み** — 設定・辞書・マスク済みファイル・
+   復元出力は、一時ファイル + rename で書き、mode 600 を作った瞬間から適用します。
+   復元の一時名は推測できない乱数で排他作成するので、先に置かれたファイルや
+   シンボリックリンクに実値が流れることはありません
+5. **カナリアテスト** — 既知の PII がマスク済みの成果物に残らないことを検証する
+   結合テスト（`tests/pipeline.rs`、`tests/corpus/`）と、出力ゲートのテスト
+   （`tests/cli.rs`、`tests/export.rs`）
+
+**保証すること**: セッションが検出した値は、書き出された成果物に残らない。**保証
+しないこと**: 一度も検出されなかった値（未知の未知）。これは検出層の担当で、カナリア
+コーパスが回帰ゲートになります。詳しい一覧は
+[SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md) にあります。
+
+## vault を AI エージェントの手の届かないところに置く
+
+mask はエージェントに*使われる*ツールです。境界は道具ではなく、人間の席のまわりに
+引きます。エージェントがコードを書き、ビルドし、テストし、`mask check` /
+`mask audit` を自分のテキストに対して使うのは自由です。邪魔なのは、vault を書ける
+ことと、原本を解錠できることです。
+
+ランタイム（バイナリ内）が拒否するコマンドは 4 つです。環境変数（`VIBE_SESSION`、
+`CLAUDECODE`、`CODEX_SANDBOX` など）か、親プロセスの連鎖（Linux では `/proc`）が
+AI エージェントのシェルだと答えたとき、何も書かずに拒否します。
+
+| 拒否するコマンド | 理由 |
+|---|---|
+| `mask setup` | 設定を書く。チェックアウトの外に、人間の道具の設定を作る |
+| `mask setup --vault`（`--import DIR` を含む） | すべての対応表への帰り道であるパスフレーズを決め、原本をその下に封入する |
+| `mask SRC/ DST/`（エクスポート） | vault に書ける唯一のマスク経路。対応表を増やせる |
+| `mask restore` | 実値そのものを出す。人間の席は人間の端末にある |
+
+- `--allow-agent-host` が明示的な上書きです。**フラグだけ**で、1.x にあった「同じ
+  ことを環境変数で行う」形は削除されました（変数の方がスクリプトから設定しやすい
+  からです）
+- **マスク系はどこでも動きます**: `mask check`、`mask audit`、`mask dict`、クイック
+  マスク。データを読むことはできますが、vault を書けず、原本を解錠できず、マシンの
+  外へ何も出しません。辞書の書き換え（`mask dict add`）はランタイムではなく、
+  リポジトリの契約で禁じています
+- 2 層目はリポジトリ側です。`AGENTS.md` の契約と `scripts/agent-guard.sh`
+  （Vibe / Claude Code の `pre_tool` フック）が、vault コマンド・運用者の設定・
+  辞書・`.env` の読み書きをコマンド実行前に拒否します
+  （`sh scripts/agent-guard.sh --self-test` がその規則を固定しています）。
+  この層は人間が *trusted* にしたフォルダでだけ読み込まれるので、無いことは許可では
+  ありません
+- 3 つ目は配置です。本物の設定と vault は `~/.config/mask` にあり、チェックアウトの
+  外です。エージェントハーネスは既定でそこを拒否します
+
+## インストール
+
+インストール経路は 3 つ。上の 2 つはツールチェーン不要です。どの経路もサービスユニットを
+入れず、`/etc` に設定を書かず、鍵をどこにも置きません。
 
 ### Debian / Ubuntu — ファイル1つ
 
@@ -456,20 +370,20 @@ curl -fsSLO https://github.com/yf-1229/mask/releases/latest/download/mask_amd64.
 sudo apt install ./mask_amd64.deb
 ```
 
-`dpkg -i` ではなく `apt install ./…`。依存は `libc6` と CA 証明書 (rustls は
-システムのルート証明書を読む) だけなので apt が解決します。
-ARM は `mask_arm64.deb`。apt が記録するのはバージョン付きの名前
-(`mask_1.0.0_amd64.deb`) なので、`apt show mask` / `apt remove mask` はそのまま使えます。
+`dpkg -i` ではなく `apt install ./…`。依存は `libc6` と CA 証明書（rustls は
+システムのルート証明書を読む）だけなので apt が解決します。ARM は `mask_arm64.deb`。
+apt が記録するのはバージョン付きの名前（`mask_2.0.0_amd64.deb`）なので、
+`apt show mask` / `apt remove mask` はそのまま使えます。
 
-パッケージが入れるのはバイナリ、`man mask`、`/usr/share/doc/mask/` の文書だけです。
-**サービスも `/etc` の設定も入れません。** ゲートウェイの起動は人間の操作で、
-オペレータトークンは起動した端末に出るためです。設定は上流の API キーを持つので、
-エージェントが動くチェックアウトの外、`~/.config/mask/mask.toml` (mode 600) に
-置きます。
+パッケージが入れるのはバイナリ、`man mask`、`/usr/share/doc/mask/` の文書
+（README、CHANGELOG、`mask.toml.example`）だけです。**サービスも `/etc` の設定も
+入れません** — 起動するサーバが無いからです。設定は辞書の場所と（任意で）judge を
+指すので、エージェントが動くチェックアウトの外、`~/.config/mask/mask.toml`
+（mode 600）に置きます。
 
-glibc の下限は、バイナリが実際に要求するシンボルから `Depends` に入ります
-(現行ビルドなら `libc6 (>= 2.34)`)。古いディストリでは、起動できないバイナリが
-入ってしまうのではなく、apt がパッケージ自体を断ります。
+glibc の下限は、バイナリが実際に要求するシンボルから `Depends` に入ります。古い
+ディストリでは、起動できないバイナリが入ってしまうのではなく、apt がパッケージ自体を
+断ります。
 
 ### Linux / macOS — 1行
 
@@ -478,7 +392,7 @@ curl -fsSL https://mask.branchead.com/install.sh | sh
 ```
 
 このマシン用のビルドを選び、リリースの `SHA256SUMS` と照合してから `~/.local/bin`
-に入れます (root なら `/usr/local/bin`、`--prefix DIR` も可)。設定は書かず、何も
+に入れます（root なら `/usr/local/bin`、`--prefix DIR` も可）。設定は書かず、何も
 起動せず、キーも読みません。再実行がアップグレード、`--uninstall` はバイナリだけ
 消して設定と辞書は残します。
 
@@ -487,7 +401,7 @@ curl -fsSL https://mask.branchead.com/install.sh | sh
 ```sh
 curl -fsSL https://mask.branchead.com/install.sh -o install.sh && less install.sh
 sh install.sh --dry-run
-curl -fsSL https://mask.branchead.com/install.sh | sh -s -- --version 1.0.0
+curl -fsSL https://mask.branchead.com/install.sh | sh -s -- --version 2.0.0
 ```
 
 リリースの全アセットは 1 つの `SHA256SUMS` で覆われているので、手で落とした
@@ -512,50 +426,58 @@ crates.io の `mask` は別プロジェクトなのでパッケージ名は `mas
 
 ### 最初の設定 — `mask setup`
 
-設定ファイルは上流キーを持つので、mask が勝手に書かない唯一のファイルです。
-その周辺を1コマンドにまとめたのが `mask setup` で、人間のターミナルから実行します:
+`mask setup` は人間のターミナルから一度だけ実行します。書くのは設定ファイルと辞書
+だけで、秘密は書きません（預かる鍵が無いからです）。
 
 ```sh
-mask setup                 # 上流 URL とキー (エコーなし) を聞いて設定 (600) と辞書を作る
-mask setup --check         # 何が足りないかを値なしで点検 (doctor)
-mask setup --print-env     # harness 用の export 行 (パイプ可能)
+mask setup          # 設定 (mode 600) と辞書を作る。既存のファイルは触らない
+mask setup --check  # 何ができて何ができないかを、値を出さずに点検する (doctor)
+mask setup --vault  # vault を作る (--import DIR で元データも封入)
 ```
 
-- **無いものだけ**書きます。既存の設定も辞書も触らないので、何度実行しても安全です。
-  `--force` は設定を作り直しますが、既存の上流キーと `gateway.token` は引き継ぎます
-  — 作り直しで手元の秘密を失うことはありません
-- 上流の2値は**端末で聞きます**。base URL は既定値を出して Enter で確定、キーは
-  **エコーを切って** `/dev/tty` から読みます — stdin ではないので、パイプ・引数
-  リスト・`ps`・シェル履歴・ログのどこにも乗りません。エコーを切れない環境では
-  読み取り自体を拒否します (エコーされたキーは残るから)。端末が無い場合 (パイプ、
-  CI、Windows) はキー空欄の雛形を書き、追加の方法を表示します (`--no-prompt` は
-  その明示形)
-- `gateway.token` は 32 バイトの CSPRNG から base64 で生成し、一度だけ表示します。
-  クライアントには上流キーの代わりにこれを配ります
-- ファイルは mode 600 でアトミックに作ります。一時ファイルも作られた瞬間から 600
-  なので、キーが読める状態のファイルに載ることはありません。`mask.toml.example` を
-  手でコピーして `chmod` する手順の置き換えです。`mask setup --check` は
-  set/unset・スキーム・件数だけを報告し、値は出しません (`/status` と同じ原則)
-- 最後に**約束ではなく実演**を出します。ゲートウェイと同じ検出器を固定のサンプルに
-  通し、マスク結果を表示します
-  (`masking works — 「山田太郎さんに …」→「⟦人名1⟧さんに ⟦電話1⟧ …」`)。ネットワーク
-  も上流キーも稼働中のゲートウェイも使いません。`mask setup --check` も同じ実演を
-  行い、サンプルが素通りしたら失敗として報告します
-- 上流プロキシは環境変数のままです。`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
-  `NO_PROXY` が **set か unset か** だけを表示します (URL は資格情報を含みうるので
-  出しません)。reqwest が上流呼び出しで読むためで、`mask.toml` に proxy キーは
-  作りません
-- `mask serve` と同じく、AI エージェントのシェルからは拒否します
-  (`--allow-agent-host` が明示的な解除)。上流キーの入ったファイルを作る経路だからです
+- **無いものだけ**書きます。既存の設定は `--force` を明示しない限り触らず
+  （`already exists — nothing written`、exit 1）、辞書は `--force` でも上書きしません
+  （そこには運用者の用語が入っているからです）。何度実行しても安全です
+- 設定は mode 600 でアトミックに作り、一時ファイルも作られた瞬間から 600 です。
+  `mask.toml.example` を手でコピーして `chmod` する手順の置き換えです
+- 最後に**約束ではなく実演**を出します。同じ検出器を固定のサンプルに通し、結果を
+  表示します:
 
-ゲートウェイの起動も、harness 設定の書き換えも行いません。
+  ```
+  ● config          /home/you/.config/mask/mask.toml  (mode 600)
+  ● dictionary      /home/you/.config/mask/dictionary.tsv  (created, 0 terms)
+    proxy env       none set (outbound calls go direct)
+  ● masking         works — 「山田太郎さんに 090-1234-5678 で連絡する」→「⟦人名162⟧さんに ⟦電話199⟧ で連絡する」  (2 replacements, local)
+  ● judge           not configured — ambiguous candidates are masked and reported
+  ```
+
+  ネットワークも鍵も使いません。サンプルが素通りしたら失敗として報告します
+- `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` は **set か unset か**だけを
+  表示します（URL は資格情報を含みうるので出しません）
+- `--vault` も同じく、AI エージェントのシェルからは拒否します
+  （`--allow-agent-host` が明示的な上書き）
+- `mask setup --check` は何も書きません。設定・辞書・マスクの実演・判定 AI・画像・
+  proxy env・`MASK_*` の上書きの有無を 1 行ずつ出し、直すところが無ければ
+  `nothing to fix — every command reads this file` で exit 0、あれば exit 1 です:
+
+  ```
+  mask setup --check — /home/you/.config/mask/mask.toml
+  ● file          mode 600 — owner only
+  ● dictionary    not configured — rules and the built-in name detector only
+  ● masking       works — sample → 「⟦人名162⟧さんに ⟦電話199⟧ で連絡する」  (2 entities, no network)
+  ● judge         not configured — ambiguous candidates are masked and reported
+  ● images        no model directory — images are excluded, pixels are never copied
+  ● proxy env     none set (outbound calls go direct)
+  ● env           no MASK_* override in this shell
+  ● nothing to fix — every command reads this file
+  ```
 
 ### 更新
 
 `cargo install mask-gateway` は既にあるバイナリを置き換えません
-(`already installed` と言って古いものを残します)。さらに、`PATH` の先頭にある
-コピー (`cargo install --path . --root` が入れた `~/.local/bin`、`.deb` が入れた
-`/usr/local/bin`) は、新しいのを入れたあとも勝ち続けます。どちらも「バージョンが
+（`already installed` と言って古いものを残します）。さらに、`PATH` の先頭にある
+コピー（`cargo install --path . --root` が入れた `~/.local/bin`、`.deb` が入れた
+`/usr/local/bin`）は、新しいのを入れたあとも勝ち続けます。どちらも「バージョンが
 変わらない」という同じ症状になります。
 
 ```sh
@@ -564,10 +486,11 @@ mask update --json  # {"installed", "latest", "up_to_date", …} をスクリプ
 ```
 
 `mask update` は `PATH` 上の `mask` を全部並べ、それぞれの `--version` を表示し、
-crates.io に最新版を問い合わせます。やることがあるとき (影を作っているコピー、
-または新しいリリース) は exit 1、無ければ 0。失敗時はフェイルクローズドで、
-到達できなければ「照会できず」と出し、「最新です」とは絶対に言いません。
-`--offline` は問い合わせを省き `PATH` の解決だけを行います。
+crates.io に最新版を問い合わせます。やることがあるとき（新しい方を隠しているコピー、
+または新しいリリース）は exit 1、無ければ 0。失敗時はフェイルクローズドで、到達
+できなければ `could not be queried: …` と出し、「最新です」とは絶対に言いません。
+`--offline` は問い合わせを省き `PATH` の解決だけを行います（0）。`MASK_UPDATE_URL` は
+照会先をミラーやテスト用サーバーに向けるもので、返るのはバージョン番号だけです。
 
 入れた経路に合わせて更新します:
 
@@ -585,8 +508,8 @@ which -a mask     # PATH が試す順に全部
 mask --version    # 裸の名前が解決する先
 ```
 
-古いコピーが先頭に出るなら削除するか (`rm ~/.local/bin/mask`)、新しい方を勝たせて
-ください。`mask update` はこの状態を「a stale copy wins」と名指しします。
+古いコピーが先頭に出るなら削除するか（`rm ~/.local/bin/mask`）、新しい方を勝たせて
+ください。`mask update` はこの状態を `a stale copy wins` と名指しします。
 
 ### ソースから
 
@@ -594,164 +517,166 @@ mask --version    # 裸の名前が解決する先
 git clone https://github.com/yf-1229/mask.git && cd mask
 cargo build --release              # target/release/mask(.exe)
 ./target/release/mask setup        # ~/.config/mask/mask.toml を mode 600 で作成
-$EDITOR ~/.config/mask/mask.toml   # upstream.api_key を貼る
-./target/release/mask serve        # 自分のターミナルで
+$EDITOR ~/.config/mask/mask.toml   # 辞書の場所、必要なら [judge] を書く
+./target/release/mask check "山田太郎さんに 090-1234-5678 で連絡する"
 ```
 
-設定をチェックアウトの外に置くのは、そこがエージェントの動く場所だからです。
-`mask setup` は `cp mask.toml.example …` + `chmod 600` + 辞書の作成を1コマンドに
-したもので、キーの一覧は `mask.toml.example` が正です (手書きの設定も同じように
-読まれます)。
+書くのは辞書のパス（`mask setup` が絶対パスで入れてくれます）と、任意で `[judge]`
+だけです。起動する手順はありません — 設定を保存した時点で、すべてのコマンドがその
+ファイルを読みます。設定をチェックアウトの外に置くのは、そこがエージェントの動く
+場所だからです。キーの一覧は `mask.toml.example` が正です（手書きの設定も同じように
+読まれます）。
 
 必要なのは [Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。TLS は rustls、
-暗号は pure Rust、release プロファイルは LTO + strip 済み (約7MB)。
+暗号は pure Rust、release プロファイルは LTO + strip 済みです。
 
-ビルドしても `mask` は `PATH` に入りません — バイナリは `target/` に残ります。
-この README に出てくる `mask …` をそのまま使いたい場合は一度だけ:
+ビルドしても `mask` は `PATH` に入りません — バイナリは `target/` に残ります。この
+README に出てくる `mask …` をそのまま使いたい場合は一度だけ:
 
 ```sh
 cargo install --path . --root "$HOME/.local"   # -> ~/.local/bin/mask
 mask --version
 ```
 
-多くのディストリビューションでは `~/.local/bin` が `PATH` に入っています。
-それでも `mask: コマンドが見つかりません` と出る場合は `./target/release/mask`
-を使うか、シェルの設定にディレクトリを追加してください。
+多くのディストリビューションでは `~/.local/bin` が `PATH` に入っています。それでも
+`mask: コマンドが見つかりません` と出る場合は `./target/release/mask` を使うか、
+シェルの設定にディレクトリを追加してください。
 
-### クライアント側の設定 (一度だけ)
+## 1.x からの移行
 
-| クライアント | 設定 |
-|---|---|
-| OpenAI 互換ハーネス | base URL `http://127.0.0.1:8080/v1`、API key = `gateway.token` (未設定なら任意のダミー) |
-| Claude Code (Anthropic互換) | `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`、`ANTHROPIC_API_KEY=gateway.token` |
-| シェル | `mask ファイル` / `mask "…"` (クイックマスク) / `mask check` / `mask audit` / `mask chat` / `mask status` / `mask session` / `mask dict` / `mask setup` / `mask update` / `mask serve` |
+変わらないもの、名前で拒否されるもの、消えたものを順に書きます。
 
-## 最初のつまずきどころ (実際に起きること)
+**変わらないもの** — vault の形式、`dictionary.tsv` の形式、カナリアコーパス。既存の
+vault と辞書はそのまま動きます。移行作業はありません。
+
+**名前で拒否されるもの** — 1.x の設定ファイルにある `[server]`、`[upstream]`、
+`[gateway]` は、黙って無視されず**名前で拒否**されます（古い姿勢が現在の姿勢に
+見えないようにするため）。`[session]` の `scope = "request"` も同じです（1 つの CLI
+プロセスは 1 つのコマンドで、テーブルを戻すリクエスト境界がありません）。
+`mask.toml` から `[gateway]` の `ocr_models` を使っていた場合は `[mask] ocr_models` に
+移してください。環境変数は `MASK_SERVER_*`、`MASK_UPSTREAM_*`、`MASK_GATEWAY_*`
+など、中継・管理チャネル・状態公開・出口側のゲート・封筒・ガード解除に対応していた
+ものがすべて削除されました。残っているのは下の「設定」に挙げた変数だけです。
+
+**中継が要るなら、1.x に留まってください。** 接続先を差し替えられないハーネス、
+1 台のホストでトラフィックを中継しなければならないプロセスがあるなら、この版は
+その用途を持ちません。互換フラグも用意する予定もありません。中継は別の脅威モデルで、
+この版の機能ではないからです。1.x は保守されません — 1.1.x を使って、その版の文書を
+読んでください。
+
+## 最初の実行でつまずくところ
 
 どれも「壊れた」のではなく理由が返ります。メッセージと対処の対応表です。
 
 | 症状 | 理由 | 対処 |
 |---|---|---|
-| `mask: コマンドが見つかりません` | ビルドしたが `PATH` に入れていない | `cargo install --path . --root "$HOME/.local"` |
-| `mask status` → `gateway … unreachable` | ゲートウェイが起動していない | `mask serve` を実行 (自分のターミナルで) |
-| `mask serve` → `refusing to start the gateway: this shell belongs to an AI agent` | AI エージェントのシェル内 (`VIBE_SESSION` / `CLAUDECODE` 等) — 上の節のガード | 通常のターミナルから起動する。意思があるなら `--allow-agent-host` |
-| `admin channel closed — no operator terminal` | `mask serve` に tty が無く、オペレータトークンが発行されていない (`/admin/*` は拒否) | 対話ターミナルから `mask serve`、または `gateway.admin_require_human = false` |
-| `mask chat` / `mask status` → `error: gateway at http://127.0.0.1:8080 unreachable (…)` | そのアドレスで誰も待っていない。起動していないか、`server.port` が違う | `mask serve` で起動する。別ポートなら `mask status --url http://127.0.0.1:<port>` で合わせる |
-| `error: gateway returned 401: gateway token required (send it as the API key)` | ゲートウェイは `gateway.token` を持っているが、クライアントが別の値を送った | ゲートウェイと同じ値を送る (`mask.toml` の `gateway.token`) |
-| `error: no prompt given` / `error: no text given (pass it as an argument or pipe via stdin)` | 引数も標準入力も空。端末からは標準入力を読まないので、引数なしだとこの形で返る | 引用符で囲んで引数に渡す: `mask chat "…"`、`mask check "…"` |
-| `error: unknown type "…"; expected one of person, org, …` | `mask dict add --type` に実体種別でない名前を渡した | `person` / `org` / `location` / `address` / `phone` / `email` / `account` / `card` のいずれか |
-| `error: dictionary … not found (nothing registered yet)` | `mask dict list` / `check` の対象ファイルがまだ存在しない | 最初の 1 語を `mask dict add "…"` で登録する、または `--file <path>` で場所を指定する |
-| `download failed: https://…` / `cannot fetch … — refusing to install an unverified binary` | リリースのアセットが届かない。リリースホストへの通信、間に入るプロキシ、そのタグにアセットが無い、のいずれか | `https` で再実行する。ダウンローダーを使わないなら `cargo install mask-gateway` か `.deb` |
-| `checksum mismatch for mask-… — expected …, got …; nothing was installed` | 届いたものがリリースの `SHA256SUMS` と違う。途中で切れた通信、または別のものを返すミラー | もう一度ダウンロードする。`--no-verify` で通さない — 繰り返すなら `.deb` かソースビルド |
-| `neither curl nor wget is installed` / `no SHA-256 tool (sha256sum, shasum or openssl) — pass --no-verify to skip the check` | ダウンローダーもハッシュ工具も入っていない最小構成のイメージ | 導入する (`apt install curl coreutils`)、または Debian/Ubuntu なら `.deb` |
-| `no prebuilt binary for Linux/riscv64 — build from source: cargo install --path . (or use the .deb)` | リリースは x86_64 と aarch64 のみ | `cargo install mask-gateway`、またはチェックアウト元でソースビルド |
-| `… is not writable — use --prefix DIR you own, or sudo for --system` | 入れようとした前綴ディレクトリが他ユーザーのもの | `sh install.sh --prefix "$HOME/.local"`、または `sudo sh install.sh --system` |
-| 入れたのに `mask --version` が変わらない / cargo が `already installed` と言う | cargo は既存バイナリを置き換えず、`PATH` の先頭にある古いコピーが新しい方を隠す | `mask update` (全部のコピーを表示) のあと `cargo install mask-gateway --force`。それが指した古いファイルを消すのでも可 |
-| `error: could not be queried: crates.io unreachable` | `mask update` が crates.io に届かない (経路なし、応答しないプロキシ) | 再試行する。`PATH` の診断だけなら `mask update --offline` |
-| `mask setup` → `refusing to write the config: this shell belongs to an AI agent` | `mask serve` と同じガード。setup は上流キーの入ったファイルを作る | 通常のターミナルで実行する。意図的なら `--allow-agent-host` |
-| `mask notes.md` → `notes_masked.md already exists` | クイックマスクは自分の出力を上書きせず、元ファイルも触らない | `mask notes.md --force` で置換、または `mask notes.md --stdout` で表示 |
-| `check` という名前のファイルを渡したのにサブコマンドが動く | サブコマンド名と同名の第1引数はサブコマンドが優先 | パスで指定する: `mask ./check` |
+| `mask: コマンドが見つかりません` | ビルドしたが `PATH` に入れていない | `cargo install --path . --root "$HOME/.local"`、または `./target/release/mask` |
+| 1.x のサブコマンド名を打った → ``error: `mask <名前>` was removed in 2.0 — <理由>`` と ``hint: `mask --help` lists what is left``、終了コード 2 | その名前はもう存在しない。2.0 は何も中継せず、動いているプロセスも無い | 残っているコマンドに置き換える（`mask '…'` で文字列、`mask SRC/ DST/` で作業コピー） |
+| 設定が名前で拒否された → `[server] was removed in 2.0: …` / `[upstream] was removed in 2.0: …` / `[gateway] was removed in 2.0: …` | 1.x の設定をそのまま読ませた。古い姿勢が現在の姿勢に見えないようにするための拒否 | その節を消す。`ocr_models` は `[mask]` に移す。`scope = "request"` も消す |
+| 辞書が無い・読めない → `error: cannot load dictionary <path>: …` | `[mask] dictionary` が指すファイルが無い、または読めない。2.0 は空の辞書に落ちず、エラーにする | パスを直す。最初の 1 語を `mask dict add "…"` で登録する。組み込みの検出だけに戻すなら `[mask] dictionary` を消す |
+| 判定 AI の endpoint が拒否された → `judge.endpoint "http://…" is not on this machine (<host>) …` | 候補は実値を運ぶので、マシンの外の endpoint は設定読み込みの時点で拒否される | loopback（`127.0.0.1`、`::1`、`localhost`）にする。それが本当に自分のマシンのアドレスなら `allow_remote = true` を人間が記録する |
+| 判定 AI が理由もなく遅い／答えない → `ambiguous` 扱いでマスクされ、`(masked fail-closed: n)` が増える | タイムアウト・異常終了・解釈できない答えは `ambiguous`。マスクする側に倒す | `timeout_seconds` を伸ばす。安全側なので放置しても構わない |
+| 端末が無いので何も聞かれない | 仕様です。パイプ・CI・リダイレクトでは確認をせず、候補をマスクする | 端末から実行する。意思を持って非対話にするなら `-y` を明示する |
+| `[output gate] refusing to write` と、行番号 + `sha256:<prefix>` | マスクをすり抜けた実値が出力に残った。または、これから作るファイル名に実値が入っている。書かずに exit 1（エクスポートは停止し、vault も更新しない） | その値を `mask dict add` で登録し、コマンドをやり直す。何も書かれていないので、消すものは無い |
+| `mask notes.md` → `<path> already exists (the original file is never modified)` | クイックマスクは自分の出力を上書きせず、元ファイルも触らない | `--force` で置換、または `--stdout` で表示 |
+| ``note: no such file `…` — masked it as text`` | 1 引数が実在せず、文字列として扱われた。パスの形をしているときだけ注記する | パスを直す。意図して文字列なら `mask --text '…'` |
+| `check` という名前のファイルを渡したのにサブコマンドが動く | サブコマンド名と同名の第 1 引数は常にサブコマンド | パスで指定する: `mask ./check` |
+| `mask setup` → `refusing to write the config: this shell belongs to an AI agent (…)` | エージェントのシェルから設定を書こうとした。vault 側のコマンドも同じく拒否する | 自分のターミナルで実行する。意図的なら `--allow-agent-host` |
+| `mask update` → `could not be queried: crates.io unreachable` | crates.io に届かない（経路なし、応答しないプロキシ） | 再試行する。`PATH` の診断だけなら `mask update --offline` |
 
-## 設定 (mask.toml)
+## 設定
 
-このファイルは `mask setup` が (設定ディレクトリに mode 600 で) 書きます。
-何ができて何ができないかは `mask setup --check` が値を出さずに報告します。
-以下は書き出される形と、持ちうるキーの一覧です。
+`mask.toml` は `mask setup` が（設定ディレクトリに mode 600 で）書きます。何ができて
+何ができないかは `mask setup --check` が値を出さずに報告します。以下は持ちうるキーの
+一覧で、`mask.toml.example` が正です。
 
 ```toml
-[server]
-host = "127.0.0.1"
-port = 8080
-
-[upstream]
-base_url = "https://api.openai.com/v1"
-api_key = "sk-..."          # 環境変数 MASK_UPSTREAM_API_KEY でも可
-
 [mask]
-use_ner = true              # 組み込みの人名検出 (モデルダウンロードなし)
-dictionary = "dictionary.tsv" # 追加辞書 (TSV: 用語<TAB>タイプ)
-                             # 追加は稼働中にマージ、削除は再起動で反映
+use_ner = true                   # 組み込みの人名検出 (辞書ベース、モデル取得なし)
+# dictionary = "dictionary.tsv"   # TSV: <用語>\t<タイプ>。無ければ規則と組み込み検出だけ
+# ocr_models = "/path/to/ocr-models"  # --features ocr のビルドだけ。未指定なら画像は
+                                      # エクスポートから除外され、ピクセルはコピーされない
 
 [session]
-scope = "global"            # "global": 会話を通じて疑似名を安定させる
-                            # "request": リクエストごとに新しいテーブル
-capacity = 256              # 1セッションが割り当てられる実体数。超過した
-                            # リクエストだけが mask_session_full (400) で失敗する
+capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそのコマンドは失敗する
+                   # (id を再利用することはない)
 
-[gateway]
-token = ""                   # クライアントに配るトークン (空なら認証なし=localhost限定)
-                            # Bearer (OpenAI式) と x-api-key (Anthropic式) の両方で受付
-passthrough_allowlist = ["/v1/models"]  # この他に通すパス。他はすべて 403
-leak_gate = "block"          # "block": 実値残存で送信拒否 / "warn": ログのみ
-handoff_ttl_seconds = 3600   # 封筒の有効期限 (秒)。期限後は復号不可能
-handoff_max_attempts = 3     # パスフレーズ誤り回数。超えたらその封筒は恒久ロック
-handoff_kdf_opslimit = 3     # argon2id の反復回数 (余力のあるホストでは上げる方向で)
-handoff_kdf_memlimit = 268435456  # argon2id のメモリ (バイト、256MiB)
-admin_allow_remote = false   # export/import は localhost からのみ (true で解除)
-admin_require_human = true   # export/import は起動端末に出たトークンも必須
-agent_host_guard = true      # AI エージェントのシェルからの `mask serve` を拒否
-status_public = false        # /status インジケータの公開 (数字のみ)
-                             # false なら /status は他の入口と同じく gateway.token 必須
-# images = "drop"             # 画像ポリシー。"drop"(既定) / "ocr"(要 ocr 機能+モデル) /
-                             # "pass"(無検査通過=明示的な保証の放棄)。上の「画像」節参照
-# ocr_models = "..."          # OCR モデルのディレクトリ (未指定: バイナリ横の ocr-models/
-                             # → ~/.config/mask/ocr-models/)
+[judge]
+# ルールで決まらない候補だけを尋ねるローカルの判定 AI。任意。
+# endpoint と command はどちらか一方だけ。
+# endpoint = "http://127.0.0.1:11434/v1"   # このマシン上の OpenAI 互換サーバー
+# model = "qwen2.5:7b"                     # そのサーバーのモデル名
+# command = ["my-local-judge", "--one-shot"]  # 任意のローカル CLI (候補は stdin、
+                                              # 判定 1 語は stdout)
+# timeout_seconds = 10     # 候補ごと。タイムアウトは ambiguous なのでマスクする
+# context_chars = 64       # 候補の前後何文字を渡すか
+# allow_remote = false     # 本当に自分のマシンのアドレスのときだけ true
 ```
 
-環境変数がファイルを上書きします: `MASK_SERVER_HOST` / `MASK_SERVER_PORT` /
-`MASK_UPSTREAM_BASE_URL` / `MASK_UPSTREAM_API_KEY` / `MASK_GATEWAY_TOKEN` /
-`MASK_LEAK_GATE` / `MASK_HANDOFF_TTL_SECONDS` / `MASK_HANDOFF_MAX_ATTEMPTS` /
-`MASK_HANDOFF_KDF_OPSLIMIT` / `MASK_HANDOFF_KDF_MEMLIMIT` /
-`MASK_ADMIN_ALLOW_REMOTE` / `MASK_ADMIN_REQUIRE_HUMAN` / `MASK_AGENT_HOST_GUARD` /
-`MASK_ALLOW_AGENT_HOST` / `MASK_STATUS_PUBLIC`
-
-`mask update` は既定で crates.io に問い合わせます。`MASK_UPDATE_URL` はその宛先を
-ミラー (またはテスト用サーバー) に向けるもので、返るのはバージョン番号だけです。
-
-設定ファイルの探索順: `--config <path>` → `$MASK_CONFIG` →
-`$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml`) → `./mask.toml`。
-実体は設定ディレクトリ (mode 600) に置くのが推奨です。チェックアウトの外なので、
-このリポジトリで作業するコーディングエージェントが `read_file` 一発で
-上流キーに届くことはありません。
-
-辞書タイプ: `person` / `org` / `location` / `address` / `phone` / `email` / `account`
+- 解決順（最初に見つかったもの）: `--config <path>` → `$MASK_CONFIG` →
+  `$XDG_CONFIG_HOME/mask/mask.toml`（`~/.config/mask/mask.toml`）→ `./mask.toml`。
+  設定ディレクトリが優先なのは、チェックアウトがエージェントの動く場所だからです
+- 有効な環境変数: `MASK_CONFIG`（読むファイルを選ぶ）。以下はファイルの値を
+  上書きします — `MASK_USE_NER`、`MASK_DICTIONARY`、`MASK_SESSION_CAPACITY`、
+  `MASK_OCR_MODELS`、`MASK_JUDGE_ENDPOINT`、`MASK_JUDGE_MODEL`、
+  `MASK_JUDGE_COMMAND`、`MASK_JUDGE_TIMEOUT_SECONDS`、`MASK_JUDGE_CONTEXT_CHARS`、
+  `MASK_JUDGE_ALLOW_REMOTE`、`MASK_UPDATE_URL`（`mask update` の照会先）
+- 1.x のファイルにある `[server]`、`[upstream]`、`[gateway]` は名前で拒否されます。
+  `[gateway]` の `ocr_models` は `[mask] ocr_models` に移しました
+- 辞書のタイプ: `person` / `org` / `location` / `address` / `phone` / `email` /
+  `account` / `card`。`secret` も受け付けます（鍵の形をした文字列が使うタイプです）
+- `[judge]` で endpoint と command の両方を書くと拒否されます。`model` だけ書いて
+  `endpoint` が無い場合も拒否されます。迷ったら「片方だけ、loopback だけ」です
 
 ## 現在の制限
 
-- Anthropic互換入口はテキスト・ツール系ブロックを翻訳。thinking 等の未対応
-  ブロックは破棄します (デフォルト拒否)。画像は `gateway.images` のポリシー
-  (既定 `drop`、追加機能の `ocr`、明示的な `pass`) に従います。上の「画像」節参照。
-- allowlist に追加したパスはマスクされずそのまま通る (リークゲートは効く)。
-  PII を含みうるスキーマ (embeddings 等) を足す場合は注意。
-- base URL を変更できないクラウドサービス (ChatGPT web 等) は対象外。
-- 組み込みの人名検出は統計モデルではなく辞書ベースです。珍しい名前・
-  表記は `dictionary.tsv` への登録が必要です (`mask dict add`)。追加は
-  稼働中にマージされますが、削除・撤回は再起動まで反映されません
-  (リロードで再現率を下げられないようにするための規則です)。`mask audit` の
-  取りこぼしヒントは敬称前の漢字2〜4文字だけで、かな表記や5文字以上の名前は
-  指しません。
+- 組み込みの人名検出は統計モデルではなく辞書ベースです。珍しい名前・かな表記・
+  5 文字以上の名前は `dictionary.tsv` への登録が必要です（`mask dict add`、
+  `mask audit` が候補を行番号で指します）
+- **中継はしません。** 実値をモデルに渡さないために mask がするのは、マスク済みの
+  成果物を作ることと、帰り道を vault に置くことです。モデルへの送信は、あなたが
+  いつものクライアントで行います。中継そのものが要るなら 1.x を使ってください
+- 画像は `ocr` フィーチャとモデルファイルが要ります。無いビルドでは画像は
+  エクスポートから除外され、ピクセルはコピーされません
+- 判定 AI にはローカルのモデルかローカルのコマンドが要ります。クラウドの API は
+  既定で拒否されます（`allow_remote = true` は「候補を外に出す」と人間が記録する
+  例外です）
+- 復元は人の端末での操作です。パスフレーズをスクリプトから渡す形はありません
+  （渡せるならエージェントからも渡せるからです）
+- 接続先を差し替えられないサービス（ChatGPT の Web UI など）は対象外です。mask が
+  作るのは成果物なので、その成果物を貼り付ける先が自由に選べる必要があります
 
 ## テスト
 
 ```sh
-cargo test          # 273 テスト (実モデルOCRテストは #[ignore] — `--features ocr` + モデル置き場 + `cargo test --release … -- --ignored` で実行)
+cargo test                                # 245 テスト
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-検出ルール・辞書・復元層、組み込み人名検出、OpenAI/Anthropic 両入口
-(実ループバックのモック上流に対して)、リークゲート、デフォルト拒否ルーティング、
-インジケータ、暗号化ハンドオフ (暗号・期限・ロック・使い捨て・管理フロー)、
-TOML/環境変数設定、CLI を網羅。上流に実値が出ないことを証明する
-カナリアスイートを含みます。コーパスはデータ (`tests/corpus/canary.txt`) なので
-Rust を書かずにケースを追加でき、`tests/corpus.rs` が期待値の綴りと本文の一致を
-検証します。CI は Linux・macOS・Windows で実行します。
+245 の内訳は lib 74、`audit` 8、`cli` 34、`config` 12、`config_env` 5、`corpus` 5、
+`design_tokens` 1、`detect_context` 4、`dictionary` 14、`export` 13、`guard` 5、
+`guard_plugin` 13、`image_gate` 6、`pipeline` 42、`vault_cli` 9 です。実モデルを使う
+OCR のテストは `#[ignore]` 付きで、`--features ocr` とモデル置き場があるときだけ
+`cargo test --features ocr -- --ignored` で走ります。
 
-## 公式ウェブサイト
+いま検証しているのは、検出ルール・辞書の優先順位・組み込み人名検出・疑惑層、
+出力ゲート（マスクをすり抜けた値を書かないこと）、クイックマスクの stdout と
+ファイルの契約、エクスポートの除外・シンボリックリンクの拒否・vault との id の
+整合、vault の往復と施錠、判定 AI と確認プロンプト、TOML と環境変数の設定、
+CLI の終了コードです。カナリアコーパス（`tests/corpus/`）はデータなので、Rust を
+書かずにケースを足せます。
 
-`site/index.html` — 静的・単一ファイルの1ページ。mask が何をするのか、
-3つの設定手順、そして「できないこと」まで書いてあります。JavaScript なし、
-CDN なし、外部フォントなし (`site/_headers` の `default-src 'none'` で強制)。
+CI は Linux・macOS・Windows で clippy と `cargo test` を回し、加えて fmt のチェック、
+`scripts/agent-guard.sh --self-test`、Cargo.toml と CHANGELOG の版の一致、`.deb` と
+`install.sh` の検証を行います。
+
+## ウェブサイト
+
+`site/index.html` — 静的・単一ファイルの 1 ページ。mask が何をするのか、CLI の使い方、
+そして「できないこと」まで書いてあります（インストール手順の案内ではありません）。
+JavaScript なし、CDN なし、外部フォントなし（`site/_headers` の `default-src 'none'`
+で強制）。
 
 OGP カード (`site/og.png`) は `docs/og-card.html` から生成します:
 
@@ -780,7 +705,8 @@ npx wrangler deploy
 
 ## セキュリティ
 
-脅威モデルと脆弱性の報告方法は [SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md) を参照してください。
+脅威モデル（保証すること・保証しないこと）と脆弱性の報告方法は
+[SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md) を参照してください。
 セキュリティ報告は公開 issue に書かないでください。
 
 ## ライセンス

@@ -96,9 +96,10 @@ pub fn scan(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
 
 /// Entities for the suspicions a masking entrance is about to mask.
 ///
-/// `Source::Rule` because that is what this is — a deterministic rule, not a
-/// model — and these spans never overlap a detected entity, so its priority
-/// only matters if two rules claim the same run.
+/// `Source::Suspect` because these are guesses, not findings: the local judge
+/// gets to disagree, and a human gets to decide. These spans never overlap a
+/// detected entity, so the low rank only decides between two conservative
+/// claims.
 pub fn entities(text: &str, suspicions: &[Suspicion]) -> Vec<Entity> {
     suspicions
         .iter()
@@ -109,7 +110,7 @@ pub fn entities(text: &str, suspicions: &[Suspicion]) -> Vec<Entity> {
                 suspicion.end,
                 &text[suspicion.start..suspicion.end],
                 BAND_EXACT,
-                Source::Rule,
+                Source::Suspect,
             )
         })
         .collect()

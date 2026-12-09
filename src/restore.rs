@@ -17,9 +17,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 // One redaction surface for the whole process: the same sha256 prefix shape the
-// outbound leak gate uses, so a log line and a block response identify a value
-// the same way.
-use crate::gateway::leakguard::hash_prefix;
+// output gate uses, so a warning line and a gate report identify a value the
+// same way.
+use crate::gate::hash_prefix;
 use crate::normalize::normalize_key;
 use crate::replace::{PseudonymMap, TOKEN_CLOSE, TOKEN_OPEN, TOKEN_OPEN_STR};
 use crate::types::EntityType;
@@ -315,50 +315,13 @@ pub fn audit_output(text_before: &str, text_after: &str, pseudonyms: &PseudonymM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-
-    /// A tracing writer that keeps what a formatter emitted, so a test can
-    /// assert on the bytes a log sink would have received.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Log `warnings` exactly the way both restore sinks do (`restore: {w}`)
-    /// and return everything the subscriber wrote.
-    fn capture(warnings: &[String]) -> String {
-        let buffer = Captured::default();
-        let writer = {
-            let buffer = buffer.clone();
-            move || buffer.clone()
-        };
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(writer)
-            .with_ansi(false)
-            .without_time()
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            for warning in warnings {
-                tracing::warn!("restore: {warning}");
-            }
-        });
-        let logged = buffer.0.lock().unwrap().clone();
-        String::from_utf8(logged).expect("utf-8 log output")
-    }
 
     /// The anomaly has to stay visible after redaction: token, kind, delta and
-    /// hash prefix identify it, the value itself never reaches the log.
+    /// hash prefix identify it, and the value itself is never in the warning —
+    /// the CLI prints these warnings to stderr verbatim, so the string is the
+    /// whole report.
     #[test]
-    fn a_re_mentioning_answer_is_logged_without_the_raw_value() {
+    fn a_re_mentioning_answer_is_reported_without_the_raw_value() {
         let mut map = PseudonymMap::new();
         let rec = map.assign(EntityType::Person, "山田太郎").unwrap();
         let warnings = audit_output(
@@ -372,23 +335,23 @@ mod tests {
             .collect();
         assert_eq!(anomaly.len(), 1, "{warnings:?}");
 
-        let logged = capture(&warnings);
+        let report = format!("restore: {}", anomaly[0]);
         assert!(
-            !logged.contains("山田太郎"),
-            "the raw value reached the log: {logged}"
+            !report.contains("山田太郎"),
+            "the raw value reached the report: {report}"
         );
-        assert!(logged.contains(&rec.token), "{logged}");
-        assert!(logged.contains("person"), "{logged}");
+        assert!(report.contains(&rec.token), "{report}");
+        assert!(report.contains("person"), "{report}");
         assert!(
-            logged.contains(&hash_prefix("山田太郎".as_bytes())),
-            "{logged}"
+            report.contains(&hash_prefix("山田太郎".as_bytes())),
+            "{report}"
         );
     }
 
     /// A bracket-bounded residue that is not a well-formed token is model text:
-    /// it could be the raw value, so only its shape is logged.
+    /// it could be the raw value, so only its shape is reported.
     #[test]
-    fn a_non_token_residue_logs_a_hash_instead_of_the_text() {
+    fn a_non_token_residue_reports_a_hash_instead_of_the_text() {
         let mut map = PseudonymMap::new();
         map.assign(EntityType::Person, "山田太郎").unwrap();
         let warnings = audit_output("x", "残骸⟦山田太郎⟧残り", &map);
@@ -396,11 +359,11 @@ mod tests {
             warnings.iter().any(|w| w.contains("token residue")),
             "{warnings:?}"
         );
-        let logged = capture(&warnings);
-        assert!(!logged.contains("山田太郎"), "{logged}");
+        let report = warnings.join("\n");
+        assert!(!report.contains("山田太郎"), "{report}");
         assert!(
-            logged.contains(&hash_prefix("⟦山田太郎⟧".as_bytes())),
-            "{logged}"
+            report.contains(&hash_prefix("⟦山田太郎⟧".as_bytes())),
+            "{report}"
         );
     }
 }

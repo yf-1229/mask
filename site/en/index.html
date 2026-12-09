@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="mask is a PII pseudonymization gateway that keeps the only place where real values and the upstream API key meet inside one local process — and lets you place that process in an isolated user or VM.">
+<meta name="description" content="mask is one native binary with no server behind it: it replaces names, phone numbers and addresses with pseudonyms before text, a file or a whole tree goes to a model or an agent, and keeps the way back in an encrypted vault only a human's terminal can open.">
 <title>mask — Real names never reach the model</title>
 <link rel="canonical" href="https://mask.branchead.com/en/">
 <link rel="alternate" hreflang="ja" href="https://mask.branchead.com/">
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="mask">
 <meta property="og:title" content="mask — Real names never reach the model">
-<meta property="og:description" content="Real values and the upstream key live in one isolated process, and nowhere else. Replace before sending, restore when the answer returns. A small relay server that runs on your machine.">
+<meta property="og:description" content="One native binary, no server, no port, no key. Only pseudonyms leave; the way back is a vault sealed with a passphrase typed on your own terminal.">
 <meta property="og:url" content="https://mask.branchead.com/en/">
 <meta property="og:image" content="https://mask.branchead.com/og.png">
 <meta property="og:image:width" content="1200">
@@ -23,7 +23,7 @@
 <meta property="og:image:alt" content="mask — Real names never reach the model">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="mask — Real names never reach the model">
-<meta name="twitter:description" content="Replace before sending, restore when the answer returns. That is the whole local relay.">
+<meta name="twitter:description" content="Replace before handing the text over; restore on your own terminal. One boundary, two directions.">
 <meta name="twitter:image" content="https://mask.branchead.com/og.png">
 <style>
   /* 系列トークン: branchead リポジトリ series/tokens.css（コピー）
@@ -581,18 +581,19 @@
     <section class="hero" id="overview">
       <div class="hero-grid">
         <div class="hero-copy">
-          <p class="eyebrow">01 — Overview · A relay server that keeps real values home</p>
+          <p class="eyebrow">01 — Overview · One binary, no server, no port, no key</p>
           <h1>Real names never<br>reach the model.</h1>
           <p class="lede">
-            Ask an LLM to do a job and the names, phone numbers and addresses go out
-            with it. mask is a small relay server that runs on your machine: just
-            before sending, it replaces them with pseudonyms such as
-            <code>⟦人名1⟧</code>. The answer is restored to the real values locally,
-            so the model only ever remembers the pseudonyms.</p>
+            Ask a model or an agent to do a job and the names, phone numbers and
+            addresses go out with it. mask is one native binary with no server
+            behind it: it replaces them with pseudonyms such as
+            <code>⟦人名1⟧</code> before the model sees anything. The way back lives
+            in an encrypted vault that only a human's terminal can open — a
+            passphrase typed there, with no flag and no environment variable.</p>
 
           <div class="actions">
-            <a class="btn" href="#design">See the design</a>
-            <a class="btn" href="#usage">Try it</a>
+            <a class="btn" href="https://mask.branchead.com/install.sh"><code>curl -fsSL https://mask.branchead.com/install.sh | sh</code></a>
+            <a class="link" href="https://github.com/yf-1229/mask/blob/main/README.md">Docs ↗</a>
             <a class="link" href="https://github.com/yf-1229/mask/releases">Releases (deb · binaries) ↗</a>
           </div>
 
@@ -604,20 +605,20 @@
         </div>
 
         <figure class="flow">
-          <figcaption>What happens in one exchange (the example address is the Imperial Palace)</figcaption>
+          <figcaption>One masked working copy (the example address is the Imperial Palace)</figcaption>
           <div class="row">
             <span class="who">You</span>
             <span class="what">Send this to 山田太郎 at 1-1 Chiyoda, Chiyoda-ku, Tokyo</span>
           </div>
-          <div class="arrow"><span>↓ mask replaces it, then sends</span></div>
+          <div class="arrow"><span>↓ mask replaces the values, then writes the copy</span></div>
           <div class="row">
-            <span class="who">LLM</span>
+            <span class="who">Agent</span>
             <span class="what">Send this to <span class="tok">⟦人名1⟧</span> at <span class="tok">⟦住所2⟧</span></span>
           </div>
-          <div class="arrow"><span>↓ the reply stays in pseudonyms</span></div>
+          <div class="arrow"><span>↓ the model reads pseudonyms and nothing else</span></div>
           <div class="row">
-            <span class="who">You</span>
-            <span class="what">Sent the notice to 山田太郎. (mask restored it for display)</span>
+            <span class="who">Vault</span>
+            <span class="what"><span class="tok">⟦人名1⟧</span> → the real value, sealed — <code>mask restore</code> opens it on your terminal</span>
           </div>
         </figure>
       </div>
@@ -625,61 +626,61 @@
 
     <section id="design" class="sec">
       <div class="sec-head">
-        <span class="cap">02 — Design · placement</span>
-        <h2>The values and the key<br>meet in one place.<br>Close it.</h2>
+        <span class="cap">02 — Design · boundary</span>
+        <h2>One boundary,<br>two directions.</h2>
       </div>
       <div class="sec-body">
         <p class="sub">
-          The guarantee does not rest on detection quality alone. It rests on
-          <b>placement</b>. Real values, the upstream API key and the mapping table meet
-          in exactly one process: the gateway. Clients get <code>gateway.token</code>;
-          they never get the upstream key. Put that process in a dedicated user or a VM
-          and it becomes the single way out.</p>
+          The guarantee rests on <b>where the values are</b>, not on how clever the
+          detector is — and the boundary now has two sides. <b>Outbound</b>, only
+          pseudonyms ever leave: a masked file, a masked working copy, the text a
+          command prints. <b>Inbound</b>, the way back is the vault, sealed with a
+          passphrase typed on a human's terminal. There is no process in the middle
+          any more: 1.x's relay is gone, and the upstream key went with it.</p>
 
         <figure class="flow iso">
-          <figcaption>Placement — real values and the key exist only inside the boundary</figcaption>
+          <figcaption>Two directions — what goes out, and what it takes to come back</figcaption>
           <div class="row">
-            <span class="who">Outside</span>
-            <span class="what">Agents, editors, scripts<br>
-              hold nothing but <span class="tok">gateway.token</span></span>
+            <span class="who">Out</span>
+            <span class="what">A masked file, a working copy, a command's stdout<br>
+              carry <span class="tok">⟦人名1⟧</span> and the other pseudonyms</span>
           </div>
-          <div class="arrow"><span>↓ loopback HTTP — the request and the real values</span></div>
+          <div class="arrow"><span>↓ a model, an agent or a colleague reads it — pseudonyms are all they get</span></div>
           <div class="row inside">
-            <span class="who">Inside</span>
-            <span class="what"><b>mask (dedicated user / VM)</b>
-              upstream API key, mapping table and dictionary live here only</span>
+            <span class="who">Back</span>
+            <span class="what"><b>the vault, sealed</b>
+              argon2id plus XSalsa20-Poly1305; the mapping exists on disk only as ciphertext</span>
           </div>
-          <div class="arrow"><span>↓ to upstream.base_url (TLS when https) — only pseudonyms leave</span></div>
+          <div class="arrow"><span>↑ a human's terminal, the passphrase typed there — no flag, no variable, no file</span></div>
           <div class="row">
-            <span class="who">Upstream</span>
-            <span class="what">LLM API — receives <span class="tok">⟦人名1⟧</span> and nothing else</span>
+            <span class="who">Judge</span>
+            <span class="what">an optional local model or command, on this machine only —
+              the candidates it is shown carry the real values</span>
           </div>
         </figure>
 
         <dl class="kv">
-          <div><dt>Outside</dt><dd>A client holds <b>gateway.token</b> and a base URL. No upstream key, no table</dd></div>
-          <div><dt>Inside</dt><dd>The gateway holds <b>the upstream key, the table and the dictionary</b>. The table is process memory only</dd></div>
-          <div><dt>Upstream</dt><dd>The LLM receives <b>⟦人名1⟧</b> and other pseudonyms. Restoring happens inside the boundary</dd></div>
+          <div><dt>Out</dt><dd>Only pseudonyms leave. What leaves is the <b>artefact</b>: the file, its name, the working copy, the text a command prints</dd></div>
+          <div><dt>Back</dt><dd><b>The vault</b>, unsealed with a passphrase typed on a terminal. Nothing in the output can be reversed on its own</dd></div>
+          <div><dt>Judge</dt><dd>A local model or a local command, never a cloud API: <b>its candidates carry the real values</b>, so it stays on this machine</dd></div>
         </dl>
 
         <div class="block">
-          <h3>The isolation ladder</h3>
-          <p class="sub">Rungs 1–2 are what ships today. Rung 3 is placement (a dedicated user / VM); rung 4 is where the design ends.</p>
+          <h3>Why the boundary is two directions</h3>
           <ul class="plain">
-            <li><b>Configuration — swap the base URL</b><span>Clients carry <code>gateway.token</code> only. The upstream key never leaves the machine it was typed on.</span></li>
-            <li><b>Environment — close it inside one process</b><span>The table lives in process memory, never on disk, never in a log. Admin operations need an operator token printed to the gateway's terminal, and <code>mask serve</code> refuses an agent's shell.</span></li>
-            <li><b>OS — run it under a dedicated user / VM</b><span>This is the rung that also stops a malicious process running as the same user: the key and the table become unreadable from the client side, and the isolated environment is the only way out.</span></li>
-            <li><b>End — keep the upstream local too</b><span>The last rung. At that point there is no value leaving the machine at all.</span></li>
+            <li><b>Outbound: only pseudonyms ever leave.</b><span>A value the session detected cannot survive into what mask writes — not into the bytes, and not into the name of the file it creates. A model, an agent or a colleague receives tokens like <code>⟦人名1⟧</code>. That is the whole artefact.</span></li>
+            <li><b>Inbound: the way back is the vault.</b><span><code>mask restore</code> opens the sealed table with a passphrase typed on a human's terminal and resolves the tokens there — not in the text, and not in any process that happened to see it.</span></li>
+            <li><b>The judge stays here for exactly one reason.</b><span>It is shown the candidates no rule could settle, and a candidate is a real value plus its surrounding text. So the endpoint must be loopback (<code>127.0.0.1</code>, <code>::1</code>, <code>localhost</code>) or the judge must be a local command; anything else is refused when the config is loaded. The verdict is read where it is stated (a JSON <code>verdict</code> member or a line that opens with one of the three words), never as the first keyword that turns up in prose.</span></li>
+            <li><b>Nothing is forwarded on your behalf.</b><span>1.x kept a relay between your client and the API. 2.0 has no relay, no port and no upstream key, so there is nothing to point a harness at: mask works on the artefact you hand over.</span></li>
           </ul>
         </div>
 
         <div class="block">
-          <h3>Why placement is the guarantee</h3>
+          <h3>What a human's seat means</h3>
           <ul class="plain">
-            <li><b>The client never holds the key.</b><span>What it is given is <code>gateway.token</code>; the upstream key enters neither its configuration nor its environment. Reads from the same user are cut at the OS rung.</span></li>
-            <li><b>The way out is fixed.</b><span>Only the default entrance and allowlisted paths are forwarded; anything else is 403. There is no route for real values to leave in another shape.</span></li>
-            <li><b>Entering the boundary takes a human.</b><span>The admin channel needs the operator token printed on the gateway's terminal and a loopback <code>Host</code>. Started without a terminal, the channel is closed, not open.</span></li>
-            <li><b>Same-uid snooping is cut at the OS layer.</b><span>Placed in a dedicated user or VM, the gateway's key and table are out of reach of processes on the client side.</span></li>
+            <li><b>Restoring takes a terminal.</b><span>The passphrase has no flag, no environment variable and no file form. On Unix it is read from <code>/dev/tty</code> with echo off; a platform without <code>/dev/tty</code> reads stdin's terminal with echo on. Either way it is held for a short unlock window and then zeroized.</span></li>
+            <li><b>Writing the vault or exporting takes a human too.</b><span><code>mask setup</code>, <code>mask RAW/ WORK/</code> and <code>mask restore</code> refuse a shell that an AI agent owns, and a shell whose owner cannot be proven (a detached process with no terminal). <code>--allow-agent-host</code> is the explicit override, and it is a flag only — the 1.x variable that did the same is gone.</span></li>
+            <li><b>The maskers run anywhere.</b><span><code>mask check</code>, <code>mask audit</code>, the quick mask and the dictionary commands need no vault: they may read the data, and they cannot open the table or leak anything off the box.</span></li>
           </ul>
         </div>
       </div>
@@ -691,79 +692,58 @@
         <h2>The basics are all<br>in the one binary.</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">Replace, restore, never leak. Everything that needs is in one binary.</p>
+        <p class="sub">Mask, hand over, restore — or mask one way and keep nothing. No server, no port, no key.</p>
 
         <div class="features">
           <article class="card">
-            <span class="cap">01 · Detection</span>
+            <span class="cap">01 · Quick mask</span>
+            <h3>One way, and nothing to steal</h3>
+            <p>Point it at text, stdin or a file and the pseudonyms come back. The mapping table lives in that process and dies with it, so the output cannot be restored — there is no table on disk to take. <code>--force</code> overwrites an existing <code>_masked</code> file, <code>--stdout</code> prints instead.</p>
+            <pre><code>mask notes.md          <span class="c"># notes_masked.md, next to it</span>
+mask '090-1234-5678'   <span class="c"># masked text on stdout</span>
+mask &lt; notes.md        <span class="c"># stdin</span></code></pre>
+          </article>
+
+          <article class="card">
+            <span class="cap">02 · Vault</span>
+            <h3>The way back, for the path that needs one</h3>
+            <p><code>mask RAW/ WORK/</code> writes a masked working copy and records the mapping in the vault. <code>mask restore</code> resolves it later — on a human's terminal, with the passphrase typed there.</p>
+            <pre><code>mask setup --vault             <span class="c"># create the vault, once</span>
+mask RAW/ WORK/                <span class="c"># masked copy + vault record</span>
+mask restore WORK/notes.md     <span class="c"># real values, on your terminal</span></code></pre>
+          </article>
+
+          <article class="card">
+            <span class="cap">03 · Detection</span>
             <h3>Offline, no model download</h3>
-            <p>Emails, phones, addresses, bank accounts and card numbers by rule. Names from a 540+ surname lexicon, honorific boundaries and your own dictionary. Full-width and half-width forms are folded with NFKC before matching. No model to fetch.</p>
+            <p>Emails, phone numbers, postal addresses, bank accounts and card numbers by rule, with boundary guards so a date never registers as a phone number. Names from a 540+ surname lexicon and a given-name extension that stops at honorifics, plus your own <code>dictionary.tsv</code> — longest match first. Full-width and half-width forms fold with NFKC before matching.</p>
           </article>
 
           <article class="card">
-            <span class="cap">02 · Mask and restore</span>
-            <h3>Into pseudonyms, and back</h3>
-            <p>Rewrites <code>messages[].content</code> and <code>tool_calls[].function.arguments</code>, then restores the tokens in the answer. The pairing lives in process memory only.</p>
+            <span class="cap">04 · Output gate</span>
+            <h3>If a real value survived, nothing is written</h3>
+            <p>Every byte mask writes — the masked file, a command's stdout, each file of an export — is re-read NFKC-normalized and whole-word against every value the session bound. So is every file <b>name</b> mask is about to create: <code>山田太郎.md</code> would become <code>山田太郎_masked.md</code>, and a name is not prose, so there is no whole-word excuse there. A hit stops the write, stops the export and exits 1; the report is a line number (a placeholder, for a name) and a <code>sha256:</code> prefix, never the value. There is no <code>warn</code> mode and no flag to add one.</p>
           </article>
 
           <article class="card">
-            <span class="cap">03 · Entrances</span>
-            <h3>Three entrances, one guarantee</h3>
-            <p>An existing harness needs a base URL change. Every entrance passes through the same masking layer and the same leak gate.</p>
-            <pre><code><span class="c"># OpenAI-compatible</span>
-POST /v1/chat/completions
-<span class="c"># Anthropic-compatible</span>
-POST /v1/messages
-<span class="c"># shell</span>
-mask chat "…"</code></pre>
+            <span class="cap">05 · Judge</span>
+            <h3>Optional, local, and settled by rules first</h3>
+            <p>Rules and dictionary hits are settled and never asked. <code>[judge]</code> asks a local model or a local command about the rest: a lexicon surname in a name position, a run of kanji before an honorific, a key-shaped string. A timeout or an unparseable answer is <code>ambiguous</code>, which masks. With no judge, every ambiguous candidate is masked and reported.</p>
           </article>
 
           <article class="card">
-            <span class="cap">04 · Leak gate</span>
-            <h3>If it cannot be restored, it is not sent</h3>
-            <p>Immediately before sending, the body, the keys and the forwarded headers are walked. If even one value this session has detected remains, the whole request is discarded (<code>block</code> by default). Matching is whole-word, so a value inside a longer word is not a re-mention.</p>
+            <span class="cap">06 · Images</span>
+            <h3>Pixels never leave, and are never copied</h3>
+            <p>An image is excluded from an export and counted. With a build made by <code>--features ocr</code> and a model directory, the text inside is extracted and masked instead, so the model gets the content and loses the values. Unreadable, oversized or text-free images are excluded, never passed.</p>
           </article>
 
           <article class="card">
-            <span class="cap">05 · Routing</span>
-            <h3>Deny by default</h3>
-            <p>Unsupported endpoints return 403; only paths on the allowlist are forwarded. A schema that can carry PII, embeddings included, has no route out.</p>
-          </article>
-
-          <article class="card">
-            <span class="cap">06 · Dictionary</span>
-            <h3>Register unfamiliar names</h3>
-            <p><code>mask dict add 山田太郎</code> appends to <code>dictionary.tsv</code>, and a running gateway merges additions without a restart (only removals wait for one). <code>mask audit</code> points at likely misses in your own files by line number.</p>
-          </article>
-
-          <article class="card">
-            <span class="cap">07 · Images</span>
-            <h3>Images stay home by default</h3>
-            <p><code>gateway.images = "drop"</code>: no pixels leave, and the model gets a neutral note instead. <code>ocr</code> is opt-in — the text inside is detected and the pixels are still dropped, so the model keeps the content and loses the values.</p>
-          </article>
-
-          <article class="card">
-            <span class="cap">08 · Handoff</span>
-            <h3>The table travels sealed</h3>
-            <p>What is shared is ciphertext (a <code>.maskbox</code> envelope): argon2id plus XSalsa20-Poly1305, with a TTL, an attempt bound and single use. Decryption completes inside the receiver's gateway.</p>
-          </article>
-
-          <article class="card">
-            <span class="cap">09 · Vault</span>
-            <h3>A boundary with no gateway</h3>
-            <p>The directory an agent reads holds pseudonyms only; the way back lives in an encrypted vault that only a human's terminal can open.</p>
-            <pre><code>mask RAW/ WORK/      <span class="c"># export pseudonyms only</span>
-mask restore WORK/notes.txt</code></pre>
-          </article>
-
-          <article class="card">
-            <span class="cap">10 · Indicators</span>
+            <span class="cap">07 · Reporting</span>
             <h3>Counts you can check</h3>
-            <p>Every response's headers and <code>mask status</code> report how many values were masked, restored and left unresolved, plus the leak gate's verdict. Never a value.</p>
-            <pre><code>X-Mask-Masked: 2
-X-Mask-Restored: 2
-X-Mask-Unresolved: 0
-X-Mask-Leak-Gate: block</code></pre>
+            <p>Every report is counts, line numbers and hashes: how many values were masked, how many files were excluded, which lines look like misses, what the judge decided. Never a value. <code>mask check --explain</code> is the single local opt-in that prints them, on stderr — and it and the confirmation prompt escape control characters, so a document cannot redraw the terminal or set the clipboard while a human decides.</p>
+            <pre><code>● quick mask       notes.md → notes_masked.md  (1204 chars)
+  entities        7  (person 3, phone 2, email 1, address 1)
+● suspicious      1  (names before an honorific, key-shaped strings)</code></pre>
           </article>
         </div>
       </div>
@@ -775,48 +755,68 @@ X-Mask-Leak-Gate: block</code></pre>
         <h2>Start here.</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">No toolchain needed. The upstream API key stays where you put it.</p>
+        <p class="sub">No toolchain needed, no server to start, no key to paste.</p>
 
         <ol class="steps">
           <li class="step">
             <div>
-              <h3>Install and start it</h3>
+              <h3>Install the binary</h3>
               <pre><code><span class="c"># Debian / Ubuntu</span>
 curl -fsSLO https://github.com/yf-1229/mask/releases/latest/download/mask_amd64.deb
 sudo apt install ./mask_amd64.deb
 
-<span class="c"># Linux / macOS — one line</span>
+<span class="c"># Linux / macOS — one line, checked against SHA256SUMS</span>
 curl -fsSL https://mask.branchead.com/install.sh | sh
 
-<span class="c"># Keep the config outside the checkout — it holds the upstream key</span>
-mkdir -p ~/.config/mask
-curl -fsSL https://raw.githubusercontent.com/yf-1229/mask/main/mask.toml.example \
-  -o ~/.config/mask/mask.toml
-chmod 600 ~/.config/mask/mask.toml
-<span class="c"># edit upstream.base_url / upstream.api_key</span>
-mask serve</code></pre>
+<span class="c"># or from crates.io: the package is mask-gateway, the binary is `mask`</span>
+cargo install mask-gateway</code></pre>
             </div>
           </li>
           <li class="step">
             <div>
-              <h3>Point your client at mask</h3>
-              <pre><code><span class="c"># OpenAI-compatible tools</span>
-export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+              <h3>Write the config, then check it</h3>
+              <p><code>mask setup</code> writes the config (mode 600) and the dictionary, and
+                ends with a demonstration: the real detector, run on a fixed sample.
+                <code>mask setup --check</code> is the doctor — it reads, writes nothing,
+                and prints no value.</p>
+              <pre><code><span class="c">$</span> mask setup
+<span class="c">$</span> mask setup --check
+mask setup --check — ~/.config/mask/mask.toml
+● file          mode 600 — owner only
+● dictionary    not configured — rules and the built-in name detector only
+● masking       works — sample → 「⟦人名162⟧さんに ⟦電話199⟧ で連絡する」  (2 entities, no network)
+● judge         not configured — ambiguous candidates are masked and reported
+● images        no model directory — images are excluded, pixels are never copied
+● proxy env     none set (outbound calls go direct)
+● env           no MASK_* override in this shell
 
-<span class="c"># Claude Code</span>
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-export ANTHROPIC_API_KEY=&lt;gateway.token&gt;</code></pre>
+● nothing to fix — every command reads this file</code></pre>
+              <p>After that, the config is the only file to edit: <code>[mask]</code> for the
+                dictionary and the OCR models, <code>[session] capacity</code>, and
+                <code>[judge]</code> if you want a local judge.</p>
             </div>
           </li>
           <li class="step">
             <div>
-              <h3>Then use it as usual</h3>
-              <p>Type names as you always have; only pseudonyms leave the machine.
-                From a terminal, <code>mask chat "…"</code> is one round trip, and
-                <code>mask check "…"</code> shows what would be replaced before
-                anything is sent. Register an unfamiliar name with
-                <code>mask dict add …</code>. <code>mask setup</code> writes the config
-                once; <code>mask setup --check</code> inspects the posture.</p>
+              <h3>Then mask something</h3>
+              <p>A quick mask is one way: the table lives in that process and dies with
+                it, so the output cannot be restored. <code>mask check</code> shows what
+                would be replaced without writing anything, and <code>mask audit</code>
+                walks a file and points at the spans that look like misses, by line number.</p>
+              <pre><code><span class="c">$</span> mask notes.md
+● quick mask       notes.md → notes_masked.md  (1204 chars)
+  entities        7  (person 3, phone 2, email 1, address 1)
+● suspicious      0
+  one-way: this table lives in this process only — the masked text cannot be restored.
+
+<span class="c">$</span> mask check '090-1234-5678'
+⟦電話3⟧
+<span class="c">$</span> mask audit notes.md</code></pre>
+              <p>The restorable path is the export: create the vault once, mask a whole
+                tree into a working copy, and resolve it later on your own terminal.</p>
+              <pre><code><span class="c">$</span> mask setup --vault                 <span class="c"># the passphrase, typed on your terminal</span>
+<span class="c">$</span> mask RAW/ WORK/                    <span class="c"># masked copy, mapping recorded</span>
+<span class="c">$</span> mask restore WORK/notes.md          <span class="c"># real values, on your terminal</span></code></pre>
             </div>
           </li>
         </ol>
@@ -826,67 +826,78 @@ export ANTHROPIC_API_KEY=&lt;gateway.token&gt;</code></pre>
     <section id="examples" class="sec">
       <div class="sec-head">
         <span class="cap">05 — Worked examples</span>
-        <h2>How one request<br>makes the round trip.</h2>
+        <h2>One working copy,<br>and one way back.</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">Real values never leave the gateway; only pseudonyms reach the LLM. The answer is restored locally. These are real inputs and outputs.</p>
+        <p class="sub">A source tree, an agent working on the masked copy, then the restore on your own terminal. The last one is the shape that deliberately has no way back.</p>
 
         <div class="examples">
           <article class="card">
-            <span class="cap">01 · CLIENT</span>
-            <h3>Input — real values</h3>
-            <p>You ask with real values, as usual.</p>
-            <pre><code><span class="c">$</span> mask chat "call 山田太郎 at 090-1234-5678"</code></pre>
-            <p>The JSON <code>content</code> sent upstream is rewritten before it leaves.</p>
-            <pre><code>{
-  <span class="c">// the payload sent upstream</span>
-  "messages": [{
-    "role": "user",
-    "content": "call ⟦人名7⟧ at ⟦電話3⟧"
-  }]
-}</code></pre>
+            <span class="cap">01 · BEFORE</span>
+            <h3>The tree you have</h3>
+            <p>Real values in the documents, as always.</p>
+            <pre><code>RAW/
+  notes.md            <span class="c"># meetings, names, numbers</span>
+  contacts.md
+  drafts/mail.md
+  drafts/summary.md
+  assets/board.png    <span class="c"># an image</span>
+  vendor/report.pdf   <span class="c"># binary</span>
+  drafts/latest       <span class="c"># a symlink</span></code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">02 · GATEWAY</span>
-            <h3>Masking — into pseudonyms</h3>
-            <p>Each detected value becomes a token unique to this response.</p>
-            <pre><code><span class="c">$</span> mask check "090-1234-5678"
-⟦電話3⟧</code></pre>
-            <p>The number of replacements is visible in the response headers.</p>
-            <dl class="kv">
-              <div><dt>X-Mask</dt><dd><b>on</b></dd></div>
-              <div><dt>X-Mask-In</dt><dd><b>v1/messages</b> — the entrance used</dd></div>
-              <div><dt>X-Mask-Masked</dt><dd><b>2</b> — person and phone</dd></div>
-              <div><dt>X-Mask-Leak-Gate</dt><dd><b>block</b></dd></div>
-            </dl>
+            <span class="cap">02 · EXPORT</span>
+            <h3>mask RAW/ WORK/</h3>
+            <p>The source tree is not modified. Every file that becomes text is masked,
+              the mapping goes into the vault, and whatever cannot be vouched for is
+              excluded and named.</p>
+            <pre><code><span class="c">$</span> mask RAW/ WORK/
+[mask export] 4 masked, 3 excluded, 0 copied verbatim → WORK/
+  excluded assets/board.png — image (no OCR engine for this build or its model files are missing; pixels are never copied); --copy-unknown copies it verbatim
+  excluded vendor/report.pdf — binary (not UTF-8 text; its type cannot be vouched for); --copy-unknown copies it verbatim
+  excluded drafts/latest — symlink (never followed)
+[mask export] vault: 9 new binding(s), 9 record(s) total (a token the vault already held keeps its value; a clash would have failed this export)
+[mask export] the source tree was not modified; `mask restore FILE` resolves the pseudonyms (a human's terminal, the vault passphrase)</code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">03 · LLM API</span>
-            <h3>Response — still pseudonyms</h3>
-            <p>All the LLM sees is pseudonyms. Real values never cross.</p>
-            <pre><code>{
-  "content": [{
-    "type": "text",
-    "text": "Sent the notice to ⟦人名7⟧. Please call back at ⟦電話3⟧."
-  }]
-}</code></pre>
-            <dl class="kv">
-              <div><dt>X-Mask-Restored</dt><dd><b>2</b> — tokens restored</dd></div>
-              <div><dt>X-Mask-Nonce</dt><dd><b>734dc18c9d7a</b> — minted per response</dd></div>
-              <div><dt>X-Mask-Unresolved</dt><dd><b>0</b> — none left unrestored</dd></div>
-            </dl>
+            <span class="cap">03 · THE AGENT</span>
+            <h3>It works on WORK/</h3>
+            <p>Point the agent at the working copy. It reads
+              <span class="tok">⟦人名7⟧</span> and <span class="tok">⟦電話3⟧</span>, writes
+              prose and edits files, and never holds a real value — so nothing it keeps,
+              logs or sends carries one.</p>
+            <pre><code>WORK/notes.md
+  Send the notice to ⟦人名7⟧ by Friday.
+  ⟦電話3⟧ is the callback number.</code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">04 · CLIENT</span>
-            <h3>Restore — real values, locally</h3>
-            <p>On the way back the tokens become real values before anything is displayed.</p>
-            <pre><code><span class="c">$</span> mask chat "call 山田太郎 at 090-1234-5678"
-Sent the notice to 山田太郎. Please call back at 090-1234-5678.
-<span class="c">[mask] masked 2 / restored 2 / unresolved 0</span></code></pre>
-            <p>The mapping lives in process memory only. It never touches disk or the network.</p>
+            <span class="cap">04 · RESTORE</span>
+            <h3>Back on your terminal</h3>
+            <p>The result is pseudonyms. Resolving them is a human's act: the passphrase
+              is typed on the terminal, the table is unsealed for a short window, and the
+              values appear in the output you asked for.</p>
+            <pre><code><span class="c">$</span> mask restore WORK/notes.md -o notes.real.md
+[mask restore] 5 token(s) resolved, 0 unresolved, 9 record(s) in the vault</code></pre>
+            <p>The whole tree works the same way, file by file. A token the vault does not
+              hold is reported as unresolved, never guessed.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">05 · ONE-WAY</span>
+            <h3>The shape with no way back</h3>
+            <p>A quick mask keeps nothing: the table lives in that process and dies with
+              it. That is the point of the shape, not a gap in it — there is no table on
+              disk to take.</p>
+            <pre><code><span class="c">$</span> mask notes.md
+● quick mask       notes.md → notes_masked.md  (1204 chars)
+  entities        3  (person 1, phone 1, email 1)
+  one-way: this table lives in this process only — the masked text cannot be restored.</code></pre>
+            <p>Nothing from that run was written anywhere else, so no command brings its
+              mapping back. <code>mask restore</code> can only substitute what the vault
+              already holds, which is not this run's table.</p>
           </article>
         </div>
       </div>
@@ -898,33 +909,32 @@ Sent the notice to 山田太郎. Please call back at 090-1234-5678.
         <h2>Why nothing leaks<br>is structural.</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">The guarantee does not rest on detection quality.</p>
+        <p class="sub">The guarantee does not rest on detection quality. It rests on what is written, what is asked, and who can open the vault.</p>
 
         <div class="block">
           <h3>One guarantee</h3>
-          <p class="sub">A value this session has detected does not leave through any field, path or header. A value never detected is the detection layer's job, and the canary tests stop regressions there.</p>
+          <p class="sub">A value this session detected is not written into anything mask produces — not a masked file, not a file of a working copy, not a command's stdout. A value never detected is the detection layer's job, and the canary corpus stops regressions there.</p>
         </div>
 
         <div class="block">
           <h3>How it holds</h3>
           <ul class="plain">
-            <li><b>The masking layer</b><span>Body strings, parts and <code>tool_calls</code> arguments are walked recursively and rewritten. Full-width and half-width forms fold onto the same entity with NFKC.</span></li>
-            <li><b>Deny-by-default routing</b><span>Only the default entrances and allowlisted paths are forwarded; everything else is 403.</span></li>
-            <li><b>The pre-flight leak gate</b><span>The body, the keys and the forwarded headers are inspected immediately before sending; a remaining real value discards the request (fail-closed).</span></li>
-            <li><b><code>gateway.token</code></b><span>Clients present it as their API key, compared in constant time. It is the protection when listening on a LAN.</span></li>
-            <li><b>Canary tests</b><span>Integration tests assert that every byte a mock upstream received contains no known PII, on all three platforms in CI.</span></li>
+            <li><b>Four detection layers, one of them guessing on purpose</b><span>Rules (emails, phones with boundary guards so a date never registers, addresses, bank accounts, cards), your <code>dictionary.tsv</code> (longest match first, highest trust on span ties), the surname lexicon with a given-name extension, and the <b>suspect layer</b>: a bare 2–4 kanji run before an honorific, or a string too random to be prose — 32+ characters mixing letters with digits and a dozen distinct ones. Suspect spans are tagged <code>Source::Suspect</code>, counted in the report, and shown to the judge.</span></li>
+            <li><b>The output gate re-reads every byte written</b><span>NFKC-normalized, whole-word, against every value the session bound — and every file name it is about to create, without the whole-word excuse, because <code>山田太郎_masked.md</code> carries the value in the name. A value inside a longer number (<code>090-1234-5678</code> in <code>090-1234-56785</code>) is a hit, not a longer word. A hit means masking left a real value somewhere: the output is not written, an export stops and the vault is not updated, and the command exits 1. The report is a line number (a placeholder, for a name) and a <code>sha256:</code> prefix.</span></li>
+            <li><b>Fail-closed defaults</b><span>A configured dictionary that cannot be read is an error, not an empty dictionary. A judge timeout, crash or unparseable answer is <code>ambiguous</code>, which masks. Going over <code>session.capacity</code> fails the command instead of reusing an id. <code>--strict</code> turns a likely miss into exit 1. There is no <code>warn</code> mode.</span></li>
+            <li><b>The vault, and a human-only unlock</b><span>argon2id (256 MiB per attempt) plus XSalsa20-Poly1305, in the crate as <code>mask::sealed</code>. A container carries its own KDF cost, so the reader pays it before authenticating: the cost and the container's size are bounded (1 GiB, 8 passes, 512 MiB) and a container refused on its size or cost spends the same attempt budget as a wrong passphrase. The passphrase lives in no flag, no environment variable and no file: it is read from a terminal with echo turned off by <code>/bin/stty</code> or <code>/usr/bin/stty</code> by absolute path (never <code>PATH</code>), and a host where echo cannot be turned off is refused rather than displaying it. Ten wrong attempts lock the vault, and no command resets the counter.</span></li>
+            <li><b>An unproven shell is not a human's</b><span><code>mask setup</code>, the export and <code>mask restore</code> read the environment and the parent process chain. The chain has three outcomes, not two: an agent ancestor, a chain that reaches a login process (a human), or <b>unproven</b> — re-parented to init, a <code>/proc</code> entry it cannot read, a repeating chain, or a build without <code>/proc</code>. Unproven is refused unless the process still holds a controlling terminal.</span></li>
+            <li><b>Atomic, owner-only writes</b><span>A random, exclusively created temp file at mode 600 from the moment it exists (the vault directory is 700), and the rename is the commit point — a reader never sees a half-written file, and nothing mask writes is readable beyond its owner, a restored original included. A symlinked dictionary is refused instead of replaced, and a failed-attempt counter that cannot be written is a refusal, not a free guess.</span></li>
           </ul>
         </div>
 
         <div class="block">
           <h3>Check the numbers</h3>
-          <p class="sub">Every response's <code>X-Mask-*</code> headers and <code>mask status</code> report how many values were masked and restored. Logs and leak-block responses never carry a value.</p>
-          <pre><code>X-Mask: on
-X-Mask-In: v1/messages
-X-Mask-Masked: 2
-X-Mask-Restored: 2
-X-Mask-Unresolved: 0
-X-Mask-Leak-Gate: block</code></pre>
+          <p class="sub">Every report is counts, line numbers and hashes — a quick mask, an export, an audit, the judge's own line. No log and no report carries a value; <code>mask check --explain</code> is the one local opt-in that does.</p>
+          <pre><code>● quick mask       notes.md → notes_masked.md  (1204 chars)
+  entities        7  (person 3, phone 2, email 1, address 1)
+● suspicious      1  (names before an honorific, key-shaped strings)
+  judge           confirm=0 reject=0 ambiguous=1 / answered=0 (masked fail-closed: 1)</code></pre>
         </div>
       </div>
     </section>
@@ -936,17 +946,19 @@ X-Mask-Leak-Gate: block</code></pre>
       </div>
       <div class="sec-body">
         <ul class="plain">
-          <li><b>A value never detected cannot be stopped.</b><span>Finding it is the detection layer's job, and the canary corpus guards against regressions. <code>mask audit</code> points at likely misses in your own files (an unmasked name before an honorific) by line number.</span></li>
-          <li><b>Name detection is lexicon-based.</b><span>Not a statistical model. Register an unfamiliar name with <code>mask dict add 山田太郎</code>; a running gateway picks up additions without a restart (only removals wait for one).</span></li>
-          <li><b>A malicious process running as the same user is not stopped by the defaults.</b><span>It shares the gateway's uid and can try to read its memory. Running the gateway under a dedicated user or in a VM is the rung that closes this (rung 3 of the design).</span></li>
-          <li><b>Services whose base URL cannot be changed are out of scope.</b><span>ChatGPT web and anything else you cannot put in the middle.</span></li>
-          <li><b>mask does not terminate TLS itself.</b><span>The client-to-gateway hop is plain HTTP over loopback. TLS applies to the upstream only, and only when <code>upstream.base_url</code> is <code>https://</code> (rustls, system roots). If you set <code>gateway.host</code> to bind on a LAN, that hop is plain too — <code>gateway.token</code> is authentication, not encryption.</span></li>
-          <li><b>Paths added to the allowlist pass through unmasked.</b><span>The leak gate still applies. Be careful adding schemas that can carry PII (embeddings, …).</span></li>
+          <li><b>A value never detected cannot be stopped.</b><span>Finding it is the detection layer's job, and name detection is a lexicon, not a statistical model — it does not know an unfamiliar name. Register the ones your documents use (<code>mask dict add 山田太郎 --type person</code>) and let <code>mask audit</code> point at the likely misses by line number.</span></li>
+          <li><b>There is no relay any more.</b><span>A harness you cannot repoint, or a process that must relay traffic through one host, is out of scope: stay on 1.x (1.1.x) for that. There is no compatibility flag and no plan to add one — a relay is a different threat model, not a feature of this one.</span></li>
+          <li><b>Images need the <code>ocr</code> build.</b><span>Without <code>--features ocr</code> and a model directory, an image is excluded and counted — the pixels are never copied either way. With them, the text inside is read and masked. Neither is a proof that a picture is clean.</span></li>
+          <li><b>The judge needs a local model or a local command.</b><span>No judge configured is a supported way to run: everything ambiguous is masked and reported. A judge that answers <code>reject</code> leaves a candidate unmasked, because a judge wrong in that direction costs a value — if that trade is wrong for your data, leave the judge unset. <code>allow_remote = true</code> sends those candidates off this machine.</span></li>
+          <li><b>Restore is a human terminal's act.</b><span>No flag, no environment variable, no file form, no recovery code. A lost passphrase loses the vault by design, because a recovery path is a second key. Ten wrong attempts lock it, and removing the counter by hand is the only reset.</span></li>
+          <li><b>Anything running as your user can read your vault file.</b><span>Keeping the config and the vault in <code>~/.config/mask</code>, mode 600, raises the cost and closes the accidental paths; it is not an isolation boundary. A compromised machine owns the plaintext too.</span></li>
+          <li><b>A detached process needs to bring a terminal.</b><span>When the ancestry cannot be read (a double fork, an unreadable <code>/proc</code>) <em>and</em> there is no controlling terminal, the run is refused like an agent's. A container entrypoint or a detached job that exports, runs <code>setup</code> or <code>mask restore</code> has to say <code>--allow-agent-host</code> explicitly — the safe default, lifted once, on purpose.</span></li>
+          <li><b><code>[d]</code> at the confirmation prompt needs a configured dictionary.</b><span>The term is registered in <code>[mask].dictionary</code>. With none configured the prompt says it cannot register and masks the candidate anyway, instead of quietly writing a <code>dictionary.tsv</code> that later runs would never read.</span></li>
         </ul>
 
         <div class="block">
           <h3>Going deeper</h3>
-          <p class="sub">Configuration, the encrypted handoff envelope and the threat model live in the README and SECURITY.</p>
+          <p class="sub">The configuration key by key, the vault and the 2.0 threat model live in the README and SECURITY.</p>
           <div class="actions">
             <a class="btn" href="https://github.com/yf-1229/mask/blob/main/README.md">Read the README ↗</a>
             <a class="link" href="https://github.com/yf-1229/mask/blob/main/SECURITY.md">Security ↗</a>

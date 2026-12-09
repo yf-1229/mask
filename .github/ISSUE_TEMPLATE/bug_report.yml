@@ -26,10 +26,9 @@ body:
         **Redact real personal data** — replace names, numbers and addresses with
         synthetic ones.
       placeholder: |
-        1. mask.toml: ...
-        2. uv run mask serve
-        3. curl ...
-        4. observed: ...
+        1. mask --config … (or: mask setup --check)
+        2. mask check "…" / mask notes.md
+        3. observed: ...
     validations:
       required: true
   - type: input

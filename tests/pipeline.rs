@@ -132,6 +132,25 @@ fn rule_card_and_account_stay_distinct() {
     );
 }
 
+/// A number re-mentioned with one more digit is the same number, not a
+/// different word: the rule extends over the digit run instead of dropping the
+/// occurrence, so the second mention is bound and masked too.
+#[test]
+fn a_number_with_an_extra_digit_is_still_masked() {
+    let text = "連絡先 090-1234-5678 / 予備 090-1234-56785\n";
+    let found = types_with_text(&run_rule_detection(text));
+    assert!(
+        found
+            .iter()
+            .any(|(kind, value)| *kind == EntityType::Phone && value == "090-1234-56785"),
+        "the longer run must be bound: {found:?}"
+    );
+
+    let mut session = Session::new(UserDictionary::default(), true);
+    let (masked, _result, _hints) = session.masked_conservatively(text).expect("masks");
+    assert!(!masked.contains("090-1234-5678"), "{masked}");
+}
+
 #[test]
 fn rule_dates_are_not_phone_numbers() {
     let found = types_with_text(&run_rule_detection(
@@ -226,9 +245,13 @@ fn dictionary_load_tsv_and_missing_file() {
     assert!(!masked.contains("鈴木一郎"));
     assert!(!masked.contains("○○銀行"));
 
-    let missing = UserDictionary::load("/nonexistent/dict.tsv").unwrap();
-    assert!(missing.is_empty());
-    assert!(missing.scan("山田太郎です").is_empty());
+    // A dictionary the config names but that is gone is an error: running with
+    // no terms would mask less than the operator set up, silently.
+    let missing = UserDictionary::load("/nonexistent/dict.tsv");
+    assert!(
+        missing.is_err(),
+        "a missing dictionary must not read as empty"
+    );
 }
 
 #[test]

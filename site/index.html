@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="mask は、実名と上流の API キーが同居する唯一の場所を手元の1プロセスに閉じ込める PII 疑似名化ゲートウェイです。送る前に記号へ置き換え、返ってきた答えを元に戻します。">
+<meta name="description" content="mask は、実名・電話番号・住所をモデルに渡す前に ⟦人名7⟧ のような疑似名へ置き換える単一バイナリの CLI です。サーバーも、ポートも、上流のキーも要りません。戻り道は暗号化したヴォールトの中だけで、開けるのはパスフレーズを打ち込んだ人の端末です。">
 <title>mask — 実名は、LLM に渡らない</title>
 <link rel="canonical" href="https://mask.branchead.com/">
 <link rel="alternate" hreflang="ja" href="https://mask.branchead.com/">
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="mask">
 <meta property="og:title" content="mask — 実名は、LLM に渡らない">
-<meta property="og:description" content="実名と上流キーが同居するのは、隔離した1プロセスだけ。送る前に置き換え、返ってきた答えは手元で元に戻す。ローカルで動く小さな中継サーバーです。">
+<meta property="og:description" content="ネイティブな単一バイナリ、サーバーなし、ポートなし、キーなし。モデルが何かを見る前に置き換え、戻り道は人の端末でしか開けない暗号化ヴォールトに。">
 <meta property="og:url" content="https://mask.branchead.com/">
 <meta property="og:image" content="https://mask.branchead.com/og.png">
 <meta property="og:image:width" content="1200">
@@ -23,7 +23,7 @@
 <meta property="og:image:alt" content="mask — 実名は、LLM に渡らない">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="mask — 実名は、LLM に渡らない">
-<meta name="twitter:description" content="送る前に置き換え、返ってきたら元に戻す。それだけのローカルサーバーです。">
+<meta name="twitter:description" content="モデルが何かを見る前に、実名を疑似名へ。戻り道は、暗号化したヴォールトと人の端末だけ。">
 <meta name="twitter:image" content="https://mask.branchead.com/og.png">
 <style>
   /* 系列トークン: branchead リポジトリ series/tokens.css（コピー）
@@ -580,17 +580,18 @@
     <section class="hero" id="overview">
       <div class="hero-grid">
         <div class="hero-copy">
-          <p class="eyebrow">01 — 概要 · 実名を外に出さない中継サーバー</p>
+          <p class="eyebrow">01 — 概要 · サーバーも、ポートも、キーも要らない</p>
           <h1>実名は、<br>LLM に渡らない。</h1>
           <p class="lede">
-            LLM に仕事を頼むと、名前も、電話番号も、住所も、そのまま外へ出ます。
-            mask は手元で動く小さな中継サーバーで、送る直前にそれらを
-            <code>⟦人名1⟧</code> のような記号へ置き換えます。
-            返ってきた答えは手元で元の実名に戻すので、LLM が覚えるのは記号だけです。</p>
+            ネイティブなバイナリが1本。サーバーも、ポートも、上流のキーもありません。
+            mask はモデルが何かを見る前に、名前も、電話番号も、住所も
+            <code>⟦人名1⟧</code> のような疑似名へ置き換えます。
+            戻り道は暗号化したヴォールトの中だけで、開けるのは
+            パスフレーズを打ち込んだ人の端末です。</p>
 
           <div class="actions">
-            <a class="btn" href="#design">設計を見る</a>
-            <a class="btn" href="#usage">動かしてみる</a>
+            <a class="btn" href="https://mask.branchead.com/install.sh"><code>curl -fsSL https://mask.branchead.com/install.sh | sh</code></a>
+            <a class="link" href="https://github.com/yf-1229/mask/blob/main/README.ja.md">ドキュメント ↗</a>
             <a class="link" href="https://github.com/yf-1229/mask/releases">リリース（deb・バイナリ）↗</a>
           </div>
 
@@ -602,20 +603,20 @@
         </div>
 
         <figure class="flow">
-          <figcaption>1回のやり取りで起きること（例の住所は皇居の所在地）</figcaption>
+          <figcaption>1つの仕事で起きること（例は架空の人物と番号）</figcaption>
           <div class="row">
             <span class="who">あなた</span>
-            <span class="what">佐藤美咲さんに 東京都千代田区千代田1-1 まで送って</span>
+            <span class="what">佐藤美咲さんに 090-4821-7736 まで連絡して（実名入りの原稿）</span>
           </div>
-          <div class="arrow"><span>↓ mask が置き換えて送る</span></div>
+          <div class="arrow"><span>↓ mask が置き換える — 外へ出るのはこの形だけ</span></div>
           <div class="row">
-            <span class="who">LLM</span>
-            <span class="what"><span class="tok">⟦人名1⟧</span>さんに <span class="tok">⟦住所2⟧</span> まで送って</span>
+            <span class="who">モデル</span>
+            <span class="what"><span class="tok">⟦人名7⟧</span>さんに <span class="tok">⟦電話3⟧</span> まで連絡して</span>
           </div>
-          <div class="arrow"><span>↓ 返事も記号のまま</span></div>
+          <div class="arrow"><span>↓ 戻り道はヴォールト — パスフレーズは人の端末で打つ</span></div>
           <div class="row">
             <span class="who">あなた</span>
-            <span class="what">佐藤美咲さん宛にご案内しました。（mask が元に戻して表示）</span>
+            <span class="what">実名が戻るのは、あなたの端末でだけ。モデルは疑似名しか持っていない</span>
           </div>
         </figure>
       </div>
@@ -623,61 +624,59 @@
 
     <section id="design" class="sec">
       <div class="sec-head">
-        <span class="cap">02 — 設計 · 置き場所</span>
-        <h2>実名と上流キーが<br>同居する場所を、<br>ひとつに閉じる。</h2>
+        <span class="cap">02 — 設計 · 境界の向き</span>
+        <h2>境界は、<br>行きと帰りの<br>2方向にある。</h2>
       </div>
       <div class="sec-body">
         <p class="sub">
-          mask の保証は、検出の精度だけに載っていません。守っているのは<b>置き場所</b>です。
-          実名・上流の API キー・対応表が同時に存在するのは、ゲートウェイの1プロセスだけ。
-          クライアントには <code>gateway.token</code> を配り、上流の鍵は渡しません。
-          そのプロセスを専用ユーザー / VM に置けば、外向きの出口はそこ1つに絞れます。</p>
+          1.x では、実名と上流のキーが同じ1プロセスで出会う場所を閉じるのが設計でした。
+          2.0 にその場所はありません。リクエストを中継するプロセスが無いので、境界は<b>向き</b>で決まります。
+          行きは、外へ出るのが疑似名だけであること。帰りは、戻り道が暗号化したヴォールトにあり、
+          その封を開けられるのが、パスフレーズを打ち込んだ人の端末だけであること。
+          判定役（設定したときだけ）がこのマシンに留まる理由も、これと同じ1つです —
+          見せる候補が<b>実値を運ぶ</b>からです。</p>
 
         <figure class="flow iso">
-          <figcaption>置き場所の設計 — 境界の内側にしか実名と鍵はない</figcaption>
+          <figcaption>向きごとの境界 — 出て行くのは疑似名だけ、戻るのは人の端末からだけ</figcaption>
           <div class="row">
             <span class="who">外側</span>
-            <span class="what">エージェント・エディタ・スクリプト<br>
-              <span class="tok">gateway.token</span> だけを持つ</span>
+            <span class="what">モデル・エージェント・共有先<br>
+              受け取るのは <span class="tok">⟦人名7⟧</span> だけ。実値も、戻り道も持たない</span>
           </div>
-          <div class="arrow"><span>↓ ループバック HTTP — 送るのは依頼と実名</span></div>
+          <div class="arrow"><span>↑ 行き — 置き換えた後の本文とファイルだけが出て行く</span></div>
           <div class="row inside">
             <span class="who">境界内</span>
-            <span class="what"><b>mask（専用ユーザー / VM）</b>
-              上流の API キー・対応表・辞書をここだけに置く</span>
+            <span class="what"><b>mask（単一バイナリ）</b>
+              実値・辞書・ヴォールトを置く唯一の場所</span>
           </div>
-          <div class="arrow"><span>↓ 上流の base_url へ（https なら TLS） — 出るのは疑似名だけ</span></div>
+          <div class="arrow"><span>↓ 帰り — 復元は、ヴォールトを開いた端末でだけ起きる</span></div>
           <div class="row">
-            <span class="who">上流</span>
-            <span class="what">LLM API — 受け取るのは <span class="tok">⟦人名1⟧</span> だけ</span>
+            <span class="who">あなた</span>
+            <span class="what">パスフレーズを打ち込んだ人にだけ、実名が戻る</span>
           </div>
         </figure>
 
         <dl class="kv">
-          <div><dt>外側</dt><dd>クライアントが持つのは <b>gateway.token</b> と base URL だけ。上流キーも対応表も無い</dd></div>
-          <div><dt>境界内</dt><dd>ゲートウェイが持つのは <b>上流の API キー・対応表・辞書</b>。対応表はプロセスメモリのみ</dd></div>
-          <div><dt>上流</dt><dd>LLM が受け取るのは <b>⟦人名1⟧</b> のような疑似名だけ。復元は境界内で起きる</dd></div>
+          <div><dt>行き</dt><dd>外へ出るのは <b>疑似名だけ</b>。書き出すバイトも、そのファイル名も、出力ゲートが読み直してから書かれる</dd></div>
+          <div><dt>帰り</dt><dd>戻り道は <b>ヴォールト</b>。パスフレーズは端末でしか打てない（フラグも環境変数もファイルも無い）</dd></div>
+          <div><dt>判定</dt><dd>設定したときだけ、<b>このマシン</b>。候補が実値を運ぶので、エンドポイントはループバック限定</dd></div>
         </dl>
 
         <div class="block">
-          <h3>隔離の梯子</h3>
-          <p class="sub">1〜2 段目は今日の実装で効いています。3 段目が置き場所（専用ユーザー / VM）、4 段目が設計の終端です。</p>
-          <ul class="plain">
-            <li><b>設定層 — base URL を差し替える</b><span>クライアントは <code>gateway.token</code> だけを持つ。上流の鍵はマシンの外へ渡さない。</span></li>
-            <li><b>環境層 — プロセスの中に閉じる</b><span>対応表はプロセスメモリのみで、ディスクにもログにも残らない。管理操作は端末に出たオペレータトークンが要り、<code>mask serve</code> はエージェントのシェルを拒否します。</span></li>
-            <li><b>OS 層 — 専用ユーザー / VM に置く</b><span>同じユーザーの悪意あるプロセスからも、鍵と対応表を読めなくする。ゲートウェイを隔離した実行環境に置き、外向きの出口をそこ1つにするのがこの段です。</span></li>
-            <li><b>終端 — 上流も手元に置く</b><span>梯子の最後。外へ出る値が、そもそも存在しなくなります。</span></li>
-          </ul>
+          <h3>境界は、プロセスではなく成果物になった</h3>
+          <p class="sub">1.x の境界は上流の API でした。2.0 にはリクエストがありません。守る対象は、mask が書いたもの —
+            疑似名の作業コピー、マスク済みのファイル、パイプへ出した本文 — と、判定を頼む相手です。
+            だから起動するものも、待ち受けるポートも、配るトークンもありません。
+            守るべきプロセスが無いことが、そのまま保証の一部になっています。</p>
         </div>
 
         <div class="block">
-          <h3>置き場所が保証になる理由</h3>
-          <ul class="plain">
-            <li><b>クライアントが持つのは、鍵ではない。</b><span>渡すのは <code>gateway.token</code> だけで、上流キーはクライアントの設定にも環境変数にも入りません。同じユーザーからの読み取りは、OS 層の段で切ります。</span></li>
-            <li><b>出口が1つに決まっている。</b><span>転送するのは既定で <code>/v1/chat/completions</code> と許可リストの経路だけ。未対応のエンドポイントは 403 で、別の形で実名が出ていく道がありません。</span></li>
-            <li><b>境界内へ入る手段が限られる。</b><span>管理チャネルは端末に出たオペレータトークンが要り、<code>Host</code> がループバックでなければ拒否。端末を持たない起動では、管理チャネルは開かず閉じます。</span></li>
-            <li><b>同じユーザーの覗き見は、OS 層で切る。</b><span>専用ユーザー / VM にゲートウェイを置けば、クライアント側の same-uid プロセスは鍵にも対応表にも届きません。</span></li>
-          </ul>
+          <h3>判定を手元に置く理由</h3>
+          <p class="sub">判定役に見せる候補は、規則でも辞書でも決まらなかった実値そのものです。だから <code>[judge]</code> の
+            エンドポイントは <code>127.0.0.1</code> / <code>::1</code> / <code>localhost</code> に限り、それ以外は設定を読む時点で拒否します。
+            <code>allow_remote = true</code> は「機械の外へ送る」と記録する人の判断で、利便性のスイッチではありません。
+            返るのは <code>confirm</code> / <code>reject</code> / <code>ambiguous</code> の3語で、タイムアウトも解析できない答えも
+            <code>ambiguous</code> — つまりマスクです。</p>
         </div>
       </div>
     </section>
@@ -688,79 +687,59 @@
         <h2>基本の機能は、<br>全部この1本に。</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">置き換える・戻す・漏らさない。そのために要るものが、単一バイナリに入っています。</p>
+        <p class="sub">置き換える・戻す・漏らさない。そのために要るものが、サーバーを立てずに1本のバイナリに入っています。</p>
 
         <div class="features">
           <article class="card">
-            <span class="cap">01 · 検出</span>
-            <h3>オフラインで検出する</h3>
-            <p>メール・電話・住所・口座・カード番号は規則で。名前は名字辞書540件と敬称での切れ目、そして手元の辞書で拾います。全角と半角は NFKC で畳んでから照合。モデルのダウンロードはありません。</p>
+            <span class="cap">01 · 片道</span>
+            <h3>置き換えて、終わりにする</h3>
+            <p>クイックマスクは隣に <code>_masked</code> を書きます。対応表はそのプロセスのメモリにしか無く、プロセスと一緒に消えるので出力は復元できません。ディスクに残る対応表もありません。</p>
+            <pre><code>mask notes.md          <span class="c"># 隣に notes_masked.md</span>
+mask '090-1234-5678'   <span class="c"># 文字列は stdout へ</span>
+mask &lt; notes.md        <span class="c"># stdin から</span></code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">02 · 置換と復元</span>
-            <h3>記号にして、戻す</h3>
-            <p><code>messages[].content</code> と <code>tool_calls[].function.arguments</code> を書き換え、応答のトークンを復元します。対応はプロセスメモリだけ。</p>
+            <span class="cap">02 · 往復</span>
+            <h3>作業コピーと、戻り道</h3>
+            <p><code>mask RAW/ WORK/</code> は疑似名だけの作業コピーを書き、対応表をヴォールトに記録します。戻すのは <code>mask restore</code> — 人の端末で、パスフレーズを打ったときだけです。</p>
+            <pre><code>mask RAW/ WORK/              <span class="c"># 疑似名の作業コピー</span>
+mask restore WORK/notes.md   <span class="c"># 人の端末で戻す</span></code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">03 · 入口</span>
-            <h3>三つの入口、ひとつの保証</h3>
-            <p>既存のハーネスは base URL を変えるだけ。どの入口も同じマスク層と同じリークゲートを通ります。</p>
-            <pre><code><span class="c"># OpenAI 互換</span>
-POST /v1/chat/completions
-<span class="c"># Anthropic 互換</span>
-POST /v1/messages
-<span class="c"># シェル</span>
-mask chat "…"</code></pre>
+            <span class="cap">03 · 検出</span>
+            <h3>モデルを落とさずに検出する</h3>
+            <p>メール・電話・住所・口座・カード番号は規則で。名前は名字辞書（540件以上）と敬称での切れ目、そして手元の辞書で拾います。全角と半角は NFKC で畳んでから照合。モデルのダウンロードは無く、起動は即時です。</p>
           </article>
 
           <article class="card">
-            <span class="cap">04 · リークゲート</span>
-            <h3>戻せないなら、送らない</h3>
-            <p>送信の直前に本文・キー・転送ヘッダを丸ごと検査します。そのセッションで検出した実値が1つでも残っていれば、リクエストごと棄却（既定 <code>block</code>）。判定は whole-word なので、長い語の中の一致は再出現として扱いません。</p>
+            <span class="cap">04 · 出力ゲート</span>
+            <h3>書く前に、バイトも名前も読み直す</h3>
+            <p>書き出すバイトはすべて、NFKC で畳んで whole-word で読み直します。セッションが束ねた実値が1つでも残っていれば — あるいはその値が<b>これから作るファイル名</b>に入っていれば（<code>山田太郎.md</code> → <code>山田太郎_masked.md</code>）— その出力は書かず、エクスポートは止まり（ヴォールトも更新せず）、exit 1。<code>warn</code> モードはありません。</p>
           </article>
 
           <article class="card">
-            <span class="cap">05 · 経路</span>
-            <h3>通さない経路を、既定にする</h3>
-            <p>未対応のエンドポイントは 403。許可リストに足した経路だけが転送されます。embeddings のような PII を運びうるスキーマに、道が開かない構造です。</p>
+            <span class="cap">05 · 判定</span>
+            <h3>決まらない候補だけ、手元で聞く</h3>
+            <p><code>[judge]</code> は任意です。ローカルの OpenAI 互換エンドポイントか、任意のローカルコマンド（候補は stdin、判定は stdout に1語）。未設定でも動きます — 曖昧な候補はマスクして報告する、という走らせ方です。</p>
           </article>
 
           <article class="card">
-            <span class="cap">06 · 辞書</span>
-            <h3>珍しい名前は、登録する</h3>
-            <p><code>mask dict add 山田太郎</code> で <code>dictionary.tsv</code> に追記。稼働中のゲートウェイは再起動なしで追加を反映します（削除の反映だけは再起動待ち）。<code>mask audit</code> は手元の文書の取りこぼし候補を行番号で示します。</p>
+            <span class="cap">06 · 画像</span>
+            <h3>画素は、写さない</h3>
+            <p>エクスポートで画素は外へ出さず、コピーもしません。<code>--features ocr</code> のビルドとモデル置き場があるときだけ、画像内のテキストを読んで同じ検出器に通し、マスク済みのテキストを隣に書きます。読めない画像・大きすぎる画像（25MP / 32MiB 超）・文字の無い画像は除外して数えます。</p>
           </article>
 
           <article class="card">
-            <span class="cap">07 · 画像</span>
-            <h3>画像は既定で出さない</h3>
-            <p><code>gateway.images = "drop"</code>。画素は外へ出ず、代わりに中立的な注記だけが渡ります。<code>ocr</code> は opt-in で、画像内のテキストを検出してから画素は捨て、モデルにはマスク済みのテキストだけを渡します。</p>
-          </article>
-
-          <article class="card">
-            <span class="cap">08 · ハンドオフ</span>
-            <h3>対応表は、封緘して渡す</h3>
-            <p>共有するのは暗号文（<code>.maskbox</code>）だけ。argon2id と XSalsa20-Poly1305、TTL・試行上限・単回使用。復号は受け手のゲートウェイの中で完結します。</p>
-          </article>
-
-          <article class="card">
-            <span class="cap">09 · ヴォールト</span>
-            <h3>ゲートウェイ無しの境界</h3>
-            <p>エージェントに読ませるディレクトリには疑似名だけを置き、戻り道は暗号化したヴォールトに。開けるのは人の端末だけです。</p>
-            <pre><code>mask RAW/ WORK/      <span class="c"># 疑似名だけを書き出す</span>
-mask restore WORK/notes.txt</code></pre>
-          </article>
-
-          <article class="card">
-            <span class="cap">10 · インジケータ</span>
-            <h3>数字で確かめられる</h3>
-            <p>各応答のヘッダと <code>mask status</code> に、置換・復元・未復元の件数とリークゲートの判定が出ます。値そのものは出しません。</p>
-            <pre><code>X-Mask-Masked: 2
-X-Mask-Restored: 2
-X-Mask-Unresolved: 0
-X-Mask-Leak-Gate: block</code></pre>
+            <span class="cap">07 · レポート</span>
+            <h3>出るのは、数字だけ</h3>
+            <p>検出数・除外の理由・取りこぼし候補の行番号・ゲートの判定。どのレポートにも値は入りません。生値が出るのは <code>mask check --explain</code>（ローカル限定のオプトイン）と、曖昧な候補を人に聞く確認プロンプトだけです。どちらも端末に出す前に制御文字をエスケープするので、文書が端末の描画やクリップボードを動かすことはできません。</p>
+            <pre><code><span class="c">$</span> mask check '090-4821-7736 まで連絡'
+⟦電話167⟧ まで連絡
+[mask check]
+  ● detected edge   1 entities  (電話 1)
+  ● ready          ⟦token⟧ is what replaces a value  (12 chars)</code></pre>
           </article>
         </div>
       </div>
@@ -772,12 +751,12 @@ X-Mask-Leak-Gate: block</code></pre>
         <h2>まず、これだけ。</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">ツールチェーンがなくても入ります。上流の API キーは、置いた場所から動きません。</p>
+        <p class="sub">入れて、点検して、1回マスクする。上流のキーも、待ち受けるポートも、この手順には出てきません。</p>
 
         <ol class="steps">
           <li class="step">
             <div>
-              <h3>入れて、起動する</h3>
+              <h3>入れる</h3>
               <pre><code><span class="c"># Debian / Ubuntu</span>
 curl -fsSLO https://github.com/yf-1229/mask/releases/latest/download/mask_amd64.deb
 sudo apt install ./mask_amd64.deb
@@ -785,34 +764,35 @@ sudo apt install ./mask_amd64.deb
 <span class="c"># Linux / macOS はこれ1行</span>
 curl -fsSL https://mask.branchead.com/install.sh | sh
 
-<span class="c"># 設定はチェックアウトの外へ（上流キーが入るため）</span>
-mkdir -p ~/.config/mask
-curl -fsSL https://raw.githubusercontent.com/yf-1229/mask/main/mask.toml.example \
-  -o ~/.config/mask/mask.toml
-chmod 600 ~/.config/mask/mask.toml
-<span class="c"># upstream.base_url / upstream.api_key を編集</span>
-mask serve</code></pre>
+<span class="c"># cargo から入れる場合（crates.io の `mask` は別プロジェクト）</span>
+cargo install mask-gateway</code></pre>
+              <p><code>install.sh</code> は公開された <code>SHA256SUMS</code> と照合し、合わなければ入れません。
+                中身を先に読みたいときは <code>sh install.sh --dry-run</code>。どの入れ方でも、入るのは <code>mask</code> 1本です。</p>
             </div>
           </li>
           <li class="step">
             <div>
-              <h3>接続先を、mask に向ける</h3>
-              <pre><code><span class="c"># OpenAI 互換のツール</span>
-export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
-
-<span class="c"># Claude Code</span>
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-export ANTHROPIC_API_KEY=&lt;gateway.token&gt;</code></pre>
+              <h3>設定とヴォールトを用意する</h3>
+              <pre><code>mask setup          <span class="c"># 設定と辞書を書く（mode 600）</span>
+mask setup --vault  <span class="c"># 復元のためのヴォールトを作る</span>
+mask setup --check  <span class="c"># 姿勢を点検する（何も書かない）</span></code></pre>
+              <p><code>setup --check</code> が医者の役です。設定を読み、合成のサンプルでマスクを実演し、
+                判定役が設定されていれば1回だけ尋ねます。書き込みはしません。</p>
+              <pre><code>● masking       works — sample → 「⟦人名162⟧さんに ⟦電話199⟧ で連絡する」  (2 entities, no network)
+● judge         not configured — ambiguous candidates are masked and reported
+● images        no model directory — images are excluded, pixels are never copied</code></pre>
             </div>
           </li>
           <li class="step">
             <div>
-              <h3>あとは普段どおり使う</h3>
-              <p>いつもどおり名前を書けば、外へ出るのは記号だけです。ターミナルからは
-                <code>mask chat "…"</code>、送る前に何が置き換わるか見たいときは
-                <code>mask check "…"</code>。珍しい名前を登録するときは
-                <code>mask dict add …</code>。設定は <code>mask setup</code> が1回で書き、
-                <code>mask setup --check</code> が姿勢を点検します。</p>
+              <h3>1回、マスクする</h3>
+              <pre><code>mask notes.md               <span class="c"># 片道: 隣に notes_masked.md</span>
+mask check '090-1234-5678'  <span class="c"># 先に何が置き換わるか見る</span>
+mask audit notes.md         <span class="c"># 取りこぼし候補を行番号で</span></code></pre>
+              <p>片道で足りるなら、ここで終わりです。戻り道が要るなら書き出しへ —
+                <code>mask RAW/ WORK/</code> は対応表をヴォールトに記録するので、あとから
+                <code>mask restore</code> で戻せます。珍しい名前は <code>mask dict add …</code> で辞書に入れてください。
+                取りこぼしを CI で止めるなら、<code>mask audit --strict</code> が exit 1 で答えます。</p>
             </div>
           </li>
         </ol>
@@ -822,67 +802,72 @@ export ANTHROPIC_API_KEY=&lt;gateway.token&gt;</code></pre>
     <section id="examples" class="sec">
       <div class="sec-head">
         <span class="cap">05 — 具体的な例</span>
-        <h2>1リクエストが、<br>こう往復する。</h2>
+        <h2>作業コピーが、<br>こう回る。</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">実名はゲートウェイの外に出ず、疑似名だけが LLM へ。応答は手元で実名に戻ります。以下は実際の入出力の例です。</p>
+        <p class="sub">実名のままの木から、疑似名の作業コピー、エージェントの作業、そして人の端末での復元へ。最後の1つは、戻り道を意図的に持たない形です。以下は実際のコマンドと、その出力の形です。</p>
 
         <div class="examples">
           <article class="card">
-            <span class="cap">01 · CLIENT</span>
-            <h3>入力 — 実名入り</h3>
-            <p>ユーザーはいつも通り、実名で依頼します。</p>
-            <pre><code><span class="c">$</span> mask chat "佐藤美咲さんに 090-4821-7736 まで連絡して"</code></pre>
-            <p>上流へ送る JSON の <code>content</code> は、送信前に書き換わります。</p>
-            <pre><code>{
-  <span class="c">// 上流へ送られるペイロード</span>
-  "messages": [{
-    "role": "user",
-    "content": "⟦人名7⟧さんに ⟦電話3⟧ まで連絡して"
-  }]
-}</code></pre>
+            <span class="cap">01 · 元の木</span>
+            <h3>実名のままの RAW/</h3>
+            <p>ここは何も変えません。書き出すのは WORK/ の側だけです。</p>
+            <pre><code>RAW/
+  notes.md            <span class="c"># 打ち合わせ、名前、番号</span>
+  contacts.md
+  drafts/mail.md
+  drafts/summary.md
+  assets/board.png    <span class="c"># 画像</span>
+  vendor/report.pdf   <span class="c"># バイナリ</span>
+  drafts/latest       <span class="c"># シンボリックリンク</span></code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">02 · GATEWAY</span>
-            <h3>マスク — 疑似名へ</h3>
-            <p>検出した実値を、この応答だけの一意なトークンへ置換します。</p>
-            <pre><code><span class="c">$</span> mask check "090-4821-7736"
-⟦電話3⟧</code></pre>
-            <p>置換した数はレスポンスヘッダで確認できます。</p>
-            <dl class="kv">
-              <div><dt>X-Mask</dt><dd><b>on</b></dd></div>
-              <div><dt>X-Mask-In</dt><dd><b>v1/messages</b> — 通った入口</dd></div>
-              <div><dt>X-Mask-Masked</dt><dd><b>2</b> — 人名と電話</dd></div>
-              <div><dt>X-Mask-Leak-Gate</dt><dd><b>block</b></dd></div>
-            </dl>
+            <span class="cap">02 · 書き出し</span>
+            <h3>mask RAW/ WORK/</h3>
+            <p><code>cp</code> の形で、疑似名にした作業コピーを書きます。テキストになるファイルはマスクされ、対応表はヴォールトへ。保証できないものは除外して、1件ずつ名前を出します。</p>
+            <pre><code><span class="c">$</span> mask RAW/ WORK/
+[mask export] 4 masked, 3 excluded, 0 copied verbatim → WORK/
+  excluded assets/board.png — image (no OCR engine for this build or its model files are missing; pixels are never copied); --copy-unknown copies it verbatim
+  excluded vendor/report.pdf — binary (not UTF-8 text; its type cannot be vouched for); --copy-unknown copies it verbatim
+  excluded drafts/latest — symlink (never followed)
+[mask export] vault: 9 new binding(s), 9 record(s) total (a token the vault already held keeps its value; a clash would have failed this export)
+[mask export] the source tree was not modified; `mask restore FILE` resolves the pseudonyms (a human's terminal, the vault passphrase)</code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">03 · LLM API</span>
-            <h3>応答 — 疑似名のまま</h3>
-            <p>LLM が見るのは疑似名だけ。実値は渡りません。</p>
-            <pre><code>{
-  "content": [{
-    "type": "text",
-    "text": "⟦人名7⟧さん宛にご案内を送りました。折り返し ⟦電話3⟧ までご連絡ください。"
-  }]
-}</code></pre>
-            <dl class="kv">
-              <div><dt>X-Mask-Restored</dt><dd><b>2</b> — 復元したトークン</dd></div>
-              <div><dt>X-Mask-Nonce</dt><dd><b>734dc18c9d7a</b> — 応答ごとに鋳造</dd></div>
-              <div><dt>X-Mask-Unresolved</dt><dd><b>0</b> — 未復元なし</dd></div>
-            </dl>
+            <span class="cap">03 · 作業</span>
+            <h3>エージェントは WORK/ だけを見る</h3>
+            <p>読むのは <span class="tok">⟦人名7⟧</span> と <span class="tok">⟦電話3⟧</span>。書くのも、記録するのも疑似名のままなので、手元に残るものにも実値は入りません。</p>
+            <pre><code><span class="c">$</span> head -2 WORK/notes.md
+金曜までに ⟦人名7⟧ へ案内を送る。
+折り返しは ⟦電話3⟧。</code></pre>
           </article>
 
           <article class="card">
-            <span class="cap">04 · CLIENT</span>
-            <h3>復元 — 手元で実名へ</h3>
-            <p>帰り道でトークンを実名に戻してから、画面に表示します。</p>
-            <pre><code><span class="c">$</span> mask chat "佐藤美咲さんに 090-4821-7736 まで連絡して"
-佐藤美咲さん宛にご案内を送りました。折り返し 090-4821-7736 までご連絡ください。
-<span class="c">[mask] masked 2 / restored 2 / unresolved 0</span></code></pre>
-            <p>マッピングはプロセス内メモリのみ。ディスクにも外部にも出ません。</p>
+            <span class="cap">04 · 戻す</span>
+            <h3>戻り道は、人の端末で</h3>
+            <p>結果は疑似名のままです。解くのは人の行為 — パスフレーズを打ち、短い窓のあいだだけ封が開きます。<code>mask restore</code> はエージェントのシェルを拒否し、持ち主を証明できない切り離されたプロセスも同じ扱いにします。</p>
+            <pre><code><span class="c">$</span> mask restore WORK/notes.md
+<span class="c">（パスフレーズは端末で入力する）</span>
+金曜までに 山田太郎 へ案内を送る。
+折り返しは 090-4821-7736。
+[mask restore] 2 token(s) resolved, 0 unresolved, 9 record(s) in the vault</code></pre>
+            <p><code>-o FILE</code> で書き出すこともできます。書き込みは原子的に、mode 600 で。</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">05 · 片道</span>
+            <h3>戻せないことが、仕様</h3>
+            <p>クイックマスクは対応表をプロセスの中に置いたまま終わります。</p>
+            <pre><code><span class="c">$</span> mask notes.md
+● quick mask       notes.md → notes_masked.md  (46 chars)
+  entities        2  (メール 1, 電話 1)
+● suspicious      0
+  one-way: this table lives in this process only — the masked text cannot be restored. `mask RAW/ WORK/` (with a vault) is the route that keeps the way back.</code></pre>
+            <p><code>notes_masked.md</code> を <code>mask restore</code> に渡しても、その対応表はもう存在しません。
+              戻せない代わりに、ディスクに残って盗まれる対応表もありません。戻り道が要るときは、
+              最初から書き出し（<code>mask RAW/ WORK/</code>）を使ってください。</p>
           </article>
         </div>
       </div>
@@ -894,33 +879,64 @@ export ANTHROPIC_API_KEY=&lt;gateway.token&gt;</code></pre>
         <h2>なぜ漏れないかを、<br>構造で示す。</h2>
       </div>
       <div class="sec-body">
-        <p class="sub">検出の精度に頼らず、仕組みとして漏れを止めています。</p>
+        <p class="sub">検出の精度に頼らず、仕組みとして漏れを止めています。起動するプロセスも、待ち受けるポートもありません。</p>
 
         <div class="block">
           <h3>一つの保証</h3>
-          <p class="sub">セッションが一度でも検出した値は、どのフィールド、どの経路、どのヘッダからも外へ出ません。検出し損ねた値は検出層の仕事で、カナリアテストが回帰を止めます。</p>
+          <p class="sub">セッションが一度でも検出した値は、どのファイルにも、どのパイプにも、どの作業コピーにも書かれません。
+            書き出す直前に読み直す層があり、それが当たれば書かずに exit 1 で終わります。検出し損ねた値は検出層の仕事で、カナリアテストが回帰を止めます。</p>
         </div>
 
         <div class="block">
-          <h3>守り方</h3>
+          <h3>検出の層</h3>
           <ul class="plain">
-            <li><b>マスキング層</b><span>本文は文字列もパーツも、<code>tool_calls</code> の引数も再帰的に歩いて置き換えます。全角と半角は NFKC で同じ実体に畳みます。</span></li>
-            <li><b>既定拒否のルーティング</b><span>転送するのは既定の入口と許可リストの経路だけ。それ以外は 403。</span></li>
-            <li><b>送信前のリークゲート</b><span>本文・キー・転送ヘッダを送信直前に検査し、実値が残っていればリクエストごと棄却（fail-closed）。</span></li>
-            <li><b>gateway.token</b><span>クライアントは自分の API キーとしてこれを提示します。比較は定数時間。LAN に開くときの保護になります。</span></li>
-            <li><b>カナリアテスト</b><span>モックの上流が受け取ったバイト列に既知の PII が無いことを、3プラットフォームの CI で検証します。</span></li>
+            <li><b>規則</b><span>メール・電話（ハイフン・括弧・全角）・住所・口座・カード番号。境界を見るので、日付が電話番号になることはありません。</span></li>
+            <li><b>辞書</b><span><code>dictionary.tsv</code>（用語&lt;TAB&gt;タイプ）。最長一致で、同点は信頼の高い層が勝ちます。設定された辞書が読めないときはエラーで、空の辞書として扱いません — 静かにマスクが減るのが一番悪い結果だからです。読むのは各コマンドの開始時に1回だけ。動き続けるプロセスが無いので、読み直しもありません。</span></li>
+            <li><b>組み込みの名前検出</b><span>オフラインの名字辞書（540件以上）と、敬称・機能語で切れる名前拡張。モデルのダウンロードも、待ち時間もありません。</span></li>
+            <li><b>保守層（suspect）</b><span>どの規則も取らなかった範囲を <code>Source::Suspect</code> として拾います — 敬称の前の漢字2〜4文字（<code>鈴木一郎様</code>）と、文章とは思えない32文字以上のランダムな文字列（鍵の形）。過剰マスクはこのプロジェクトが選ぶ失敗の向きで、しかも可視です。報告が件数を出し、<code>--strict</code> が exit 1 になり、判定役はまさにこの範囲に尋ねられます。</span></li>
+          </ul>
+        </div>
+
+        <div class="block">
+          <h3>出力ゲート</h3>
+          <p class="sub">書くバイトは、すべて読み直します。NFKC で畳み、whole-word で、そのセッションが束ねた実値と突き合わせる。
+            1件でも当たれば、その出力は書きません — エクスポートはそこで止まり、ヴォールトも更新せず、コマンドは exit 1 です。
+            同じ検査を、<b>これから作るファイル名</b>にも掛けます。名前は文章ではないので whole-word の免罪は使わず、<code>_</code> や <code>.</code> が隣に来る <code>山田太郎_masked.md</code> も当たりです。
+            値が長い数字の途中にある場合（<code>090-1234-5678</code> が <code>090-1234-56785</code> の中）も当たりで、「長い単語の一部」として見逃しません。
+            報告は行番号（名前については中身を伏せたラベル）と <code>sha256:</code> の接頭辞だけで、値は出しません。<code>warn</code> モードも、それを足すフラグもありません。</p>
+        </div>
+
+        <div class="block">
+          <h3>既定は、拒否する側</h3>
+          <ul class="plain">
+            <li><b>読めない辞書はエラー</b><span>設定された辞書が読めないなら、走りません。</span></li>
+            <li><b>タイムアウトは曖昧</b><span>判定役の無応答・異常終了・解析できない答えは <code>ambiguous</code>、つまりマスク。黙って <code>reject</code> になる道はありません。</span></li>
+            <li><b>容量を超えたら失敗</b><span>1コマンドが束ねられるのは既定256件。超えたら ID を使い回さず、コマンドごと失敗します。</span></li>
+            <li><b>保証できないファイルは除外</b><span>読めない画像・UTF-8 でないファイル・シンボリックリンクは写さず、1件ずつ理由を出します。<code>--copy-unknown</code> は「中身を見ずに写す」と記録する人の判断です。</span></li>
+            <li><b>エージェントのシェルは拒否</b><span>書き出し・<code>setup</code>・<code>restore</code> は、AI エージェントのシェル（環境変数と親プロセスの連鎖）を拒否します。連鎖が読めないとき — 端末から切り離す二重 fork、読めない <code>/proc</code>、<code>/proc</code> を持たないビルド — は「人間」ではなく<b>「証明できない」</b>として扱い、制御端末が無ければ拒否します。例外は <code>--allow-agent-host</code> というフラグだけで、1.x の環境変数はありません。読み取り専用の <code>check</code> / <code>audit</code> / クイックマスクはどこでも走ります。</span></li>
+          </ul>
+        </div>
+
+        <div class="block">
+          <h3>ヴォールトの暗号と、人の端末</h3>
+          <ul class="plain">
+            <li><b>argon2id + XSalsa20-Poly1305</b><span>鍵導出は argon2id（1回あたり 256MiB、MODERATE）、封は XSalsa20-Poly1305。1.x の封筒の暗号はライブラリ（<code>mask::sealed</code>）として残り、ヴォールトはその上に載っています。</span></li>
+            <li><b>封のコストにも上限がある</b><span>コストはファイル自身が持つので、読む側は認証の前にその分を払います。だから読む側に上限を置きました — メモリ 1GiB・8パスまで、コンテナは復号の前にサイズ（512MiB）で弾きます。上限外・壊れたコンテナは、間違ったパスフレーズと同じ試行回数を消費します（無料で何度でも試せる道はありません）。</span></li>
+            <li><b>パスフレーズは端末でしか打てない</b><span>フラグも、環境変数も、ファイルの形もありません。開いているのは短い窓（60秒）だけで、その後はゼロ化されます。echo を止める <code>stty</code> は <code>/bin/stty</code> か <code>/usr/bin/stty</code> の絶対パスだけで、他のアカウントが書ける場所は使いません。止められないホストでは、打った文字が表示されるくらいならパスフレーズを聞かない側に倒します。</span></li>
+            <li><b>10回間違えれば閉じる</b><span>失敗の数はヴォールトで1つ。数え直すにはカウンタを手で消すしかなく、それを代行するコマンドはありません。カウンタを書き出せないときは、回数が保証できないので開かずに拒否します。</span></li>
+            <li><b>書き込みは原子的に、所有者だけ</b><span>一時ファイルは予測できない名前で排他的に作られ、できた瞬間から mode 600（ヴォールトのディレクトリは 700）。名前を変えるのが commit 点で、読み手が中途半端なファイルを見ることはありません。辞書がシンボリックリンクなら、黙って置き換えずに拒否します。</span></li>
           </ul>
         </div>
 
         <div class="block">
           <h3>数字で確かめる</h3>
-          <p class="sub">各応答の <code>X-Mask-*</code> ヘッダと <code>mask status</code> に、置換・復元した件数が出ます。ログにも拒否の応答にも、値は書きません。</p>
-          <pre><code>X-Mask: on
-X-Mask-In: v1/messages
-X-Mask-Masked: 2
-X-Mask-Restored: 2
-X-Mask-Unresolved: 0
-X-Mask-Leak-Gate: block</code></pre>
+          <p class="sub">どのコマンドも、stderr に件数と行番号を出します。値はログにも報告にも入りません（端末に出すときは制御文字をエスケープします）。</p>
+          <pre><code><span class="c">$</span> mask audit --no-output creds.md
+● audit           creds.md  (61 chars)
+  entities        1  (電話 1)
+● suspicious      1  (names before an honorific, key-shaped strings)
+    line 1
+  next            `mask dict add &lt;term&gt; person` and re-run: the span stays as it is until then</code></pre>
         </div>
       </div>
     </section>
@@ -932,17 +948,18 @@ X-Mask-Leak-Gate: block</code></pre>
       </div>
       <div class="sec-body">
         <ul class="plain">
-          <li><b>一度も検出できなかった値は止められません。</b><span>それを見つけるのが検出層の仕事で、カナリアテストが回帰を防ぎます。<code>mask audit</code> は手元の文書の取りこぼし候補（敬称前にある未マスクの名前）を行番号で示します。</span></li>
-          <li><b>人名検出は辞書ベースです。</b><span>統計モデルではありません。珍しい名前は <code>mask dict add 山田太郎</code> で登録してください。稼働中のゲートウェイは再起動なしで追加分を反映します（削除の反映だけは再起動まで待ちます）。</span></li>
-          <li><b>同じユーザーの悪意あるプロセスまでは、既定の設定で止まりません。</b><span>クライアントと同じユーザーで動くプロセスは、ゲートウェイのメモリを覗こうとします。専用ユーザー / VM にゲートウェイを置くのが、そのための段です（設計の 3 段目）。</span></li>
-          <li><b>base URL を変えられないサービスは対象外です。</b><span>ChatGPT の web 版など、間に立てないものは通りません。</span></li>
-          <li><b>mask 自身は TLS を終端しません。</b><span>クライアントとゲートウェイの間は、ループバックの平文 HTTP です。TLS がかかるのは上流との通信だけで、<code>upstream.base_url</code> が <code>https://</code> のときに rustls が使われます。<code>gateway.host</code> を LAN に開く場合、その区間も平文です（<code>gateway.token</code> は認証であって暗号化ではありません）。</span></li>
-          <li><b>許可リストに足した経路は、マスクされずに通過します。</b><span>リークゲートは効いたままです。PII を運びうるスキーマ（embeddings など）を足すときは注意してください。</span></li>
+          <li><b>辞書に無い名前は、登録するまで拾えません。</b><span>名前の検出は辞書ベースで、統計モデルではありません。珍しい名前は <code>mask dict add 山田太郎</code> で登録してください。規則にも辞書にも掛からなかった値は、そもそも検出されません — カナリアテストは回帰を止める網で、網羅の証明ではありません。</span></li>
+          <li><b>リレーはありません。</b><span>接続先を差し替えられないハーネスや、1つのホストで通信を中継しなければならない構成は、2.0 の対象外です。互換フラグも、足す予定もありません — リレーは別の脅威モデルで、この設計の機能ではないからです。必要なら 1.x に留まってください（1.x はメンテナンスされません）。</span></li>
+          <li><b>画像は、<code>ocr</code> ビルドが要ります。</b><span>素のビルドは画像を除外して数えるだけで、中は読みません。読ませたいときは <code>--features ocr</code> とモデル置き場が要ります。それでも OCR は検出器の届く範囲を広げるだけで、画像が安全だという証明にはなりません。</span></li>
+          <li><b>判定には、ローカルのモデルかコマンドが要ります。</b><span>クラウドの API は使えません（設定を読む時点で拒否されます）。モデルを用意しない選択も正しく、そのとき曖昧な候補は全部マスクされます — 安全側ですが、過剰マスクは増えます。</span></li>
+          <li><b>復元は、人の端末の行為です。</b><span>パスフレーズを失えば、ヴォールトも失います。回復コードはありません — 回復の道は2本目の鍵だからです。エージェントのシェルからは <code>restore</code> を走らせられません。</span></li>
+          <li><b>切り離したプロセスは、端末が無いと拒否されます。</b><span>系譜が読めない（二重 fork、読めない <code>/proc</code>）かつ制御端末が無い実行は、エージェントのシェルと同じ扱いで拒否されます。コンテナのエントリポイントやデタッチしたジョブから書き出し・<code>setup</code>・<code>restore</code> を回すなら、<code>--allow-agent-host</code> を明示してください。安全側の既定を、都合で1回だけ外す形です。</span></li>
+          <li><b>確認プロンプトの <code>[d]</code> は、辞書の設定が要ります。</b><span>登録先は <code>[mask].dictionary</code> です。未設定なら「登録できません」と言って候補をマスクします — 読み手が読まない <code>dictionary.tsv</code> を黙って作ることはしません。</span></li>
         </ul>
 
         <div class="block">
           <h3>もっと詳しく</h3>
-          <p class="sub">設定項目・封筒（暗号化した対応表の受け渡し）・脅威モデルは README と SECURITY にあります。</p>
+          <p class="sub">設定項目・判定役・脅威モデルは README と SECURITY にあります。ここに書いた保証は、テストで固定されています。</p>
           <div class="actions">
             <a class="btn" href="https://github.com/yf-1229/mask/blob/main/README.ja.md">README を読む ↗</a>
             <a class="link" href="https://github.com/yf-1229/mask/blob/main/SECURITY.md">セキュリティ ↗</a>

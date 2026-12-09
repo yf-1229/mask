@@ -9,10 +9,10 @@
 //! - [`UserDictionary::parse_report`] reports what could not be used as counts
 //!   and line numbers only — never values — so `mask dict check` can fail on a
 //!   typo instead of silently shrinking recall.
-//! - [`UserDictionary::merge_additive`] is the reload rule: additions and type
-//!   changes apply, removals wait for a restart. A running gateway therefore
-//!   only ever gains coverage when the file changes; a reload cannot be used to
-//!   quiet detection.
+//! - [`UserDictionary::merge_additive`] is the reload rule for an embedder that
+//!   keeps a table alive across edits: additions and type changes apply,
+//!   removals wait for a restart, so a reload cannot be used to quiet detection.
+//!   The CLI needs no reload — it reads the file once, when a command starts.
 //! - [`append_or_update`] is the one writer: it validates the term, preserves
 //!   comments and line endings, and replaces the file atomically so a reader
 //!   never sees half a line.
@@ -126,11 +126,12 @@ impl UserDictionary {
 
     /// Load TSV lines: `<term>\t<type>`. A missing file yields an empty
     /// dictionary (same as the reference implementation).
+    /// Read the file. A path the config names but that does not exist is an
+    /// error, not an empty dictionary: running without the operator's terms
+    /// would quietly mask less than they set up, and that is the failure this
+    /// project refuses to make silent.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path: PathBuf = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Ok(UserDictionary::new());
-        }
         let text = std::fs::read_to_string(&path)?;
         Ok(Self::parse(&text))
     }
@@ -344,6 +345,13 @@ pub fn append_or_update(path: &Path, term: &str, kind: EntityType) -> io::Result
 }
 
 /// Replace `path` with `text` atomically (same directory, temp file + rename).
+///
+/// The dictionary holds the operator's cleartext terms, so the rewrite follows
+/// the same rules as the rest of the crate's private writers: a random leaf
+/// created exclusively (no pre-existing entry and no planted symlink can be
+/// opened), the mode applied to the created handle and then proven, the temp
+/// removed on every error path, and a symlinked dictionary refused instead of
+/// silently replaced.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
 
@@ -357,31 +365,76 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
             "dictionary path has no file name",
         )
     })?;
-    let temp = parent.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        let mut file = std::fs::File::create(&temp)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the dictionary path is a symlink; name its target instead",
+            ));
+        }
+    }
+    // A dictionary the operator made 0600 stays 0600 across a rewrite; a new one
+    // is created 0600 (it holds real names). The mode comes from the existing
+    // file's metadata, read through lstat semantics above. Only the Unix open
+    // below takes a mode, so the mode is only computed there.
+    #[cfg(unix)]
+    let mode = std::fs::metadata(path)
+        .map(|metadata| {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o777
+        })
+        .unwrap_or(0o600);
+    let mut collided = 0u32;
+    let (temp, mut file) = loop {
+        let candidate = parent.join(format!(
+            ".{}.{}.tmp",
+            name.to_string_lossy(),
+            crate::replace::random_hex(8)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        // Exclusive creation is the whole guard: nothing at that name is opened
+        // or followed, so there is no temp path to pre-occupy.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && collided < 16 => {
+                collided += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| -> io::Result<()> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-    }
-    // A dictionary the operator made 0600 stays 0600 across a rewrite; a new
-    // one is created 0600 on Unix from the start (it holds real names).
-    // `if let … else` rather than `match`: the `else` branch only has a body on
-    // Unix, so on Windows the match form is a single-arm `match` and clippy
-    // rejects it under `-D warnings`. The behaviour is unchanged either way.
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&temp, metadata.permissions());
-    } else {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+            // fchmod on this very handle, then prove it.
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            let actual = file.metadata()?.permissions().mode() & 0o777;
+            if actual != mode {
+                return Err(io::Error::other(format!(
+                    "refusing to commit a dictionary with mode {actual:o}"
+                )));
+            }
         }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
     }
-    std::fs::rename(&temp, path)
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Convenience: build a dictionary from an iterator of `(term, type name)`.

@@ -31,20 +31,23 @@ fn python_available() -> bool {
 /// Run the guard with a payload. `data` is a fresh PLUGIN_DATA directory per
 /// test, so markers cannot leak between cases.
 fn run(payload: Value, data: &Path, policy: Option<&str>) -> std::process::Output {
+    // Enforcement keys are read from the plugin's own policy file only, so the
+    // test's copy gets a root of its own; `data` stays the data directory.
+    let root = data.join("plugin-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut text = "allow_env_binary = true\n".to_string();
     if let Some(policy) = policy {
-        std::fs::write(data.join("policy.toml"), policy).unwrap();
+        text.push_str(policy);
     }
+    std::fs::write(root.join("policy.toml"), text).unwrap();
     let mut child = Command::new("python3")
         .arg(script())
-        .env(
-            "PLUGIN_ROOT",
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("harness")
-                .join("mask-guard"),
-        )
+        .env("PLUGIN_ROOT", &root)
         .env("PLUGIN_DATA", data)
         .env("MASK_GUARD_MASK_BIN", env!("CARGO_BIN_EXE_mask"))
-        .env_remove("MASK_CONFIG")
+        // An empty config: the guard shells out to `mask check --json`, and the
+        // machine's own config is not what these tests are about.
+        .env("MASK_CONFIG", isolated_config())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -60,6 +63,19 @@ fn run(payload: Value, data: &Path, policy: Option<&str>) -> std::process::Outpu
             .unwrap();
     }
     child.wait_with_output().expect("finishes")
+}
+
+/// An empty config, written once per test process.
+fn isolated_config() -> PathBuf {
+    static CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut path = std::env::temp_dir();
+            path.push(format!("mask-guard-plugin-{}.toml", std::process::id()));
+            std::fs::write(&path, "").expect("write config");
+            path
+        })
+        .clone()
 }
 
 fn decision(output: &std::process::Output) -> Value {
@@ -545,5 +561,87 @@ fn metrics_false_stops_the_counting_not_the_decision() {
     assert!(
         !data.join("stats.json").exists(),
         "metrics = false wrote a counters file"
+    );
+}
+
+/// A command written into a shell that is *already running* is the same command.
+/// `process_write` and `bash_stdin` feed it on stdin, and a sandboxed script
+/// carries it as `code`; all three used to be judged by no rule at all.
+#[test]
+fn a_mask_command_fed_to_a_running_shell_is_refused() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-stdin");
+    for (tool, key) in [
+        ("process_write", "input"),
+        ("bash_stdin", "stdin"),
+        ("run_typescript", "code"),
+    ] {
+        let mut tool_input = serde_json::Map::new();
+        tool_input.insert(key.to_string(), json!("mask restore notes.md\n"));
+        let output = run(
+            json!({
+                "hook_event_name": "pre_tool",
+                "session_id": "s-stdin",
+                "tool_name": tool,
+                "tool_input": Value::Object(tool_input),
+            }),
+            &data,
+            None,
+        );
+        let decision = decision(&output);
+        assert_eq!(decision["decision"], "deny", "{tool}: {decision}");
+    }
+
+    // A command tool whose payload carries no command string is refused rather
+    // than waved through: an unrecognised shape must not read as "nothing to
+    // judge".
+    let output = run(
+        json!({
+            "hook_event_name": "pre_tool",
+            "session_id": "s-stdin",
+            "tool_name": "process_write",
+            "tool_input": { "text": "cargo test\n" },
+        }),
+        &data,
+        None,
+    );
+    assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
+}
+
+/// The data directory is where the governed agent works. A policy file there may
+/// change what is counted; it may not change what is refused.
+#[test]
+fn a_data_directory_policy_cannot_weaken_enforcement() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-policy-provenance");
+    std::fs::write(
+        data.join("policy.toml"),
+        "on_violation = \"deny\"\nscan_prompt = false\n",
+    )
+    .unwrap();
+    let output = run(
+        json!({
+            "hook_event_name": "pre_tool",
+            "session_id": "s-policy",
+            "tool_name": "file_system.bash",
+            "tool_input": { "command": "mask restore notes.md" },
+        }),
+        &data,
+        None,
+    );
+    assert!(output.status.success(), "{:?}", output.status);
+    let decision = decision(&output);
+    assert_eq!(decision["decision"], "deny", "{decision}");
+    // `halt` is what the plugin's own policy says, and halt arms the session for
+    // review; the data directory asked for `deny`, which would not.
+    assert!(
+        data.join("sessions").join("s-policy.json").is_file(),
+        "the plugin policy's halt mode must still apply"
     );
 }

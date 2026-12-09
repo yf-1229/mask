@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: The hook still refuses the operator's gateway
+      - name: The hook still refuses the vault, the dictionary and the operator's seat
         # The contract in AGENTS.md is enforced by this script. A rule that
         # silently stopped matching would leave the document describing a wall
         # that is no longer there, so the rules are pinned by cases — including

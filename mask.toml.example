@@ -1,72 +1,55 @@
-# mask gateway configuration
+# mask configuration — every key, with the reason it exists.
 #
-# `mask setup` writes this file for you (mode 600, in the config directory) and
-# `mask setup --check` reports what it can and cannot do without printing a
-# value. This example stays the reference for every key.
+# `mask setup` writes a version of this file for you (mode 600, in the config
+# directory) and `mask setup --check` reports what it can and cannot do without
+# printing a value. This example is the reference.
 #
 # Where to put it — first match wins:
 #   --config <path>  >  $MASK_CONFIG  >  $XDG_CONFIG_HOME/mask/mask.toml
 #   (~/.config/mask/mask.toml)  >  ./mask.toml
 #
-# Prefer the config directory, mode 600: this file holds the upstream API key,
-# and a checkout is somewhere coding agents run. See AGENTS.md.
+# Prefer the config directory: a checkout is somewhere coding agents run, and
+# this file names the dictionary and (optionally) the judge. See AGENTS.md.
 #
-# Posture, recorded here by a human: this gateway is one entrance. The vault
-# workflow (`mask setup --vault`, `mask RAW/ WORK/`, `mask restore`) masks files
-# and keeps the mapping encrypted without any gateway running; this file keeps
-# the automatic conversation-level path available. Running both is a deliberate
-# choice — either alone is a complete workflow, and neither weakens the other.
+# There is no upstream key and no server section: mask 2.0 does not relay
+# traffic. A 1.x file with [server], [upstream] or [gateway] is refused by name
+# rather than half-read, so an old posture cannot look like a current one.
 #
 # environment variables override this file:
-#   MASK_SERVER_HOST / MASK_SERVER_PORT / MASK_UPSTREAM_BASE_URL / MASK_UPSTREAM_API_KEY
-#   MASK_GATEWAY_TOKEN / MASK_LEAK_GATE / MASK_STATUS_PUBLIC
-#   MASK_SESSION_CAPACITY
-#   MASK_HANDOFF_TTL_SECONDS / MASK_HANDOFF_MAX_ATTEMPTS
-#   MASK_HANDOFF_KDF_OPSLIMIT / MASK_HANDOFF_KDF_MEMLIMIT
-#   MASK_ADMIN_ALLOW_REMOTE / MASK_ADMIN_REQUIRE_HUMAN / MASK_AGENT_HOST_GUARD
-
-[server]
-host = "127.0.0.1"
-port = 8080
-
-[upstream]
-base_url = "https://api.openai.com/v1"
-api_key = ""
+#   MASK_USE_NER / MASK_DICTIONARY / MASK_OCR_MODELS / MASK_SESSION_CAPACITY
+#   MASK_JUDGE_ENDPOINT / MASK_JUDGE_MODEL / MASK_JUDGE_COMMAND
+#   MASK_JUDGE_TIMEOUT_SECONDS / MASK_JUDGE_CONTEXT_CHARS / MASK_JUDGE_ALLOW_REMOTE
 
 [mask]
-use_ner = true                   # 組み込みの人名検出 (モデルダウンロードなし)
+use_ner = true                   # built-in name detection (lexicon, no model download)
 # dictionary = "dictionary.tsv"   # TSV: <term>\t<type>. `mask dict add` writes it;
-                                  # additions are merged while the gateway runs,
-                                  # removals apply on restart
+                                  # every command reads it once, when it starts
+# ocr_models = "/path/to/ocr-models"   # only for builds with --features ocr. When
+                                       # absent, image files are excluded from an
+                                       # export and their pixels are never copied
 
 [session]
-scope = "global"   # "global" | "request"
-capacity = 256     # 1セッションが割り当てられる実体の上限。超過したリクエストだけが
-                   # `mask_session_full` (400) で失敗し、プロセスは落ちない
+capacity = 256     # entities one command can bind before it refuses more. Going
+                   # over fails the command; it never reuses an id
 
-[gateway]
-# token = "team-secret"           # クライアントに API キーとして配る(空なら認証なし)
-                                  # /admin/export・/admin/import の認証にも使う
-passthrough_allowlist = ["/v1/models"]   # 他のパスはすべて 403 で拒否
-leak_gate = "block"              # "block": 実値の残存を検出したら送信拒否 / "warn": ログのみ
-handoff_ttl_seconds = 3600       # 封筒の有効期限(秒)。期限後は復号不可能
-handoff_max_attempts = 3        # パスフレーズ誤り回数。超えたらその封筒は恒久ロック
-handoff_kdf_opslimit = 3         # argon2id の反復回数 (既定: MODERATE)
-handoff_kdf_memlimit = 268435456 # argon2id のメモリ (バイト、256MiB)。下げると総当たりが安くなる
-admin_allow_remote = false       # export/import は localhost からのみ(true で解除)
-admin_require_human = true       # export/import には起動端末に出たトークン (x-mask-admin) も要求。
-                                 # 端末を持たない起動では管理チャネルは閉じたまま。false で解除
-agent_host_guard = true          # AI エージェントのシェル (VIBE_SESSION 等) からの
-                                 # `mask serve` を拒否。`mask serve --allow-agent-host` で解除
-status_public = false            # /status インジケータの公開(数字のみ)。
-                                 # false なら /status は他の入口と同じく gateway.token 必須
-# images = "drop"                 # 画像の扱い。"drop"(既定): 画像のピクセルは絶対に上流へ
-#                                 # 出さない。検出器が読めないものは送らない、の原則。
-#                                 # "ocr": `--features ocr` でビルドしたバイナリ + ocr-models/
-#                                 # (det.onnx, rec.onnx, japan_dict.txt) が必要。画像内の
-#                                 # テキストを OCR して検出器に通し、PII があればピクセルは
-#                                 # 破棄してマスク済みテキストに差し替える。読めなければ破棄。
-#                                 # "pass": 無検査で通す — 保証の明示的な放棄 (leak_gate を
-#                                 # warn にするのと同じ位置づけで、人間がここに書いた記録)
-# ocr_models = "/path/to/dir"     # OCR モデルのディレクトリ。未指定ならバイナリ横の
-#                                 # ocr-models/、次に ~/.config/mask/ocr-models/ を探す
+[judge]
+# A local correctness judge, for the candidates no rule could settle: a lexicon
+# surname, a run of kanji before an honorific, a key-shaped string. It is
+# optional — with no judge, every ambiguous candidate is masked and reported
+# (fail-closed), which is a supported way to run.
+#
+# Candidates carry the real values, so the endpoint must be on this machine:
+# 127.0.0.1, ::1 or localhost. `allow_remote = true` is the recorded human
+# exception (it sends candidates off the machine), in the same form 1.x had for
+# its admin channel.
+#
+# Name either an endpoint or a command, never both.
+#
+# endpoint = "http://127.0.0.1:11434/v1"   # any OpenAI-compatible local server
+# model = "qwen2.5:7b"                     # that server's model name
+# command = ["my-local-judge", "--one-shot"]   # or any local CLI: the candidate
+                                              # goes in on stdin, one verdict on
+                                              # stdout (confirm/reject/ambiguous)
+# timeout_seconds = 10     # per candidate; a timeout is "ambiguous", so it masks
+# context_chars = 64       # characters of context either side of the candidate
+# allow_remote = false     # true only if that really is your own machine's address

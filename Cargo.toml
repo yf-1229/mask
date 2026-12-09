@@ -3,17 +3,17 @@
 # suffix while the binary and library stay `mask`. `cargo install mask-gateway`
 # therefore still installs a `mask` executable, and `mask --version` is unchanged.
 name = "mask-gateway"
-version = "1.1.1"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.88"
-description = "PII pseudonymization gateway for local/cloud LLMs — real names never reach the model"
+description = "PII pseudonymization CLI — turn sensitive data into data you can use, without the real values"
 readme = "README.md"
 license = "MIT"
 authors = ["Yuta Fujiwara"]
 repository = "https://github.com/yf-1229/mask"
 homepage = "https://mask.branchead.com/"
-keywords = ["pii", "privacy", "llm", "gateway", "pseudonymization"]
-categories = ["command-line-utilities", "web-programming::http-server"]
+keywords = ["pii", "privacy", "pseudonymization", "anonymization", "cli"]
+categories = ["command-line-utilities"]
 # The crate people install is the code. The website, the release tooling and the
 # agent-harness settings stay in the repository: none of them is what `cargo
 # install` builds, and `tests/design_tokens.rs` is excluded with `site/` because
@@ -50,10 +50,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = [
@@ -71,10 +69,8 @@ subtle = "2"
 tract-onnx = { version = "0.23", optional = true }
 png = { version = "0.17", optional = true }
 zune-jpeg = { version = "0.4", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = "0.8"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
 xsalsa20poly1305 = "0.9"
 # A passphrase held for the vault's short unlock window is zeroized when the
@@ -83,10 +79,7 @@ zeroize = "1"
 
 [dev-dependencies]
 base64 = "0.22"
-axum = { version = "0.8", features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["full"] }
-tower = { version = "0.5", features = ["util"] }
-http-body-util = "0.1"
 
 [profile.release]
 lto = "thin"

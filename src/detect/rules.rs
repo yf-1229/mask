@@ -321,7 +321,25 @@ pub fn run_rule_detection_explained(text: &str) -> Vec<(Entity, &'static str)> {
                 continue;
             }
             if !passes(rule.right, next_char(text, end)) {
-                continue;
+                // A digit where the rule wanted a non-digit means this is the
+                // same number with one more digit glued on (`090-1234-56785`),
+                // not a different word: extend over the run instead of dropping
+                // the occurrence. Dropping it left a value the session had
+                // already bound in the output, where the gate excuses it too.
+                match next_char(text, end) {
+                    Some(c) if is_digit(c) => {
+                        let mut extended = end;
+                        while let Some(c) = next_char(text, extended) {
+                            if !is_digit(c) {
+                                break;
+                            }
+                            extended += c.len_utf8();
+                        }
+                        end = extended;
+                        raw = text.get(start..end).unwrap_or(&raw).to_string();
+                    }
+                    _ => continue,
+                }
             }
             entities.push((
                 Entity::new(rule.kind, start, end, raw, BAND_EXACT, Source::Rule),
