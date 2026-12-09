@@ -375,19 +375,13 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     }
     // A dictionary the operator made 0600 stays 0600 across a rewrite; a new one
     // is created 0600 (it holds real names). The mode comes from the existing
-    // file's metadata, read through lstat semantics above.
+    // file's metadata, read through lstat semantics above. Only the Unix open
+    // below takes a mode, so the mode is only computed there.
+    #[cfg(unix)]
     let mode = std::fs::metadata(path)
         .map(|metadata| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.permissions().mode() & 0o777
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = metadata;
-                0o600
-            }
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o777
         })
         .unwrap_or(0o600);
     let mut collided = 0u32;

@@ -101,6 +101,9 @@ mod tests {
     use crate::judge::Claim;
     use crate::types::EntityType;
 
+    // Every case below drives the judge through `sh`, so the helper only has a
+    // user on Unix.
+    #[cfg(unix)]
     fn candidate<'a>(text: &'a str) -> Candidate<'a> {
         Candidate {
             text,

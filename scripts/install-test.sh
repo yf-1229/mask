@@ -223,8 +223,14 @@ else
 		else
 			fail "a legitimate +build1 revision was refused"
 		fi
-		if sh "$ROOT/packaging/debian/build-deb.sh" --binary "$BINARY" --version '2.0.0+build1' --output "$WORK/deb6" >/dev/null 2>&1; then
-			fail "build-deb packaged 2.0.0+build1 around a binary that reports $version"
+		# The other arm: a revision of an upstream version the payload does not
+		# report is refused. The literal is picked so it cannot equal the crate's
+		# own version — on a matching version the same command would be expected
+		# to pass above and to be refused here.
+		mismatched='9.9.9'
+		[ "$mismatched" != "$version" ] || mismatched='8.8.8'
+		if sh "$ROOT/packaging/debian/build-deb.sh" --binary "$BINARY" --version "$mismatched+build1" --output "$WORK/deb6" >/dev/null 2>&1; then
+			fail "build-deb packaged $mismatched+build1 around a binary that reports $version"
 		else
 			pass "a revision of a different upstream version is refused"
 		fi
