@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="mask is a small relay server that runs on your machine. It replaces real names and phone numbers with pseudonyms before they are sent, and restores the answer when it comes back.">
+<meta name="description" content="mask is a PII pseudonymization gateway that keeps the only place where real values and the upstream API key meet inside one local process — and lets you place that process in an isolated user or VM.">
 <title>mask — Real names never reach the model</title>
 <link rel="canonical" href="https://mask.branchead.com/en/">
 <link rel="alternate" hreflang="ja" href="https://mask.branchead.com/">
@@ -15,7 +15,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="mask">
 <meta property="og:title" content="mask — Real names never reach the model">
-<meta property="og:description" content="Names, phone numbers, addresses. Replaced with pseudonyms before they are sent, restored locally when the answer comes back. A small relay server that runs on your machine.">
+<meta property="og:description" content="Real values and the upstream key live in one isolated process, and nowhere else. Replace before sending, restore when the answer returns. A small relay server that runs on your machine.">
 <meta property="og:url" content="https://mask.branchead.com/en/">
 <meta property="og:image" content="https://mask.branchead.com/og.png">
 <meta property="og:image:width" content="1200">
@@ -81,7 +81,7 @@
     -webkit-font-smoothing: antialiased;
   }
 
-  h1, h2, h3, p, ul, ol, pre, figure { margin: 0; }
+  h1, h2, h3, p, ul, ol, pre, figure, dl, dt, dd { margin: 0; }
   ul, ol { padding: 0; list-style: none; }
   a { color: inherit; }
   code { font-family: var(--mono); font-size: 0.9em; }
@@ -92,10 +92,12 @@
     border-radius: 4px;
   }
 
+  /* Layout: no narrow centred column. A wide surface, split into a label
+     gutter and a body column; long text stops at a reading measure. */
   .wrap {
-    max-width: 700px;
+    max-width: 1160px;
     margin: 0 auto;
-    padding: 0 24px;
+    padding: 0 clamp(20px, 4.5vw, 52px);
   }
 
   /* ---------------------------------------------------------------- header */
@@ -134,7 +136,9 @@
 
   /* ------------------------------------------------------------------ hero */
 
-  .hero { padding: 48px 0 0; }
+  .hero { padding: clamp(34px, 5.5vw, 78px) 0 0; }
+
+  .hero-grid { display: grid; gap: clamp(28px, 4vw, 48px); }
 
   .eyebrow {
     font-size: 13px;
@@ -144,9 +148,9 @@
   }
 
   h1 {
-    font-size: clamp(30px, 6vw, 44px);
-    line-height: 1.3;
-    letter-spacing: 0.01em;
+    font-size: clamp(32px, 4.6vw, 54px);
+    line-height: 1.24;
+    letter-spacing: -0.005em;
     font-weight: 700;
     text-wrap: pretty;
   }
@@ -156,7 +160,7 @@
     font-size: 17px;
     line-height: 1.95;
     color: var(--soft);
-    max-width: 31em;
+    max-width: 34em;
     text-wrap: pretty;
   }
 
@@ -171,7 +175,7 @@
   /* ----------------------------------------------------------- flow (figure) */
 
   .flow {
-    margin-top: 36px;
+    margin-top: 0;
     background: var(--paper);
     border: 1px solid var(--line);
     border-radius: 14px;
@@ -182,6 +186,7 @@
     font-size: 13px;
     color: var(--mid);
     padding: 12px 20px 0;
+    line-height: 1.7;
   }
 
   .row {
@@ -219,6 +224,17 @@
   }
   .arrow span { padding-left: 12px; }
 
+  /* Placement figure: only the inside of the boundary carries a surface. */
+  .iso { margin-top: 26px; }
+  .iso .arrow { font-family: var(--mono); font-size: 12px; }
+  .iso .row.inside {
+    background: var(--bg);
+    border-radius: 9px;
+    margin: 3px 10px;
+    padding: 11px 12px;
+  }
+  .iso .row.inside .what b { display: block; }
+
   /* ---------------------------------------------------------------- actions */
 
   .actions {
@@ -226,7 +242,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 12px 20px;
-    margin-top: 30px;
+    margin-top: 28px;
   }
 
   .btn {
@@ -258,21 +274,29 @@
     display: flex;
     flex-wrap: wrap;
     gap: 4px 20px;
-    margin-top: 26px;
+    margin-top: 24px;
     font-size: 13px;
     color: var(--mid);
   }
   .meta span { white-space: nowrap; }
 
-  /* --------------------------------------------------------------- section */
+  /* --------------------------------------------------------------- sections */
 
-  section { padding: 56px 0 0; }
+  section { padding-top: clamp(54px, 6.5vw, 100px); }
+
+  .sec { display: grid; gap: 18px; }
+
+  .sec-body { min-width: 0; }
+
+  .sec-body > p,
+  .sec-body > .block > p { max-width: 66ch; }
 
   h2 {
-    font-size: 21px;
+    font-size: clamp(21px, 2.2vw, 27px);
     line-height: 1.5;
     font-weight: 600;
-    letter-spacing: 0.01em;
+    letter-spacing: 0.005em;
+    text-wrap: pretty;
   }
 
   .sub {
@@ -283,7 +307,7 @@
 
   /* ---------------------------------------------------------------- steps */
 
-  .steps { margin-top: 28px; counter-reset: step; }
+  .steps { margin-top: 26px; counter-reset: step; }
 
   .step {
     counter-increment: step;
@@ -337,7 +361,7 @@
 
   /* ----------------------------------------------------------------- lists */
 
-  ul.plain { margin-top: 22px; }
+  ul.plain { margin-top: 20px; }
 
   ul.plain li {
     position: relative;
@@ -346,6 +370,7 @@
     font-size: 15px;
     line-height: 1.8;
     color: var(--soft);
+    max-width: 74ch;
   }
   ul.plain li:first-child { border-top: 0; }
 
@@ -389,13 +414,13 @@
 
   section[id] { scroll-margin-top: 24px; }
 
-  /* -------------------------------------------------------------- examples */
+  /* -------------------------------------------------------------- features */
 
-  .examples {
+  .features {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
-    margin-top: 28px;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    margin-top: 30px;
   }
 
   .card {
@@ -406,27 +431,39 @@
     padding: 18px 18px 20px;
   }
   .card .cap { margin-bottom: 4px; }
-  .card h3 { font-size: 15px; font-weight: 600; }
+  .card h3 { font-size: 15px; font-weight: 600; line-height: 1.6; }
   .card p { margin-top: 8px; font-size: 14px; color: var(--soft); }
   .card pre { margin-top: 10px; background: var(--bg); }
+  .card code { background: var(--bg); border-radius: 4px; padding: 1px 4px; }
+  .card pre code { background: none; padding: 0; }
 
-  .kv { margin-top: 12px; border-top: 1px solid var(--line); }
+  /* -------------------------------------------------------------- examples */
+
+  .examples {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 16px;
+    margin-top: 30px;
+  }
+  .examples .card { padding: 20px 20px 22px; }
+
+  .kv { margin-top: 14px; border-top: 1px solid var(--line); }
   .kv div {
     display: flex;
     gap: 10px;
-    padding: 6px 0;
+    padding: 7px 0;
     border-bottom: 1px solid var(--line);
     font-size: 13px;
     line-height: 1.6;
   }
-  .kv dt { min-width: 130px; font-family: var(--mono); color: var(--mid); }
+  .kv dt { min-width: 132px; font-family: var(--mono); color: var(--mid); }
   .kv dd { margin: 0; color: var(--soft); }
   .kv b { color: var(--ink); font-weight: 600; }
 
   /* ---------------------------------------------------------------- footer */
 
   .foot {
-    margin-top: 72px;
+    margin-top: clamp(58px, 7vw, 96px);
     border-top: 1px solid var(--line);
     padding: 28px 0 48px;
     font-size: 14px;
@@ -452,21 +489,61 @@
   }
   .foot-credit a:hover { color: var(--ink); border-color: var(--ink); }
 
+  /* ------------------------------------------------------------- PC layout */
+
+  /* From 900px: the heading sits in a left gutter, the body fills the page.
+     No narrow column in the middle of a wide screen. */
+  @media (min-width: 900px) {
+    .sec {
+      grid-template-columns: 210px minmax(0, 1fr);
+      column-gap: clamp(28px, 4vw, 56px);
+      row-gap: 0;
+    }
+    .sec-head { position: sticky; top: 26px; align-self: start; }
+    .sec-head h2 { font-size: 22px; }
+
+    .features { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .examples { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (min-width: 920px) {
+    .hero-grid {
+      grid-template-columns: minmax(0, 1.02fr) minmax(0, 0.98fr);
+      align-items: start;
+      column-gap: clamp(32px, 4vw, 60px);
+    }
+    .hero-grid .flow { margin-top: 8px; }
+  }
+
   @media (max-width: 640px) {
     .wrap { padding: 0 16px; }
     pre { font-size: 11px; padding: 10px 12px; }
     .step { grid-template-columns: 18px 1fr; gap: 10px; }
-    .examples { grid-template-columns: 1fr; }
     .kv div { flex-direction: column; gap: 0; }
     .kv dt { min-width: 0; }
   }
 
   @media (max-width: 520px) {
-    .head nav { gap: 14px; font-size: 13px; }
-    .hero { padding-top: 32px; }
+    .head {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 18px 0;
+    }
+    .head nav {
+      justify-content: flex-start;
+      gap: 8px 14px;
+      font-size: 13px;
+    }
+    .hero { padding-top: 30px; }
     .row { grid-template-columns: 62px 1fr; gap: 10px; padding: 10px 16px; }
     .arrow { margin-left: 62px; padding: 0 16px; }
     .what { font-size: 15px; }
+    .iso .row.inside { margin: 3px 6px; padding: 10px 10px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
   }
 </style>
 </head>
@@ -485,6 +562,8 @@
     </a>
     <nav aria-label="On this page">
       <a href="#overview">Overview</a>
+      <a href="#design">Design</a>
+      <a href="#basics">Features</a>
       <a href="#usage">Usage</a>
       <a href="#examples">Examples</a>
       <a href="#mechanism">Mechanism</a>
@@ -500,55 +579,209 @@
   <main>
 
     <section class="hero" id="overview">
-      <p class="eyebrow">01 — Overview · A relay server that runs locally</p>
-      <h1>Real names never<br>reach the model.</h1>
-      <p class="lede">
-        Ask an LLM to do a job and the names, phone numbers and addresses go out
-        with it. mask is a small relay server that runs on your machine: just
-        before sending, it replaces them with pseudonyms such as
-        <code>⟦人名1⟧</code>. The answer is restored to the real values locally,
-        so the model only ever remembers the pseudonyms.</p>
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <p class="eyebrow">01 — Overview · A relay server that keeps real values home</p>
+          <h1>Real names never<br>reach the model.</h1>
+          <p class="lede">
+            Ask an LLM to do a job and the names, phone numbers and addresses go out
+            with it. mask is a small relay server that runs on your machine: just
+            before sending, it replaces them with pseudonyms such as
+            <code>⟦人名1⟧</code>. The answer is restored to the real values locally,
+            so the model only ever remembers the pseudonyms.</p>
 
-      <figure class="flow">
-        <figcaption>What happens in one exchange (the example address is the Imperial Palace)</figcaption>
-        <div class="row">
-          <span class="who">You</span>
-          <span class="what">Send this to 山田太郎 at 1-1 Chiyoda, Chiyoda-ku, Tokyo</span>
-        </div>
-        <div class="arrow"><span>↓ mask replaces it, then sends</span></div>
-        <div class="row">
-          <span class="who">LLM</span>
-          <span class="what">Send this to <span class="tok">⟦人名1⟧</span> at <span class="tok">⟦住所2⟧</span></span>
-        </div>
-        <div class="arrow"><span>↓ the reply stays in pseudonyms</span></div>
-        <div class="row">
-          <span class="who">You</span>
-          <span class="what">Sent the notice to 山田太郎. (mask restored it for display)</span>
-        </div>
-      </figure>
+          <div class="actions">
+            <a class="btn" href="#design">See the design</a>
+            <a class="btn" href="#usage">Try it</a>
+            <a class="link" href="https://github.com/yf-1229/mask/releases">Releases (deb · binaries) ↗</a>
+          </div>
 
-      <div class="actions">
-        <a class="btn" href="#usage">Try it</a>
-        <a class="link" href="https://github.com/yf-1229/mask/releases">Releases (deb · binaries) ↗</a>
+          <p class="meta">
+            <span>Rust · single binary</span>
+            <span>MIT License</span>
+            <span>Windows / macOS / Linux</span>
+          </p>
+        </div>
+
+        <figure class="flow">
+          <figcaption>What happens in one exchange (the example address is the Imperial Palace)</figcaption>
+          <div class="row">
+            <span class="who">You</span>
+            <span class="what">Send this to 山田太郎 at 1-1 Chiyoda, Chiyoda-ku, Tokyo</span>
+          </div>
+          <div class="arrow"><span>↓ mask replaces it, then sends</span></div>
+          <div class="row">
+            <span class="who">LLM</span>
+            <span class="what">Send this to <span class="tok">⟦人名1⟧</span> at <span class="tok">⟦住所2⟧</span></span>
+          </div>
+          <div class="arrow"><span>↓ the reply stays in pseudonyms</span></div>
+          <div class="row">
+            <span class="who">You</span>
+            <span class="what">Sent the notice to 山田太郎. (mask restored it for display)</span>
+          </div>
+        </figure>
       </div>
-
-      <p class="meta">
-        <span>Rust · single binary</span>
-        <span>MIT License</span>
-        <span>Windows / macOS / Linux</span>
-      </p>
     </section>
 
-    <section id="usage">
-      <span class="cap">02 — Usage</span>
-      <h2>Start here.</h2>
-      <p class="sub">No toolchain needed. The upstream API key stays on your machine.</p>
+    <section id="design" class="sec">
+      <div class="sec-head">
+        <span class="cap">02 — Design · placement</span>
+        <h2>The values and the key<br>meet in one place.<br>Close it.</h2>
+      </div>
+      <div class="sec-body">
+        <p class="sub">
+          The guarantee does not rest on detection quality alone. It rests on
+          <b>placement</b>. Real values, the upstream API key and the mapping table meet
+          in exactly one process: the gateway. Clients get <code>gateway.token</code>;
+          they never get the upstream key. Put that process in a dedicated user or a VM
+          and it becomes the single way out.</p>
 
-      <ol class="steps">
-        <li class="step">
-          <div>
-            <h3>Install and start it</h3>
-            <pre><code><span class="c"># Debian / Ubuntu</span>
+        <figure class="flow iso">
+          <figcaption>Placement — real values and the key exist only inside the boundary</figcaption>
+          <div class="row">
+            <span class="who">Outside</span>
+            <span class="what">Agents, editors, scripts<br>
+              hold nothing but <span class="tok">gateway.token</span></span>
+          </div>
+          <div class="arrow"><span>↓ loopback HTTP — the request and the real values</span></div>
+          <div class="row inside">
+            <span class="who">Inside</span>
+            <span class="what"><b>mask (dedicated user / VM)</b>
+              upstream API key, mapping table and dictionary live here only</span>
+          </div>
+          <div class="arrow"><span>↓ HTTPS — only pseudonyms leave</span></div>
+          <div class="row">
+            <span class="who">Upstream</span>
+            <span class="what">LLM API — receives <span class="tok">⟦人名1⟧</span> and nothing else</span>
+          </div>
+        </figure>
+
+        <dl class="kv">
+          <div><dt>Outside</dt><dd>A client holds <b>gateway.token</b> and a base URL. No upstream key, no table</dd></div>
+          <div><dt>Inside</dt><dd>The gateway holds <b>the upstream key, the table and the dictionary</b>. The table is process memory only</dd></div>
+          <div><dt>Upstream</dt><dd>The LLM receives <b>⟦人名1⟧</b> and other pseudonyms. Restoring happens inside the boundary</dd></div>
+        </dl>
+
+        <div class="block">
+          <h3>The isolation ladder</h3>
+          <p class="sub">Rungs 1–2 are what ships today. Rung 3 is placement (a dedicated user / VM); rung 4 is where the design ends.</p>
+          <ul class="plain">
+            <li><b>Configuration — swap the base URL</b><span>Clients carry <code>gateway.token</code> only. The upstream key never leaves the machine it was typed on.</span></li>
+            <li><b>Environment — close it inside one process</b><span>The table lives in process memory, never on disk, never in a log. Admin operations need an operator token printed to the gateway's terminal, and <code>mask serve</code> refuses an agent's shell.</span></li>
+            <li><b>OS — run it under a dedicated user / VM</b><span>This is the rung that also stops a malicious process running as the same user: the key and the table become unreadable from the client side, and the isolated environment is the only way out.</span></li>
+            <li><b>End — keep the upstream local too</b><span>The last rung. At that point there is no value leaving the machine at all.</span></li>
+          </ul>
+        </div>
+
+        <div class="block">
+          <h3>Why placement is the guarantee</h3>
+          <ul class="plain">
+            <li><b>The client never holds the key.</b><span>What it is given is <code>gateway.token</code>; the upstream key enters neither its configuration nor its environment. Reads from the same user are cut at the OS rung.</span></li>
+            <li><b>The way out is fixed.</b><span>Only the default entrance and allowlisted paths are forwarded; anything else is 403. There is no route for real values to leave in another shape.</span></li>
+            <li><b>Entering the boundary takes a human.</b><span>The admin channel needs the operator token printed on the gateway's terminal and a loopback <code>Host</code>. Started without a terminal, the channel is closed, not open.</span></li>
+            <li><b>Same-uid snooping is cut at the OS layer.</b><span>Placed in a dedicated user or VM, the gateway's key and table are out of reach of processes on the client side.</span></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="basics" class="sec">
+      <div class="sec-head">
+        <span class="cap">03 — Features</span>
+        <h2>The basics are all<br>in the one binary.</h2>
+      </div>
+      <div class="sec-body">
+        <p class="sub">Replace, restore, never leak. Everything that needs is in one binary.</p>
+
+        <div class="features">
+          <article class="card">
+            <span class="cap">01 · Detection</span>
+            <h3>Offline, no model download</h3>
+            <p>Emails, phones, addresses, bank accounts and card numbers by rule. Names from a 540+ surname lexicon, honorific boundaries and your own dictionary. Full-width and half-width forms are folded with NFKC before matching. No model to fetch.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">02 · Mask and restore</span>
+            <h3>Into pseudonyms, and back</h3>
+            <p>Rewrites <code>messages[].content</code> and <code>tool_calls[].function.arguments</code>, then restores the tokens in the answer. The pairing lives in process memory only.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">03 · Entrances</span>
+            <h3>Three entrances, one guarantee</h3>
+            <p>An existing harness needs a base URL change. Every entrance passes through the same masking layer and the same leak gate.</p>
+            <pre><code><span class="c"># OpenAI-compatible</span>
+POST /v1/chat/completions
+<span class="c"># Anthropic-compatible</span>
+POST /v1/messages
+<span class="c"># shell</span>
+mask chat "…"</code></pre>
+          </article>
+
+          <article class="card">
+            <span class="cap">04 · Leak gate</span>
+            <h3>If it cannot be restored, it is not sent</h3>
+            <p>Immediately before sending, the body, the keys and the forwarded headers are walked. If even one value this session has detected remains, the whole request is discarded (<code>block</code> by default). Matching is whole-word, so a value inside a longer word is not a re-mention.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">05 · Routing</span>
+            <h3>Deny by default</h3>
+            <p>Unsupported endpoints return 403; only paths on the allowlist are forwarded. A schema that can carry PII, embeddings included, has no route out.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">06 · Dictionary</span>
+            <h3>Register unfamiliar names</h3>
+            <p><code>mask dict add 山田太郎</code> appends to <code>dictionary.tsv</code>, and a running gateway merges additions without a restart (only removals wait for one). <code>mask audit</code> points at likely misses in your own files by line number.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">07 · Images</span>
+            <h3>Images stay home by default</h3>
+            <p><code>gateway.images = "drop"</code>: no pixels leave, and the model gets a neutral note instead. <code>ocr</code> is opt-in — the text inside is detected and the pixels are still dropped, so the model keeps the content and loses the values.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">08 · Handoff</span>
+            <h3>The table travels sealed</h3>
+            <p>What is shared is ciphertext (a <code>.maskbox</code> envelope): argon2id plus XSalsa20-Poly1305, with a TTL, an attempt bound and single use. Decryption completes inside the receiver's gateway.</p>
+          </article>
+
+          <article class="card">
+            <span class="cap">09 · Vault</span>
+            <h3>A boundary with no gateway</h3>
+            <p>The directory an agent reads holds pseudonyms only; the way back lives in an encrypted vault that only a human's terminal can open.</p>
+            <pre><code>mask RAW/ WORK/      <span class="c"># export pseudonyms only</span>
+mask restore WORK/notes.txt</code></pre>
+          </article>
+
+          <article class="card">
+            <span class="cap">10 · Indicators</span>
+            <h3>Counts you can check</h3>
+            <p>Every response's headers and <code>mask status</code> report how many values were masked, restored and left unresolved, plus the leak gate's verdict. Never a value.</p>
+            <pre><code>X-Mask-Masked: 2
+X-Mask-Restored: 2
+X-Mask-Unresolved: 0
+X-Mask-Leak-Gate: block</code></pre>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="usage" class="sec">
+      <div class="sec-head">
+        <span class="cap">04 — Usage</span>
+        <h2>Start here.</h2>
+      </div>
+      <div class="sec-body">
+        <p class="sub">No toolchain needed. The upstream API key stays where you put it.</p>
+
+        <ol class="steps">
+          <li class="step">
+            <div>
+              <h3>Install and start it</h3>
+              <pre><code><span class="c"># Debian / Ubuntu</span>
 curl -fsSLO https://github.com/yf-1229/mask/releases/latest/download/mask_amd64.deb
 sudo apt install ./mask_amd64.deb
 
@@ -562,156 +795,162 @@ curl -fsSL https://raw.githubusercontent.com/yf-1229/mask/main/mask.toml.example
 chmod 600 ~/.config/mask/mask.toml
 <span class="c"># edit upstream.base_url / upstream.api_key</span>
 mask serve</code></pre>
-          </div>
-        </li>
-        <li class="step">
-          <div>
-            <h3>Point your client at mask</h3>
-            <pre><code><span class="c"># OpenAI-compatible tools</span>
+            </div>
+          </li>
+          <li class="step">
+            <div>
+              <h3>Point your client at mask</h3>
+              <pre><code><span class="c"># OpenAI-compatible tools</span>
 export OPENAI_BASE_URL=http://127.0.0.1:8080/v1
 
 <span class="c"># Claude Code</span>
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 export ANTHROPIC_API_KEY=&lt;gateway.token&gt;</code></pre>
-          </div>
-        </li>
-        <li class="step">
-          <div>
-            <h3>Then use it as usual</h3>
-            <p>Type names as you always have; only pseudonyms leave the machine.
-              From a terminal, <code>mask chat "…"</code> is one round trip, and
-              <code>mask check "…"</code> shows what would be replaced before
-              anything is sent. To register an unfamiliar name, use
-              <code>mask dict add …</code>.</p>
-          </div>
-        </li>
-      </ol>
-
-      <div class="block">
-        <h3>Which entrance to use</h3>
-        <p class="sub">Pick by use case. Every entrance passes through the same masking layer and leak gate.</p>
-        <ul class="plain">
-          <li><b>Agents</b><span>Listens on the OpenAI-compatible (<code>/v1/chat/completions</code>) and Anthropic-compatible (<code>/v1/messages</code>) protocols. Change a base URL and your existing harness connects.</span></li>
-          <li><b>Shell</b><span>One round trip with <code>mask chat</code>, a pre-send dry run with <code>mask check</code>, posture at a glance with <code>mask status</code>.</span></li>
-          <li><b>Web</b><span>This page is static and makes no external requests. Configuration and the threat model live in the README and SECURITY.</span></li>
-        </ul>
+            </div>
+          </li>
+          <li class="step">
+            <div>
+              <h3>Then use it as usual</h3>
+              <p>Type names as you always have; only pseudonyms leave the machine.
+                From a terminal, <code>mask chat "…"</code> is one round trip, and
+                <code>mask check "…"</code> shows what would be replaced before
+                anything is sent. Register an unfamiliar name with
+                <code>mask dict add …</code>. <code>mask setup</code> writes the config
+                once; <code>mask setup --check</code> inspects the posture.</p>
+            </div>
+          </li>
+        </ol>
       </div>
     </section>
 
-    <section id="examples">
-      <span class="cap">03 — Worked examples</span>
-      <h2>How one request makes the round trip.</h2>
-      <p class="sub">Real values never leave the gateway; only pseudonyms reach the LLM. The answer is restored locally. These are real inputs and outputs.</p>
+    <section id="examples" class="sec">
+      <div class="sec-head">
+        <span class="cap">05 — Worked examples</span>
+        <h2>How one request<br>makes the round trip.</h2>
+      </div>
+      <div class="sec-body">
+        <p class="sub">Real values never leave the gateway; only pseudonyms reach the LLM. The answer is restored locally. These are real inputs and outputs.</p>
 
-      <div class="examples">
-        <article class="card">
-          <span class="cap">01 · CLIENT</span>
-          <h3>Input — real values</h3>
-          <p>You ask with real values, as usual.</p>
-          <pre><code><span class="c">$</span> mask chat "call 山田太郎 at 090-1234-5678"</code></pre>
-          <p>The JSON <code>content</code> sent upstream is rewritten before it leaves.</p>
-          <pre><code>{
+        <div class="examples">
+          <article class="card">
+            <span class="cap">01 · CLIENT</span>
+            <h3>Input — real values</h3>
+            <p>You ask with real values, as usual.</p>
+            <pre><code><span class="c">$</span> mask chat "call 山田太郎 at 090-1234-5678"</code></pre>
+            <p>The JSON <code>content</code> sent upstream is rewritten before it leaves.</p>
+            <pre><code>{
   <span class="c">// the payload sent upstream</span>
   "messages": [{
     "role": "user",
     "content": "call ⟦人名7⟧ at ⟦電話3⟧"
   }]
 }</code></pre>
-        </article>
+          </article>
 
-        <article class="card">
-          <span class="cap">02 · GATEWAY</span>
-          <h3>Masking — into pseudonyms</h3>
-          <p>Each detected value becomes a token unique to this response.</p>
-          <pre><code><span class="c">$</span> mask check "090-1234-5678"
+          <article class="card">
+            <span class="cap">02 · GATEWAY</span>
+            <h3>Masking — into pseudonyms</h3>
+            <p>Each detected value becomes a token unique to this response.</p>
+            <pre><code><span class="c">$</span> mask check "090-1234-5678"
 ⟦電話3⟧</code></pre>
-          <p>The number of replacements is visible in the response headers.</p>
-          <dl class="kv">
-            <div><dt>X-Mask</dt><dd><b>on</b></dd></div>
-            <div><dt>X-Mask-In</dt><dd><b>v1/messages</b> — the entrance used</dd></div>
-            <div><dt>X-Mask-Masked</dt><dd><b>2</b> — person and phone</dd></div>
-            <div><dt>X-Mask-Leak-Gate</dt><dd><b>block</b></dd></div>
-          </dl>
-        </article>
+            <p>The number of replacements is visible in the response headers.</p>
+            <dl class="kv">
+              <div><dt>X-Mask</dt><dd><b>on</b></dd></div>
+              <div><dt>X-Mask-In</dt><dd><b>v1/messages</b> — the entrance used</dd></div>
+              <div><dt>X-Mask-Masked</dt><dd><b>2</b> — person and phone</dd></div>
+              <div><dt>X-Mask-Leak-Gate</dt><dd><b>block</b></dd></div>
+            </dl>
+          </article>
 
-        <article class="card">
-          <span class="cap">03 · LLM API</span>
-          <h3>Response — still pseudonyms</h3>
-          <p>All the LLM sees is pseudonyms. Real values never cross.</p>
-          <pre><code>{
+          <article class="card">
+            <span class="cap">03 · LLM API</span>
+            <h3>Response — still pseudonyms</h3>
+            <p>All the LLM sees is pseudonyms. Real values never cross.</p>
+            <pre><code>{
   "content": [{
     "type": "text",
     "text": "Sent the notice to ⟦人名7⟧. Please call back at ⟦電話3⟧."
   }]
 }</code></pre>
-          <dl class="kv">
-            <div><dt>X-Mask-Restored</dt><dd><b>2</b> — tokens restored</dd></div>
-            <div><dt>X-Mask-Nonce</dt><dd><b>734dc18c9d7a</b> — minted per response</dd></div>
-            <div><dt>X-Mask-Unresolved</dt><dd><b>0</b> — none left unrestored</dd></div>
-          </dl>
-        </article>
+            <dl class="kv">
+              <div><dt>X-Mask-Restored</dt><dd><b>2</b> — tokens restored</dd></div>
+              <div><dt>X-Mask-Nonce</dt><dd><b>734dc18c9d7a</b> — minted per response</dd></div>
+              <div><dt>X-Mask-Unresolved</dt><dd><b>0</b> — none left unrestored</dd></div>
+            </dl>
+          </article>
 
-        <article class="card">
-          <span class="cap">04 · CLIENT</span>
-          <h3>Restore — real values, locally</h3>
-          <p>On the way back the tokens become real values before anything is displayed.</p>
-          <pre><code><span class="c">$</span> mask chat "call 山田太郎 at 090-1234-5678"
+          <article class="card">
+            <span class="cap">04 · CLIENT</span>
+            <h3>Restore — real values, locally</h3>
+            <p>On the way back the tokens become real values before anything is displayed.</p>
+            <pre><code><span class="c">$</span> mask chat "call 山田太郎 at 090-1234-5678"
 Sent the notice to 山田太郎. Please call back at 090-1234-5678.
 <span class="c">[mask] masked 2 / restored 2 / unresolved 0</span></code></pre>
-          <p>The mapping lives in process memory only. It never touches disk or the network.</p>
-        </article>
+            <p>The mapping lives in process memory only. It never touches disk or the network.</p>
+          </article>
+        </div>
       </div>
     </section>
 
-    <section id="mechanism">
-      <span class="cap">04 — Mechanism · guarantees</span>
-      <h2>Why nothing leaks is structural.</h2>
-      <p class="sub">The guarantee does not rest on detection quality.</p>
-
-      <div class="block">
-        <h3>One guarantee</h3>
-        <p class="sub">A value the detector missed is discarded with the whole request at the final gate. It does not depend on the masker getting it right.</p>
+    <section id="mechanism" class="sec">
+      <div class="sec-head">
+        <span class="cap">06 — Mechanism · guarantees</span>
+        <h2>Why nothing leaks<br>is structural.</h2>
       </div>
+      <div class="sec-body">
+        <p class="sub">The guarantee does not rest on detection quality.</p>
 
-      <div class="block">
-        <h3>What is protected</h3>
-        <ul class="plain">
-          <li><b>If it cannot be restored, it is not sent.</b><span>Immediately before sending, the whole body is walked; if even one real value remains, the request is dropped (block by default).</span></li>
-          <li><b>Some paths are denied.</b><span>Unsupported endpoints return 403. There is no route for real values to leave in another shape.</span></li>
-          <li><b>The real API key never leaves.</b><span>Only mask holds it. Clients get <code>gateway.token</code>.</span></li>
-          <li><b>The mapping table never touches disk.</b><span>Values are paired in process memory only, and logs never carry them.</span></li>
-        </ul>
-      </div>
+        <div class="block">
+          <h3>One guarantee</h3>
+          <p class="sub">A value this session has detected does not leave through any field, path or header. A value never detected is the detection layer's job, and the canary tests stop regressions there.</p>
+        </div>
 
-      <div class="block">
-        <h3>Check the numbers</h3>
-        <p class="sub">Every response's <code>X-Mask-*</code> headers and <code>mask status</code> report how many values were masked and restored.</p>
-        <pre><code>X-Mask: on
+        <div class="block">
+          <h3>How it holds</h3>
+          <ul class="plain">
+            <li><b>The masking layer</b><span>Body strings, parts and <code>tool_calls</code> arguments are walked recursively and rewritten. Full-width and half-width forms fold onto the same entity with NFKC.</span></li>
+            <li><b>Deny-by-default routing</b><span>Only the default entrances and allowlisted paths are forwarded; everything else is 403.</span></li>
+            <li><b>The pre-flight leak gate</b><span>The body, the keys and the forwarded headers are inspected immediately before sending; a remaining real value discards the request (fail-closed).</span></li>
+            <li><b><code>gateway.token</code></b><span>Clients present it as their API key, compared in constant time. It is the protection when listening on a LAN.</span></li>
+            <li><b>Canary tests</b><span>Integration tests assert that every byte a mock upstream received contains no known PII, on all three platforms in CI.</span></li>
+          </ul>
+        </div>
+
+        <div class="block">
+          <h3>Check the numbers</h3>
+          <p class="sub">Every response's <code>X-Mask-*</code> headers and <code>mask status</code> report how many values were masked and restored. Logs and leak-block responses never carry a value.</p>
+          <pre><code>X-Mask: on
 X-Mask-In: v1/messages
 X-Mask-Masked: 2
 X-Mask-Restored: 2
 X-Mask-Unresolved: 0
 X-Mask-Leak-Gate: block</code></pre>
+        </div>
       </div>
+    </section>
 
-      <div class="block">
-        <h3>What it cannot do</h3>
-        <p class="sub">The inconvenient parts, stated as plainly.</p>
+    <section id="limits" class="sec">
+      <div class="sec-head">
+        <span class="cap">07 — What it cannot do</span>
+        <h2>The inconvenient parts,<br>stated plainly.</h2>
+      </div>
+      <div class="sec-body">
         <ul class="plain">
           <li><b>A value never detected cannot be stopped.</b><span>Finding it is the detection layer's job, and the canary corpus guards against regressions. <code>mask audit</code> points at likely misses in your own files (an unmasked name before an honorific) by line number.</span></li>
           <li><b>Name detection is lexicon-based.</b><span>Not a statistical model. Register an unfamiliar name with <code>mask dict add 山田太郎</code>; a running gateway picks up additions without a restart (only removals wait for one).</span></li>
+          <li><b>A malicious process running as the same user is not stopped by the defaults.</b><span>It shares the gateway's uid and can try to read its memory. Running the gateway under a dedicated user or in a VM is the rung that closes this (rung 3 of the design).</span></li>
           <li><b>Services whose base URL cannot be changed are out of scope.</b><span>ChatGPT web and anything else you cannot put in the middle.</span></li>
           <li><b>Paths added to the allowlist pass through unmasked.</b><span>The leak gate still applies. Be careful adding schemas that can carry PII (embeddings, …).</span></li>
         </ul>
-      </div>
 
-      <div class="block">
-        <h3>Going deeper</h3>
-        <p class="sub">Configuration, the encrypted handoff envelope and the threat model live in the README and SECURITY.</p>
-        <div class="actions">
-          <a class="btn" href="https://github.com/yf-1229/mask/blob/main/README.md">Read the README ↗</a>
-          <a class="link" href="https://github.com/yf-1229/mask/blob/main/SECURITY.md">Security ↗</a>
-          <a class="link" href="https://github.com/yf-1229/mask/discussions">Questions go to Discussions ↗</a>
+        <div class="block">
+          <h3>Going deeper</h3>
+          <p class="sub">Configuration, the encrypted handoff envelope and the threat model live in the README and SECURITY.</p>
+          <div class="actions">
+            <a class="btn" href="https://github.com/yf-1229/mask/blob/main/README.md">Read the README ↗</a>
+            <a class="link" href="https://github.com/yf-1229/mask/blob/main/SECURITY.md">Security ↗</a>
+            <a class="link" href="https://github.com/yf-1229/mask/discussions">Questions go to Discussions ↗</a>
+          </div>
         </div>
       </div>
     </section>
