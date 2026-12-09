@@ -95,15 +95,14 @@ impl Judge for CommandJudge {
     }
 }
 
-#[cfg(test)]
+// Every case below drives the judge through `sh`, so the module only has a
+// user on Unix — and the imports below are unused where it has none.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::judge::Claim;
     use crate::types::EntityType;
 
-    // Every case below drives the judge through `sh`, so the helper only has a
-    // user on Unix.
-    #[cfg(unix)]
     fn candidate<'a>(text: &'a str) -> Candidate<'a> {
         Candidate {
             text,
@@ -113,7 +112,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_command_answers_with_its_stdout() {
         let judge = CommandJudge::new(
@@ -127,7 +125,6 @@ mod tests {
         assert_eq!(judge.verdict(&candidate("出口")), Verdict::Reject);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failing_command_is_ambiguous() {
         let judge = CommandJudge::new(
@@ -139,7 +136,6 @@ mod tests {
         assert_eq!(missing.verdict(&candidate("山田")), Verdict::Ambiguous);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_hanging_command_is_killed_and_ambiguous() {
         let judge = CommandJudge::new(
