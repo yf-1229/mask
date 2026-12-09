@@ -660,7 +660,7 @@
         </figure>
 
         <dl class="kv">
-          <div><dt>Out</dt><dd>Only pseudonyms leave. What leaves is the <b>artefact</b>: the file, the working copy, the text a command prints</dd></div>
+          <div><dt>Out</dt><dd>Only pseudonyms leave. What leaves is the <b>artefact</b>: the file, its name, the working copy, the text a command prints</dd></div>
           <div><dt>Back</dt><dd><b>The vault</b>, unsealed with a passphrase typed on a terminal. Nothing in the output can be reversed on its own</dd></div>
           <div><dt>Judge</dt><dd>A local model or a local command, never a cloud API: <b>its candidates carry the real values</b>, so it stays on this machine</dd></div>
         </dl>
@@ -668,9 +668,9 @@
         <div class="block">
           <h3>Why the boundary is two directions</h3>
           <ul class="plain">
-            <li><b>Outbound: only pseudonyms ever leave.</b><span>A value the session detected cannot survive into what mask writes, so a model, an agent or a colleague receives tokens like <code>⟦人名1⟧</code>. That is the whole artefact.</span></li>
+            <li><b>Outbound: only pseudonyms ever leave.</b><span>A value the session detected cannot survive into what mask writes — not into the bytes, and not into the name of the file it creates. A model, an agent or a colleague receives tokens like <code>⟦人名1⟧</code>. That is the whole artefact.</span></li>
             <li><b>Inbound: the way back is the vault.</b><span><code>mask restore</code> opens the sealed table with a passphrase typed on a human's terminal and resolves the tokens there — not in the text, and not in any process that happened to see it.</span></li>
-            <li><b>The judge stays here for exactly one reason.</b><span>It is shown the candidates no rule could settle, and a candidate is a real value plus its surrounding text. So the endpoint must be loopback (<code>127.0.0.1</code>, <code>::1</code>, <code>localhost</code>) or the judge must be a local command; anything else is refused when the config is loaded.</span></li>
+            <li><b>The judge stays here for exactly one reason.</b><span>It is shown the candidates no rule could settle, and a candidate is a real value plus its surrounding text. So the endpoint must be loopback (<code>127.0.0.1</code>, <code>::1</code>, <code>localhost</code>) or the judge must be a local command; anything else is refused when the config is loaded. The verdict is read where it is stated (a JSON <code>verdict</code> member or a line that opens with one of the three words), never as the first keyword that turns up in prose.</span></li>
             <li><b>Nothing is forwarded on your behalf.</b><span>1.x kept a relay between your client and the API. 2.0 has no relay, no port and no upstream key, so there is nothing to point a harness at: mask works on the artefact you hand over.</span></li>
           </ul>
         </div>
@@ -679,7 +679,7 @@
           <h3>What a human's seat means</h3>
           <ul class="plain">
             <li><b>Restoring takes a terminal.</b><span>The passphrase has no flag, no environment variable and no file form. On Unix it is read from <code>/dev/tty</code> with echo off; a platform without <code>/dev/tty</code> reads stdin's terminal with echo on. Either way it is held for a short unlock window and then zeroized.</span></li>
-            <li><b>Writing the vault or exporting takes a human too.</b><span><code>mask setup</code>, <code>mask RAW/ WORK/</code> and <code>mask restore</code> refuse a shell that an AI agent owns. <code>--allow-agent-host</code> is the explicit override, and it is a flag only — the 1.x variable that did the same is gone.</span></li>
+            <li><b>Writing the vault or exporting takes a human too.</b><span><code>mask setup</code>, <code>mask RAW/ WORK/</code> and <code>mask restore</code> refuse a shell that an AI agent owns, and a shell whose owner cannot be proven (a detached process with no terminal). <code>--allow-agent-host</code> is the explicit override, and it is a flag only — the 1.x variable that did the same is gone.</span></li>
             <li><b>The maskers run anywhere.</b><span><code>mask check</code>, <code>mask audit</code>, the quick mask and the dictionary commands need no vault: they may read the data, and they cannot open the table or leak anything off the box.</span></li>
           </ul>
         </div>
@@ -722,7 +722,7 @@ mask restore WORK/notes.md     <span class="c"># real values, on your terminal</
           <article class="card">
             <span class="cap">04 · Output gate</span>
             <h3>If a real value survived, nothing is written</h3>
-            <p>Every byte mask writes — the masked file, a command's stdout, each file of an export — is re-read NFKC-normalized and whole-word against every value the session bound. A hit stops the write, stops the export and exits 1; the report is a line number and a <code>sha256:</code> prefix, never the value. There is no <code>warn</code> mode and no flag to add one.</p>
+            <p>Every byte mask writes — the masked file, a command's stdout, each file of an export — is re-read NFKC-normalized and whole-word against every value the session bound. So is every file <b>name</b> mask is about to create: <code>山田太郎.md</code> would become <code>山田太郎_masked.md</code>, and a name is not prose, so there is no whole-word excuse there. A hit stops the write, stops the export and exits 1; the report is a line number (a placeholder, for a name) and a <code>sha256:</code> prefix, never the value. There is no <code>warn</code> mode and no flag to add one.</p>
           </article>
 
           <article class="card">
@@ -740,7 +740,7 @@ mask restore WORK/notes.md     <span class="c"># real values, on your terminal</
           <article class="card">
             <span class="cap">07 · Reporting</span>
             <h3>Counts you can check</h3>
-            <p>Every report is counts, line numbers and hashes: how many values were masked, how many files were excluded, which lines look like misses, what the judge decided. Never a value. <code>mask check --explain</code> is the single local opt-in that prints them, on stderr.</p>
+            <p>Every report is counts, line numbers and hashes: how many values were masked, how many files were excluded, which lines look like misses, what the judge decided. Never a value. <code>mask check --explain</code> is the single local opt-in that prints them, on stderr — and it and the confirmation prompt escape control characters, so a document cannot redraw the terminal or set the clipboard while a human decides.</p>
             <pre><code>● quick mask       notes.md → notes_masked.md  (1204 chars)
   entities        7  (person 3, phone 2, email 1, address 1)
 ● suspicious      1  (names before an honorific, key-shaped strings)</code></pre>
@@ -920,10 +920,11 @@ mask setup --check — ~/.config/mask/mask.toml
           <h3>How it holds</h3>
           <ul class="plain">
             <li><b>Four detection layers, one of them guessing on purpose</b><span>Rules (emails, phones with boundary guards so a date never registers, addresses, bank accounts, cards), your <code>dictionary.tsv</code> (longest match first, highest trust on span ties), the surname lexicon with a given-name extension, and the <b>suspect layer</b>: a bare 2–4 kanji run before an honorific, or a string too random to be prose — 32+ characters mixing letters with digits and a dozen distinct ones. Suspect spans are tagged <code>Source::Suspect</code>, counted in the report, and shown to the judge.</span></li>
-            <li><b>The output gate re-reads every byte written</b><span>NFKC-normalized, whole-word, against every value the session bound. A hit means masking left a real value somewhere: the output is not written, an export stops and the vault is not updated, and the command exits 1. The report is a line number and a <code>sha256:</code> prefix.</span></li>
+            <li><b>The output gate re-reads every byte written</b><span>NFKC-normalized, whole-word, against every value the session bound — and every file name it is about to create, without the whole-word excuse, because <code>山田太郎_masked.md</code> carries the value in the name. A value inside a longer number (<code>090-1234-5678</code> in <code>090-1234-56785</code>) is a hit, not a longer word. A hit means masking left a real value somewhere: the output is not written, an export stops and the vault is not updated, and the command exits 1. The report is a line number (a placeholder, for a name) and a <code>sha256:</code> prefix.</span></li>
             <li><b>Fail-closed defaults</b><span>A configured dictionary that cannot be read is an error, not an empty dictionary. A judge timeout, crash or unparseable answer is <code>ambiguous</code>, which masks. Going over <code>session.capacity</code> fails the command instead of reusing an id. <code>--strict</code> turns a likely miss into exit 1. There is no <code>warn</code> mode.</span></li>
-            <li><b>The vault, and a human-only unlock</b><span>argon2id (256 MiB per attempt) plus XSalsa20-Poly1305, in the crate as <code>mask::sealed</code>. The passphrase lives in no flag, no environment variable and no file: it is read from a terminal, held for a short window and then zeroized. Ten wrong attempts lock the vault, and no command resets the counter.</span></li>
-            <li><b>Atomic, owner-only writes</b><span>Mode 600 from the moment the temp file exists, and the rename is the commit point — a reader never sees a half-written file, and nothing mask writes is readable beyond its owner, a restored original included.</span></li>
+            <li><b>The vault, and a human-only unlock</b><span>argon2id (256 MiB per attempt) plus XSalsa20-Poly1305, in the crate as <code>mask::sealed</code>. A container carries its own KDF cost, so the reader pays it before authenticating: the cost and the container's size are bounded (1 GiB, 8 passes, 512 MiB) and a container refused on its size or cost spends the same attempt budget as a wrong passphrase. The passphrase lives in no flag, no environment variable and no file: it is read from a terminal with echo turned off by <code>/bin/stty</code> or <code>/usr/bin/stty</code> by absolute path (never <code>PATH</code>), and a host where echo cannot be turned off is refused rather than displaying it. Ten wrong attempts lock the vault, and no command resets the counter.</span></li>
+            <li><b>An unproven shell is not a human's</b><span><code>mask setup</code>, the export and <code>mask restore</code> read the environment and the parent process chain. The chain has three outcomes, not two: an agent ancestor, a chain that reaches a login process (a human), or <b>unproven</b> — re-parented to init, a <code>/proc</code> entry it cannot read, a repeating chain, or a build without <code>/proc</code>. Unproven is refused unless the process still holds a controlling terminal.</span></li>
+            <li><b>Atomic, owner-only writes</b><span>A random, exclusively created temp file at mode 600 from the moment it exists (the vault directory is 700), and the rename is the commit point — a reader never sees a half-written file, and nothing mask writes is readable beyond its owner, a restored original included. A symlinked dictionary is refused instead of replaced, and a failed-attempt counter that cannot be written is a refusal, not a free guess.</span></li>
           </ul>
         </div>
 
@@ -951,6 +952,8 @@ mask setup --check — ~/.config/mask/mask.toml
           <li><b>The judge needs a local model or a local command.</b><span>No judge configured is a supported way to run: everything ambiguous is masked and reported. A judge that answers <code>reject</code> leaves a candidate unmasked, because a judge wrong in that direction costs a value — if that trade is wrong for your data, leave the judge unset. <code>allow_remote = true</code> sends those candidates off this machine.</span></li>
           <li><b>Restore is a human terminal's act.</b><span>No flag, no environment variable, no file form, no recovery code. A lost passphrase loses the vault by design, because a recovery path is a second key. Ten wrong attempts lock it, and removing the counter by hand is the only reset.</span></li>
           <li><b>Anything running as your user can read your vault file.</b><span>Keeping the config and the vault in <code>~/.config/mask</code>, mode 600, raises the cost and closes the accidental paths; it is not an isolation boundary. A compromised machine owns the plaintext too.</span></li>
+          <li><b>A detached process needs to bring a terminal.</b><span>When the ancestry cannot be read (a double fork, an unreadable <code>/proc</code>) <em>and</em> there is no controlling terminal, the run is refused like an agent's. A container entrypoint or a detached job that exports, runs <code>setup</code> or <code>mask restore</code> has to say <code>--allow-agent-host</code> explicitly — the safe default, lifted once, on purpose.</span></li>
+          <li><b><code>[d]</code> at the confirmation prompt needs a configured dictionary.</b><span>The term is registered in <code>[mask].dictionary</code>. With none configured the prompt says it cannot register and masks the candidate anyway, instead of quietly writing a <code>dictionary.tsv</code> that later runs would never read.</span></li>
         </ul>
 
         <div class="block">
