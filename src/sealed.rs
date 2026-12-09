@@ -37,6 +37,20 @@ pub const NONCE_BYTES: usize = 24;
 pub const TAG_BYTES: usize = 16;
 pub const KEY_BYTES: usize = 32;
 
+/// Envelope for the work a container may ask this build to do.
+///
+/// A file carries its own KDF cost so that raising it never invalidates old
+/// files — but that makes the number reader-side work chosen by whoever wrote
+/// the file, paid *before* the tag is verified. Only a floor is not enough:
+/// argon2's own ceiling is `u32::MAX` blocks (~4 TiB of memory) and
+/// `u32::MAX` passes, which is a file-triggered allocation and a core for as
+/// long as it runs. So a container outside this envelope is refused instead of
+/// paid for. Sealing stays at [`KdfParams::MODERATE`], well inside it.
+pub const MAX_KDF_OPSLIMIT: u32 = 8;
+pub const MAX_KDF_MEMLIMIT: u64 = 1024 * 1024 * 1024;
+/// Largest base64 container this build decodes (≈384 MiB of ciphertext).
+pub const MAX_BOXED_B64: usize = 512 * 1024 * 1024;
+
 /// argon2id cost. Moderate-grade (~256 MiB, ~0.3 s per seal/open): sealing is
 /// rare and cheap to repeat, and this is the only thing slowing offline
 /// passphrase guessing against a copied file.
@@ -133,6 +147,11 @@ fn derive_key(
     if !(8..=u32::MAX as u64).contains(&m_cost) {
         return Err(UnsealError::Malformed("unsupported kdf cost".into()));
     }
+    if memlimit > MAX_KDF_MEMLIMIT || opslimit > MAX_KDF_OPSLIMIT {
+        return Err(UnsealError::Malformed(format!(
+            "kdf cost outside this build's envelope (memlimit {memlimit}, opslimit {opslimit})"
+        )));
+    }
     let params = Params::new(m_cost as u32, opslimit, 1, Some(KEY_BYTES))
         .map_err(|e| UnsealError::Malformed(format!("unsupported kdf parameters: {e}")))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -196,6 +215,13 @@ pub fn box_open(kdf: &KdfDescriptor, boxed: &str, passphrase: &str) -> Result<Va
     if kdf.name != "argon2id" {
         return Err(UnsealError::Malformed("unsupported kdf".into()));
     }
+    // Cap before decoding: the file's length must not decide the allocation.
+    if boxed.len() > MAX_BOXED_B64 {
+        return Err(UnsealError::Malformed(format!(
+            "sealed container too large ({} base64 bytes, limit {MAX_BOXED_B64})",
+            boxed.len()
+        )));
+    }
     let salt = B64
         .decode(&kdf.salt)
         .map_err(|e| UnsealError::Malformed(format!("bad salt: {e}")))?;
@@ -241,6 +267,36 @@ mod tests {
         // opens on a host configured for the moderate cost.
         assert_eq!(sealed.kdf.opslimit, KdfParams::TESTING.opslimit);
         assert_eq!(sealed.kdf.memlimit, KdfParams::TESTING.memlimit);
+    }
+
+    /// The container carries its own KDF cost, and that cost is paid *before*
+    /// the tag is verified. Without a ceiling the file decides the allocation:
+    /// argon2's own limit is `u32::MAX` blocks, about 4 TiB of memory.
+    #[test]
+    fn a_container_cannot_choose_its_own_work() {
+        let boxed = B64.encode(vec![0u8; NONCE_BYTES + TAG_BYTES + 4]);
+        let salt = B64.encode([7u8; KDF_SALT_BYTES]);
+        for (opslimit, memlimit) in [
+            (1, MAX_KDF_MEMLIMIT + 1024),
+            (MAX_KDF_OPSLIMIT + 1, KdfParams::TESTING.memlimit),
+            (1, (u32::MAX as u64 + 1) * 1024),
+        ] {
+            let kdf = KdfDescriptor {
+                name: "argon2id".to_string(),
+                salt: salt.clone(),
+                opslimit,
+                memlimit,
+            };
+            let error = box_open(&kdf, &boxed, PASS).expect_err("refused before deriving");
+            assert!(
+                matches!(error, UnsealError::Malformed(_)),
+                "{opslimit}/{memlimit}: {error:?}"
+            );
+        }
+        // The envelope is above what this build writes, so every file mask
+        // seals stays inside it.
+        const { assert!(KdfParams::MODERATE.memlimit <= MAX_KDF_MEMLIMIT) };
+        const { assert!(KdfParams::MODERATE.opslimit <= MAX_KDF_OPSLIMIT) };
     }
 
     #[test]

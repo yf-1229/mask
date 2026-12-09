@@ -55,16 +55,22 @@ impl TerminalConfirmer {
         TerminalConfirmer { dictionary }
     }
 
-    fn dictionary_path(&self) -> PathBuf {
-        self.dictionary
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("dictionary.tsv"))
-    }
-
     /// Register the term and report what happened. `[d]` is "and mask it": the
     /// registration settles later runs, this run is already decided.
+    ///
+    /// With no `[mask].dictionary` configured, `./dictionary.tsv` is not the file
+    /// any later run reads — the loader would see an empty dictionary — so `[d]`
+    /// says so instead of writing a file that is never consulted. The candidate
+    /// is still masked (the fail-closed answer); only the claim is honest.
     fn register(&self, candidate: &Candidate<'_>) {
-        let path = self.dictionary_path();
+        let Some(path) = self.dictionary.clone() else {
+            eprintln!(
+                "  not registered: no dictionary is configured ([mask].dictionary), so a \
+                 dictionary.tsv in the working directory would never be read. Add the term \
+                 with `mask dict add --file <path>`, or set [mask].dictionary"
+            );
+            return;
+        };
         let outcome = append_or_update(&path, candidate.text, candidate.kind);
         let message = match outcome {
             Ok(outcome) => format!("registered ({outcome:?}) in {}", path.display()),
@@ -97,9 +103,9 @@ impl Confirmer for TerminalConfirmer {
                 tty,
                 "\n  value      {}\n  as         {}\n  context    {}\n  \
                  [y] mask  [n] skip  [a] always mask  [d] register in dictionary > ",
-                candidate.text,
+                crate::terminal::escape(candidate.text),
                 candidate.claim.as_str(),
-                candidate.context.trim()
+                crate::terminal::escape(candidate.context.trim())
             );
             if tty.flush().is_err() {
                 return Decision::Mask;

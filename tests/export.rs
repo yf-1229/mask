@@ -255,6 +255,31 @@ fn refuses_a_symlink_at_the_output_name() {
 }
 
 #[test]
+fn refuses_a_source_file_name_that_carries_a_detected_value() {
+    // The gate read only the masked *text*, while the writer took the source
+    // name verbatim: the working copy's file name was the one artefact that
+    // still held a real value.
+    let root = tree("export-name-gate");
+    let src = root.join("raw");
+    let dst = root.join("work");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/山田太郎.md"), "山田太郎 様\n").unwrap();
+
+    let mut session = session();
+    let error = export_tree(&mut session, &src, &dst, &ExportOptions::default())
+        .expect_err("refused by the name gate");
+    let text = format!("{error:#}");
+    assert!(text.contains("output gate"), "{text}");
+    assert!(text.contains("file name"), "{text}");
+    // Nothing was written, and the report line never repeats the value.
+    assert!(!dst.join("sub/山田太郎.md").exists());
+    assert!(
+        !text.contains("山田太郎"),
+        "the report must not carry the value: {text}"
+    );
+}
+
+#[test]
 fn reports_a_likely_miss_by_line_without_naming_the_value() {
     let root = tree("export-suspicion");
     let src = root.join("raw");

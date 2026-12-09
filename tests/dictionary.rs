@@ -211,6 +211,92 @@ fn append_or_update_creates_a_missing_file() {
     let _ = fs::remove_file(&path);
 }
 
+// --- the rewrite itself ------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_dictionary_is_refused_instead_of_replaced() {
+    use std::os::unix::fs::symlink;
+
+    // The rewrite used to follow whatever was at the path: a symlink planted at
+    // `dictionary.tsv` meant `mask dict add` wrote the operator's terms into
+    // some other file, then replaced the link with a regular file.
+    let dir = common::temp_dir("dict-symlink");
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, "untouched\n").unwrap();
+    let path = dir.join("terms.tsv");
+    symlink(&victim, &path).expect("symlink");
+
+    assert!(append_or_update(&path, "山田太郎", EntityType::Person).is_err());
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+    assert!(fs::symlink_metadata(&path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dictionary_rewrite_keeps_the_file_mode_and_leaves_no_temp_behind() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = common::temp_dir("dict-mode");
+    let path = dir.join("terms.tsv");
+    fs::write(&path, "山田太郎\tperson\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    append_or_update(&path, "鈴木一郎", EntityType::Person).unwrap();
+
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "a rewrite keeps the operator's mode");
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "terms.tsv")
+        .collect();
+    assert!(leftovers.is_empty(), "no temp file left: {leftovers:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_dictionary_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = common::temp_dir("dict-new-mode");
+    let path = dir.join("terms.tsv");
+    append_or_update(&path, "山田太郎", EntityType::Person).unwrap();
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "a new dictionary is created owner-only");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_temp_name_is_never_written_through() {
+    use std::os::unix::fs::symlink;
+
+    // The temp name used to be predictable (`.terms.tsv.<pid>.tmp`), so a
+    // symlink planted there received the plaintext and the rename committed it.
+    let dir = common::temp_dir("dict-temp");
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, "untouched\n").unwrap();
+    for planted in [
+        format!(".terms.tsv.{}.tmp", std::process::id()),
+        ".terms.tsv.tmp".to_string(),
+    ] {
+        symlink(&victim, dir.join(planted)).expect("symlink");
+    }
+    let path = dir.join("terms.tsv");
+    fs::write(&path, "山田太郎\tperson\n").unwrap();
+
+    append_or_update(&path, "鈴木一郎", EntityType::Person).unwrap();
+
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // --- `mask dict` -------------------------------------------------------------
 
 #[test]

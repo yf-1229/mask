@@ -58,24 +58,36 @@ For a value the session has **detected**:
 - it is not written into any output: a quick-masked file, a file of an exported
   working copy, or the text a command prints. The **output gate** re-reads every
   byte mask is about to write, NFKC-normalized and whole-word, against every
-  value the session has bound. A hit means the masking layer left a real value
-  somewhere, so the output is not written and the command exits 1 — reported as
-  a line number and a value hash, never as the value. Matching is whole-word: a
-  value inside a longer word is not a re-mention (`田中` in `田中町`)
+  value the session has bound — and every *file name* mask is about to create,
+  without the whole-word excuse, because `山田太郎_masked.md` carries the value in
+  the name and `_`, `.` and `-` are the neighbours a name has. A hit means the
+  masking layer left a real value somewhere, so the output is not written and
+  the command exits 1 — reported as a line number (or a placeholder, for a name)
+  and a value hash, never as the value. Matching is whole-word in text: a value
+  inside a longer word is not a re-mention (`田中` in `田中町`), while a value
+  inside a longer *number* is (`090-1234-5678` in `090-1234-56785`)
 - it is not written to logs or reports: counts, offsets, line numbers and sha256
   prefixes only. The two exceptions are the operator's own opt-ins —
   `mask check --explain` (raw values on stderr, local only) and the interactive
   confirmation prompt, which prints the value it is asking about because a human
-  is about to decide it
+  is about to decide it. Both render it as *text*: every C0 and C1 byte is
+  escaped, so a document cannot use an ANSI sequence to redraw the question, set
+  the clipboard, or otherwise choose what the operator reads while answering
 - the mapping table does not leave the process as plaintext. A quick mask's table
   dies with the process. An exported working copy's table exists on disk only as
   XSalsa20-Poly1305 ciphertext under an argon2id key (256 MiB per attempt), in
   the vault
 - in the vault: a wrong passphrase or a tampered blob fails authentication rather
   than half-opening; ten failed passphrases lock the vault, and removing
-  `attempts.json` by hand is the only reset; the passphrase has no flag,
-  environment variable or file form, so an agent's script cannot supply one; it
-  is held only for a short unlock window (60 s) and then zeroized
+  `attempts.json` by hand is the only reset. A container refused on its own size
+  or KDF cost spends that same budget, and both are bounded before the work is
+  paid: a file may ask for at most 1 GiB of argon2 memory and 8 passes, whatever
+  its writer wrote. The passphrase has no flag, environment variable or file
+  form, so an agent's script cannot supply one; it is held only for a short
+  unlock window (60 s) and then zeroized. Turning terminal echo off uses
+  `/bin/stty` or `/usr/bin/stty` by absolute path (never `PATH`), and a host
+  where that cannot be done is refused rather than reading a passphrase that
+  would be displayed
 
 These are enforced structurally and covered by tests, including a canary suite
 that asserts known PII is masked across the corpus, and the output-gate tests
@@ -140,12 +152,13 @@ AI that gets a second opinion on ambiguous candidates.
   an agent that runs inside the operator's own terminal session becomes
   indistinguishable from the operator. The guards stop the defaults, not a
   human's deliberate choice
-- **An agent told to do operator work, or one that re-parents itself.** Nothing
-  here distinguishes "the human asked for the table" from "the agent decided
-  to", and the process-ancestry check can be stepped around by a double fork or
-  a service manager. `AGENTS.md` and `scripts/agent-guard.sh` make the boundary
-  explicit for coding agents working in this repository; they are a contract
-  plus a hook, not a sandbox
+- **An agent told to do operator work, or one that detaches from a terminal.**
+  Nothing here distinguishes "the human asked for the table" from "the agent
+  decided to". A process that re-parents itself *and* drops its controlling
+  terminal is refused as unproven, but a detached process that keeps a terminal
+  — and any `--allow-agent-host` a human agreed to — passes. `AGENTS.md` and
+  `scripts/agent-guard.sh` make the boundary explicit for coding agents working
+  in this repository; they are a contract plus a hook, not a sandbox
 - **Anything running as your user.** A process with your uid can read your
   dictionary and your vault file if it decides to. Keeping the config out of the
   checkout (`~/.config/mask`, mode 600) raises the cost and closes the accidental
@@ -166,10 +179,26 @@ trusted, so treat them as the visible half, not the fence.
 The guard in the binary does not depend on any cooperation at all: `mask setup`,
 `mask setup --vault`, `mask <src> <dst>` and `mask restore` inspect the
 environment *and* the parent process chain (`/proc` on Linux), so clearing a
-marker variable does not get around them. It is still a fence around the
-defaults, not a sandbox against a same-uid process that means it: the ancestry
-walk can be defeated by a double fork, and anything running as your user can read
-your vault if it decides to.
+marker variable does not get around them. The chain walk has three outcomes, not
+two: an agent ancestor, a chain that reaches a login/init process (a human), and
+*unproven* — re-parented to init, a `/proc` entry it cannot read, a chain that
+repeats, or a build without `/proc` at all. An unproven origin is refused unless
+the process still holds a controlling terminal, which is what a human's shell has
+and what a detached process and a harness-driven command do not.
+
+The hook that protects a *coding agent* also refuses to be edited: the guard
+script, the Vibe hook configuration and the Claude Code deny list are not
+writable by the agent, because one allowed write there rewrites the rules for
+every later call — and the weakened guard would still pass its own self-test.
+Reading them and running the self-test stay allowed, so the rules can still be
+reviewed; applying a change to them is the operator's edit. `.vibe/hooks.toml`
+executes the working-tree copy, so the rule guarding that copy is what makes the
+arrangement meaningful.
+
+It is still a fence around the defaults, not a sandbox against a same-uid
+process that means it: a detached process that keeps a terminal, an
+`--allow-agent-host` a human agreed to, and anything running as your user can
+still read your vault if it decides to.
 
 ## Threat model in one line
 

@@ -95,6 +95,26 @@ fn is_whole_word(hay: &str, value: &str, start: usize) -> bool {
     let end = start + value.len();
     let first = value.chars().next().expect("candidates are non-empty");
     let last = value.chars().next_back().expect("candidates are non-empty");
+    // A digit edge is a *longer number*, not a longer word: `090-1234-5678`
+    // inside `090-1234-56785` is the value the session bound, printed with one
+    // more digit, and excusing it (as the word-character test below would)
+    // suppresses the very thing this gate exists to catch.
+    if last.is_ascii_digit()
+        && hay[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if first.is_ascii_digit()
+        && hay[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
     if is_word_char(first) && hay[..start].chars().next_back().is_some_and(is_word_char) {
         return false;
     }
@@ -174,6 +194,51 @@ fn line_of(text: &str, index: usize) -> usize {
     text[..index].bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
+/// What a name hit calls its location: printing the file name would print the
+/// value the hit is about.
+pub const NAME_GATE_LABEL: &str = "a file name this run would create";
+
+/// The gate applied to the *names* mask is about to create, not to the bytes it
+/// writes.
+///
+/// `mask 山田太郎.md` used to write `山田太郎_masked.md` and exit 0: the gate
+/// read only the masked text, while the writer took the source file name
+/// verbatim. A name is not prose — there is no whole-word excuse, and `_`, `.`
+/// and `-` are its usual neighbours (`山田太郎_masked.md`) — so a value anywhere
+/// inside a component mask itself creates is a leak of that value. Components
+/// the operator already owns (the destination root, its parents) are not passed
+/// here: they were not written by this run and refusing on them would make an
+/// unrelated directory name block the export.
+///
+/// The report names no file: a hit's location *is* the value, so the label is a
+/// placeholder and the hit carries the hash, exactly like the text gate.
+pub fn scan_names(names: &[String], values: &[String]) -> Vec<GateHit> {
+    let candidates: Vec<String> = values
+        .iter()
+        .filter(|value| value.chars().count() >= MIN_VALUE_LEN)
+        .map(|value| normalize_key(value))
+        .collect();
+    let mut found: Vec<GateHit> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for name in names {
+        let hay = normalize_key(name);
+        for candidate in &candidates {
+            if !hay.contains(candidate.as_str()) {
+                continue;
+            }
+            if !seen.insert(candidate.as_str()) {
+                continue;
+            }
+            found.push(GateHit {
+                output: NAME_GATE_LABEL.to_string(),
+                line: 1,
+                value_sha256_prefix: hash_prefix(candidate.as_bytes()),
+            });
+        }
+    }
+    found
+}
+
 /// The report a refused write prints. Counts, line numbers and hashes only.
 pub fn render(hits: &[GateHit], colorize: bool) -> String {
     let dim = |text: &str| {
@@ -210,6 +275,42 @@ mod tests {
 
     fn values(raw: &[&str]) -> Vec<String> {
         raw.iter().map(|value| normalize_key(value)).collect()
+    }
+
+    #[test]
+    fn a_file_name_that_carries_a_value_is_a_hit() {
+        // `_`, `.` and `-` are the neighbours a name actually has, so there is
+        // no whole-word test here: `山田太郎_masked.md` is the value, printed.
+        let hits = scan_names(
+            &[
+                "山田太郎_masked.md".to_string(),
+                "notes_masked.md".to_string(),
+            ],
+            &values(&["山田太郎"]),
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].output, NAME_GATE_LABEL);
+        // The report carries a hash and a placeholder, never the hit's location.
+        assert!(!hits[0].line_text().contains("山田太郎"), "{hits:?}");
+        assert_eq!(
+            hits[0].value_sha256_prefix,
+            hash_prefix("山田太郎".as_bytes())
+        );
+    }
+
+    #[test]
+    fn a_digit_edge_is_a_longer_number_not_a_longer_word() {
+        // The whole-word test excuses a value followed by a word character, and
+        // a digit is one: the bound number was therefore invisible inside the
+        // longer run it was re-mentioned in.
+        let hits = scan(
+            "stdout",
+            "連絡先 ⟦電話1⟧ / 予備 090-1234-56785",
+            &values(&["090-1234-5678"]),
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        // The rest of the rule still applies: `田中` in `田中町` is a place.
+        assert!(scan("stdout", "田中町", &values(&["田中"])).is_empty());
     }
 
     #[test]

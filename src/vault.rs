@@ -67,6 +67,11 @@ pub const DEFAULT_UNLOCK_TTL_SECONDS: u64 = 60;
 /// enough for a human's typos, low enough that online guessing is pointless.
 pub const DEFAULT_ATTEMPT_LIMIT: u32 = 10;
 
+/// Largest sealed file the vault will read. The table is kilobytes; a sealed
+/// original is a whole file, so this is generous — the point is that the bound
+/// exists before the read, not that it is tight.
+pub const MAX_VAULT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultRecord {
     pub token: String,
@@ -105,6 +110,12 @@ pub enum VaultError {
     },
     Io(String),
     Crypto(String),
+    /// The failed-attempt counter could not be written, so the attempt budget
+    /// cannot be enforced — fail closed rather than hand out free guesses.
+    CounterUnwritable {
+        attempts_file: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for VaultError {
@@ -137,6 +148,15 @@ impl fmt::Display for VaultError {
             ),
             VaultError::Io(message) => write!(f, "{message}"),
             VaultError::Crypto(message) => write!(f, "{message}"),
+            VaultError::CounterUnwritable {
+                attempts_file,
+                reason,
+            } => write!(
+                f,
+                "cannot record the failed attempt in {} ({reason}) — refusing to \
+                 open until the counter can be written",
+                attempts_file.display()
+            ),
             VaultError::Relocked { ttl_seconds } => write!(
                 f,
                 "the vault relocked after {ttl_seconds}s — type the passphrase again"
@@ -503,6 +523,26 @@ impl Vault {
     }
 
     fn open_payload(&self, path: &Path, passphrase: &str) -> Result<Value, VaultError> {
+        // Bound the container before reading it: whoever wrote the file also
+        // chose its length, and both the text and the decoded bytes are held in
+        // memory at once.
+        let size = std::fs::metadata(path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    VaultError::Missing(path.to_path_buf())
+                } else {
+                    io(path, e)
+                }
+            })?
+            .len();
+        if size > MAX_VAULT_FILE_BYTES {
+            return Err(self.spend_refused(
+                &format!("oversize:{size}"),
+                crate::sealed::UnsealError::Malformed(format!(
+                    "sealed file too large ({size} bytes, limit {MAX_VAULT_FILE_BYTES})"
+                )),
+            ));
+        }
         let text = std::fs::read_to_string(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 VaultError::Missing(path.to_path_buf())
@@ -523,7 +563,19 @@ impl Vault {
                 Ok(value)
             }
             Err(crate::sealed::UnsealError::Crypto) => Err(self.record_failure(&fingerprint)),
-            Err(error) => Err(VaultError::Crypto(error.to_string())),
+            // A container this build refuses to open on its own size, cost or
+            // shape spends the same budget as a wrong passphrase: otherwise a
+            // file that exhausts memory is a free, repeatable attempt.
+            Err(error) => Err(self.spend_refused(&fingerprint, error)),
+        }
+    }
+
+    /// Count one attempt for a container refused without opening it, keeping the
+    /// reason visible unless the refusal was the attempt that locked the vault.
+    fn spend_refused(&self, fingerprint: &str, error: crate::sealed::UnsealError) -> VaultError {
+        match self.record_failure(fingerprint) {
+            locked @ VaultError::Locked { .. } => locked,
+            _ => VaultError::Crypto(error.to_string()),
         }
     }
 
@@ -563,8 +615,16 @@ impl Vault {
             count,
             limit,
         };
-        if let Ok(text) = serde_json::to_vec(&attempts) {
-            let _ = write_private(&self.attempts_path(), &text);
+        // A counter that cannot be persisted is not a counter: report the
+        // failure instead of counting nothing and handing out another guess.
+        if let Err(error) = serde_json::to_vec(&attempts)
+            .map_err(|e| VaultError::Crypto(e.to_string()))
+            .and_then(|text| write_private(&self.attempts_path(), &text))
+        {
+            return VaultError::CounterUnwritable {
+                attempts_file: self.attempts_path(),
+                reason: error.to_string(),
+            };
         }
         if count >= limit {
             VaultError::Locked {
@@ -592,25 +652,96 @@ fn fingerprint(text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Atomic, mode-600 write: the vault must not be world-readable, and a crash
-/// must not leave a half-written table.
+/// Atomic, private write: the vault holds the re-identification key, so the
+/// file must never be readable by anyone else, and a crash must not leave a
+/// half-written table.
+///
+/// A predictable sibling name plus `File::create` would let anything that can
+/// write in the vault directory pre-occupy the temp path (a symlink to a file
+/// the operator owns) and read the plaintext, or leave a 0644 window between
+/// the write and a later chmod. So: parent created 0700, a random leaf created
+/// exclusively with the mode on the handle, the mode proven after the write, the
+/// temp removed on every error path.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp).map_err(|e| io(&tmp, e))?;
-        file.write_all(bytes).map_err(|e| io(&tmp, e))?;
-        file.sync_all().map_err(|e| io(&tmp, e))?;
-    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| io(&tmp, e))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // The directory holds sealed files and the counter: nothing in it is for
+        // other accounts, and it is what the random leaf name relies on.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent).map_err(|e| io(parent, e))?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| io(parent, e))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| io(path, e))
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+
+    let name = path.file_name().map_or_else(
+        || "vault".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut collided = 0u32;
+    let (tmp, mut file) = loop {
+        let candidate = parent.join(format!(".{name}.{}.tmp", crate::replace::random_hex(8)));
+        let mut options = std::fs::OpenOptions::new();
+        // Exclusive creation: an existing entry at that name is never opened or
+        // followed, so there is no temp path to pre-occupy.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && collided < 16 => {
+                collided += 1;
+            }
+            Err(error) => return Err(io(&candidate, error)),
+        }
+    };
+    let written = (|| -> Result<(), VaultError> {
+        file.write_all(bytes).map_err(|e| io(&tmp, e))?;
+        file.sync_all().map_err(|e| io(&tmp, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // fchmod on this very handle, then prove it: the file is never
+            // reachable under a wider mode, not even for the length of a write.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| io(&tmp, e))?;
+            let actual = file
+                .metadata()
+                .map_err(|e| io(&tmp, e))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if actual != 0o600 {
+                return Err(io(
+                    &tmp,
+                    std::io::Error::other(format!(
+                        "refusing to commit a vault file with mode {actual:o}"
+                    )),
+                ));
+            }
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(path, error));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -619,6 +750,105 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_write_is_private_and_leaves_no_temp_behind() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mask-vault-modes-{NEXT:?}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nested = dir.join("originals");
+        let path = nested.join("index.json");
+
+        write_private(&path, b"{}").expect("writes");
+
+        let dir_mode = std::fs::metadata(&nested)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "the vault directory is owner-only");
+        let file_mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "a sealed file is owner-only");
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .expect("read")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name != "index.json")
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file left: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_vault_temp_name_is_never_written_through() {
+        use std::os::unix::fs::symlink;
+
+        // The temp path used to be `path.with_extension("tmp")`, so anything
+        // that could write in the vault directory could plant a symlink there
+        // and receive the plaintext table.
+        let dir = std::env::temp_dir().join(format!("mask-vault-planted-{NEXT:?}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "untouched").expect("write");
+        symlink(&victim, dir.join("attempts.tmp")).expect("symlink");
+
+        write_private(&dir.join("attempts.json"), b"{\"count\":1}").expect("writes");
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read"),
+            "untouched",
+            "the planted name must not be opened"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("attempts.json")).expect("read"),
+            "{\"count\":1}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversize_sealed_file_is_refused_and_spends_an_attempt() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        let table = vault.dir().join("table.maskbox");
+        // Sparse: the size is what the check reads, and no bytes are allocated.
+        let file = std::fs::File::create(&table).expect("create");
+        file.set_len(MAX_VAULT_FILE_BYTES + 1).expect("set_len");
+        drop(file);
+
+        let error = vault.open(Some("right")).expect_err("refused");
+        assert!(format!("{error}").contains("too large"), "{error}");
+        assert!(
+            vault.attempts_path().exists(),
+            "a refused container spends the same budget as a wrong passphrase"
+        );
+    }
+
+    #[test]
+    fn a_malformed_container_spends_an_attempt() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        // Well-formed JSON, unknown KDF: the refusal comes from `box_open`, so
+        // it must be counted rather than retried for free.
+        let text = serde_json::json!({
+            "v": VAULT_VERSION,
+            "kdf": {"name": "not-argon2", "salt": "AAAA", "opslimit": 1, "memlimit": 16384},
+            "boxed": "AAAA",
+        });
+        std::fs::write(
+            vault.dir().join("table.maskbox"),
+            serde_json::to_string(&text).expect("json"),
+        )
+        .expect("write");
+
+        let error = vault.open(Some("right")).expect_err("refused");
+        assert!(format!("{error}").contains("unsupported kdf"), "{error}");
+        let attempts = vault.read_attempts().expect("counter written");
+        assert_eq!(attempts.count, 1);
+    }
 
     fn temp_vault() -> Vault {
         let dir = std::env::temp_dir().join(format!(

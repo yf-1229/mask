@@ -514,22 +514,71 @@ pub fn prompt(candidate: &Candidate<'_>) -> String {
 
 /// Read a verdict out of a judge's answer.
 ///
-/// Tolerant on purpose: a plain `confirm`, a chatty `Sure.\n**Reject** — this is
-/// a place name.`, and a JSON body (`{"verdict": "confirm", ...}`) all land on
-/// the same answer, because the earliest of the three words wins. Anything that
-/// names none of them is ambiguous, so a judge that drifts from the format can
-/// never turn into a silent "reject".
+/// A verdict is only read from a position that *claims* to be the verdict: a
+/// JSON `verdict` member, a `verdict:`/`answer:` line, or a line that opens with
+/// one of the three words (markdown emphasis and quotes stripped). Prose is not
+/// searched for the earliest keyword: "this is not a reject case, … Verdict:
+/// confirm" mentions reject first, and reading that as [`Verdict::Reject`] would
+/// leave the value unmasked. Anything unrecognised is [`Verdict::Ambiguous`],
+/// which masks when no human is there to decide — the same fail-closed
+/// direction as a judge that never answered.
 pub fn parse_answer(answer: &str) -> Verdict {
-    let lower = answer.to_ascii_lowercase();
-    let earliest = ["confirm", "reject", "ambiguous"]
-        .into_iter()
-        .filter_map(|word| lower.find(word).map(|at| (at, word)))
-        .min_by_key(|(at, _)| *at);
-    match earliest.map(|(_, word)| word) {
-        Some("confirm") => Verdict::Confirm,
-        Some("reject") => Verdict::Reject,
-        _ => Verdict::Ambiguous,
+    if let Some(verdict) = verdict_member(answer) {
+        return verdict;
     }
+    for line in answer.lines() {
+        let line = line.trim();
+        let line = strip_answer_markup(line);
+        if line.is_empty() {
+            continue;
+        }
+        let word = first_word(line);
+        let parsed = Verdict::parse(word);
+        if parsed != Verdict::Ambiguous {
+            return parsed;
+        }
+        // `Verdict: confirm` — the label is on this line, the word after it is
+        // the answer, and the line's first word is only the label.
+        if let Some((_, rest)) = line.split_once([':', '=', '-']) {
+            let parsed = Verdict::parse(first_word(rest));
+            if parsed != Verdict::Ambiguous {
+                return parsed;
+            }
+        }
+    }
+    Verdict::Ambiguous
+}
+
+/// The first run of ASCII letters in `text`, which is the word a verdict line
+/// opens with (`**Reject**`, `"confirm"`, `  verdict: reject`).
+fn first_word(text: &str) -> &str {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .unwrap_or("")
+}
+
+/// Drop the markdown a judge wraps its one-word answer in, so `**Reject**` and
+/// `"confirm"` are read as the words they are.
+fn strip_answer_markup(line: &str) -> &str {
+    line.trim_start_matches(['#', '>', '*', '_', '`', '"', '\'', '-', ' ', '\t'])
+        .trim_start()
+}
+
+/// A JSON answer's `verdict` member, if the reply is JSON (with or without a
+/// fenced code block around it).
+fn verdict_member(answer: &str) -> Option<Verdict> {
+    let trimmed = answer.trim();
+    let json = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .unwrap_or(trimmed);
+    let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let member = value
+        .get("verdict")
+        .or_else(|| value.get("answer"))
+        .or_else(|| value.get("judgement"))?;
+    member.as_str().map(Verdict::parse)
 }
 
 /// The label a suspicion of this shape carries, for the report.
@@ -562,6 +611,30 @@ mod tests {
         );
         assert_eq!(parse_answer("ambiguous: not sure"), Verdict::Ambiguous);
         assert_eq!(parse_answer("no idea"), Verdict::Ambiguous);
+        assert_eq!(
+            parse_answer(r#"{"verdict": "confirm", "reason": "a name"}"#),
+            Verdict::Confirm
+        );
+        assert_eq!(
+            parse_answer("```json\n{\"verdict\": \"reject\"}\n```"),
+            Verdict::Reject
+        );
+        assert_eq!(parse_answer("Verdict: confirm"), Verdict::Confirm);
+    }
+
+    #[test]
+    fn a_reject_mentioned_in_prose_never_unmasks() {
+        // The earliest-keyword read took "reject" from the explanation and
+        // returned Reject, so the value was written unmasked.
+        assert_eq!(
+            parse_answer("This is not a reject case.\nVerdict: confirm"),
+            Verdict::Confirm
+        );
+        assert_eq!(
+            parse_answer("It is not a reject case at all; the word reject is a verb here."),
+            Verdict::Ambiguous
+        );
+        assert_eq!(parse_answer("I would not reject it."), Verdict::Ambiguous);
     }
 
     #[test]

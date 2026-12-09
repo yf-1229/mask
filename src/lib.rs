@@ -30,6 +30,7 @@ pub mod replace;
 pub mod restore;
 pub mod sealed;
 pub mod session;
+pub mod terminal;
 pub mod types;
 pub mod vault;
 

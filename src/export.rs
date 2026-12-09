@@ -153,6 +153,7 @@ pub fn export_tree(
                         });
                     }
                     refuse_if_leaked(session, &label, &masked)?;
+                    refuse_if_name_leaked(session, &rel_path)?;
                     write_private(&dst_root, &rel_path, masked.as_bytes())?;
                     report.masked.push(label);
                 }
@@ -162,6 +163,7 @@ pub fn export_tree(
                         // artifact, next to where the image was.
                         let target = PathBuf::from(format!("{label}.txt"));
                         refuse_if_leaked(session, &target.to_string_lossy(), &masked)?;
+                        refuse_if_name_leaked(session, &target)?;
                         write_private(&dst_root, &target, masked.as_bytes())?;
                         report.masked.push(format!("{label}.txt"));
                         report.excluded.push(ExcludedFile {
@@ -172,6 +174,7 @@ pub fn export_tree(
                     }
                     ImageOutcome::NotAnImage(reason) => {
                         if options.copy_unknown {
+                            refuse_if_name_leaked(session, &rel_path)?;
                             write_private(&dst_root, &rel_path, &bytes)?;
                             report.copied_unknown.push(label);
                         } else {
@@ -205,6 +208,28 @@ fn refuse_if_leaked(session: &Session, output: &str, masked: &str) -> Result<()>
         "output gate: a detected value survived masking — nothing further was written.\n{}\n\
          the export stopped at {output}: the destination tree is incomplete and the vault was \
          not updated, so do not use or share it",
+        crate::gate::render(&hits, false)
+    )
+}
+
+/// The output gate over the *names* this export creates below the destination
+/// root. A working copy whose file name still carries a real value leaks it just
+/// as plainly as its contents would, and `山田太郎_notes.md` is the ordinary case:
+/// a name copied from the source tree, not a directory the operator chose.
+fn refuse_if_name_leaked(session: &Session, rel_path: &Path) -> Result<()> {
+    let names: Vec<String> = rel_path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let hits = crate::gate::scan_names(&names, &session.pseudonyms.raw_values());
+    if hits.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "output gate: a detected value is part of a file name this export was about to \
+         create — nothing further was written.\n{}\n\
+         the export stopped there: the destination tree is incomplete and the vault was not \
+         updated, so do not use or share it",
         crate::gate::render(&hits, false)
     )
 }

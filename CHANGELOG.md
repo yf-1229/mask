@@ -87,6 +87,57 @@ Nothing leaves over HTTP any more, so the same control moved to the other end:
   owner-only writes, and the vault's sealed table, attempt lockout and short
   unlock window
 
+### Security — the second audit, closed fail-closed
+
+Every finding of the 2.0 audit that was confirmed in this code is fixed here.
+The guarantee that changed, stated plainly: **mask now reads the file names it
+writes, bounds the work a sealed file may ask for, escapes what it prints to a
+terminal, and refuses a shell whose origin it cannot prove.**
+
+- **the output gate reads file names too.** `mask 山田太郎.md` used to write
+  `山田太郎_masked.md` and exit 0, and an exported working copy kept the source
+  name verbatim: the one artefact still carrying a real value was the name. Both
+  writers now gate the components they create, without the whole-word excuse, and
+  the report names no file (a hash and a placeholder only)
+- **a number re-mentioned with one more digit is still one number.** The detector
+  discarded a match whose right neighbour was a digit instead of extending over
+  the run, and the gate then excused it as part of a longer word, so a bound
+  phone or account number was printed in cleartext with exit 0
+- **a sealed file cannot choose its own work.** The container's KDF cost is paid
+  before the tag is verified and argon2 accepts up to ~4 TiB: `memlimit` is now
+  capped at 1 GiB and `opslimit` at 8, the container is size-capped before it is
+  decoded, and a container refused on its size, cost or shape spends the same
+  attempt budget as a wrong passphrase (it used to be a free, repeatable retry)
+- **the prompt prints text, not terminal commands.** The confirmation prompt and
+  `check --explain` wrote document bytes straight to the tty, so a document could
+  redraw the question (and set the clipboard over OSC 52) while the human's `[n]`
+  was bound to the value behind the redraw. Every C0/C1 byte is escaped now
+- **the echo-suppression helper is pinned.** `stty` was resolved through `PATH`,
+  so a directory the operator's environment puts first could hold a program that
+  ran as them, held the terminal and read the passphrase typed next. It is now
+  `/bin/stty` or `/usr/bin/stty`, only when no unprivileged account can write it,
+  and a host where echo cannot be turned off is refused instead of displaying the
+  passphrase
+- **an unproven origin is not a human.** The ancestry walk collapsed "could not
+  look" into "no agent": a double fork (`setsid -f`), an unreadable `/proc`, a
+  repeated pid, a build without `/proc`, and a chain deeper than the old 12-step
+  budget all read as the operator. It now has three outcomes, walks until init or
+  a repeat, and an unproven origin is refused unless the process still holds a
+  controlling terminal
+- **the dictionary and vault writers create their temp file exclusively** under a
+  random name with the mode on the handle (and a 0700 vault directory), refuse a
+  symlinked dictionary instead of silently replacing it, and remove the temp on
+  every error path. The vault's failed-attempt counter is a write that is now
+  checked: a counter that cannot be persisted is a refusal, not a free guess
+- **a judge's answer is read where the verdict is stated**, not as the earliest
+  keyword in the prose: "this is not a reject case … Verdict: confirm" used to
+  read as `reject` and unmask the value
+- **the agent guard cannot be edited by the agent.** Its own program, the Vibe
+  hook configuration and the Claude Code deny list are refused as write targets,
+  and the `mask` rules are judged after shell-quote removal
+  (`mask 'dict' list` ran the refused command and used to be allowed) with every
+  subcommand but `check` and `audit` refused
+
 ### Verification
 
 - `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` are green,

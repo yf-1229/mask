@@ -631,6 +631,27 @@ mod quick {
         assert!(stdout.contains('⟦'), "{stdout}");
     }
 
+    /// The gate reads the name the run would create, not only the bytes it would
+    /// write: `mask 山田太郎.md` used to produce `山田太郎_masked.md`, exit 0 and
+    /// print no gate line, so the value travelled in the file name.
+    #[test]
+    fn a_gated_quick_mask_never_writes_the_value_into_a_name() {
+        let dir = crate::common::temp_dir("quick-name-gate");
+        std::fs::write(dir.join("090-1234-5678.md"), "電話090-1234-5678\n").expect("write");
+
+        let output = run(&dir, &["--no-color", "090-1234-5678.md"]);
+        assert_eq!(output.status.code(), Some(1));
+        let (stdout, stderr) = crate::text(&output);
+        assert!(stderr.contains("[output gate]"), "{stderr}");
+        assert!(
+            !dir.join("090-1234-5678_masked.md").exists(),
+            "the gate must not leave a file behind"
+        );
+        // The report carries a hash, never the value or the name that holds it.
+        assert!(!stderr.contains("090-1234-5678"), "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+    }
+
     /// The gate fires before the file is written, so a masked file that still
     /// carries a real value never reaches the disk.
     #[test]

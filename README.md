@@ -43,7 +43,9 @@ the mapping stays on this machine.
   is a second key
 - **Numbers-only reports.** Every report is counts, line numbers, relative paths
   and sha256 prefixes. The single place a raw value is printed is
-  `mask check --explain`, which is local and opt-in
+  `mask check --explain`, which is local and opt-in — and it, like the
+  confirmation prompt, renders document bytes with every control character
+  escaped, so a document cannot redraw or retitle the terminal it is shown on
 - **An optional local judge** (`[judge]`) gives a second opinion on the
   candidates no rule could settle. It is a local model or a local command, never
   a cloud API; with no judge, every ambiguous candidate is masked and reported
@@ -184,15 +186,19 @@ same control moved to the other end.
 
 Every byte mask writes — a quick-masked file, `mask check` / `mask audit`
 stdout, each file of an export — is re-read NFKC-normalized and compared
-whole-word against every value this session bound. A hit means the masking layer
-left a real value somewhere the output keeps it, so:
+whole-word against every value this session bound. So is every file *name* mask
+is about to create: `mask 山田太郎.md` writes `山田太郎_masked.md`, and a name is
+not prose, so a value anywhere inside one is a hit without the whole-word
+excuse. A hit means the masking layer left a real value somewhere the output
+keeps it, so:
 
 - the output is **not written**,
 - an export **stops** and the vault is not updated (there is nothing restorable
   behind a tree that failed this check),
 - the command **exits 1**.
 
-The report is a line number and a hash prefix, never the value:
+The report is a line number and a hash prefix, never the value (and for a file
+name, a placeholder instead of the name):
 
 ```
 [output gate] refusing to write
@@ -423,6 +429,13 @@ Detection is two independent reads: the environment markers an agent sets
 `AIDER_SESSION`) and the parent process chain (`/proc` on Linux). An agent can
 rename a variable; it cannot change who its parent is.
 
+The chain walk has three outcomes, and the third is the one that matters: an
+agent ancestor, a chain that reaches a login/init process (a human), or
+**unproven** — the process was re-parented to init, a `/proc` entry could not be
+read, the chain repeats, or this build has no `/proc` at all. An unproven origin
+is refused unless the process still holds a controlling terminal, which a
+human's shell has and a detached process does not.
+
 ```
 $ mask setup
 error: refusing to write the config: this shell belongs to an AI agent (VIBE_SESSION is set).
@@ -444,7 +457,7 @@ The second layer is the repository contract:
 | Layer | What it stops |
 |---|---|
 | `AGENTS.md` (read by Vibe, Claude Code, Codex and others) | An agent working in this checkout treating the vault, the config or the dictionary as task material. The contract states the boundary and says to stop and ask |
-| `scripts/agent-guard.sh` | The same rules as code, before the command runs: a `pre_tool` hook for Vibe and Claude Code, wired in `.vibe/hooks.toml` and `.claude/settings.json`. It matches `mask` as an executable in command position, so working in a checkout named `mask` is not mistaken for running the CLI, and it has a self-test (`sh scripts/agent-guard.sh --self-test`) that CI runs |
+| `scripts/agent-guard.sh` | The same rules as code, before the command runs: a `pre_tool` hook for Vibe and Claude Code, wired in `.vibe/hooks.toml` and `.claude/settings.json`. It matches `mask` as an executable in command position, so working in a checkout named `mask` is not mistaken for running the CLI; it judges what the shell will run, not the spelling typed (`mask 'dict' list` is the same command); and it refuses to be edited — its own script, the hook config and the deny lists cannot be write targets for the agent, because one allowed edit there rewrites the rules for every later call. It has a self-test (`sh scripts/agent-guard.sh --self-test`) that CI runs |
 | Layout | The real config and the vault live in `~/.config/mask`, outside any checkout, where agent harnesses refuse by default. `mask.toml` is gitignored here and should not exist in the tree |
 
 Two things to know rather than discover: the repository guards only load in a
@@ -720,7 +733,7 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `error: judge.endpoint "…" is not on this machine (…)` | the endpoint is not loopback and candidates carry real values | point it at `127.0.0.1` / `::1` / `localhost`, or record `allow_remote = true` deliberately |
 | the judge's candidate is masked and the line says `masked fail-closed` | the judge timed out, crashed or answered something unparseable — that is `ambiguous`, which masks | leave it: masking is the intended answer. A faster local model, or a longer `timeout_seconds`, only changes how often you are asked |
 | a passphrase prompt never appears, the run fails instead | the passphrase is typed on a terminal only | run it from your own terminal; no flag, environment variable or file form exists |
-| `[output gate] refusing to write` + a line number and a `sha256:` prefix | a value this run detected survived masking in the output | nothing was written. Register the term (`mask dict add`), run it again, and please report the miss — the prefix identifies the value without printing it |
+| `[output gate] refusing to write` + a line number and a `sha256:` prefix | a value this run detected survived masking in the output, or is part of a file name this run was about to create | nothing was written. Register the term (`mask dict add`), run it again, and please report the miss — the prefix identifies the value without printing it |
 | `error: notes_masked.md already exists (the original file is never modified)` | quick mask never overwrites its own output | `--force` to replace it, or `--stdout` to print |
 | `note: no such file … — masked it as text` | the argument names no existing file, so it was masked as text (exit 0) | fix the path; `--text` states that the argument really is text |
 | `mask check '…'` ran, but a file named `check` was expected | a first argument that names a subcommand is always the subcommand | name the file as a path: `mask ./check` |
@@ -729,6 +742,8 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `error: no vault at …` | the export records its mapping in a vault, and there is none | `mask setup --vault` (a human's terminal, a passphrase you can type) |
 | `error: … is not empty (refusing to merge into it …)` | a half-masked mixed tree looks complete and is not | export into a new directory, or pass `--force` when you mean to write into that one |
 | `error: refusing to write the config: this shell belongs to an AI agent (VIBE_SESSION is set).` | the agent guard, working as designed | run it from your own terminal, or pass `--allow-agent-host` deliberately |
+| `error: refusing to …: who owns this shell cannot be proven (…)` | no agent was named, but the ancestry was cut (a double fork, an unreadable `/proc`) and the process has no controlling terminal | run it from your own terminal; a container entrypoint or a detached job needs `--allow-agent-host` |
+| `error: cannot find a trusted stty …` / `error: cannot turn terminal echo off …` | the passphrase prompt will not read a secret that would be displayed | install `stty` at `/bin/stty` or `/usr/bin/stty` (mode not group- or world-writable), or run the command on a host that has it |
 | `error: could not be queried: crates.io unreachable` | `mask update` had no route to crates.io | retry, or `mask update --offline` for the `PATH` half only |
 | `mask --version` unchanged after installing, and cargo says `already installed` | cargo does not replace an existing binary, and a copy earlier on `PATH` wins over a newer one | `mask update` (it lists every copy), then `cargo install mask-gateway --force` — or remove the stale file it names |
 | `download failed …` / `cannot fetch … — refusing to install an unverified binary` | the release asset never arrived: no route, a proxy in between, or a tag with no such asset | retry over `https`; or skip the downloader — `cargo install mask-gateway`, or the `.deb` |

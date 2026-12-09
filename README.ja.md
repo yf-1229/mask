@@ -577,7 +577,7 @@ vault と辞書はそのまま動きます。移行作業はありません。
 | 判定 AI の endpoint が拒否された → `judge.endpoint "http://…" is not on this machine (<host>) …` | 候補は実値を運ぶので、マシンの外の endpoint は設定読み込みの時点で拒否される | loopback（`127.0.0.1`、`::1`、`localhost`）にする。それが本当に自分のマシンのアドレスなら `allow_remote = true` を人間が記録する |
 | 判定 AI が理由もなく遅い／答えない → `ambiguous` 扱いでマスクされ、`(masked fail-closed: n)` が増える | タイムアウト・異常終了・解釈できない答えは `ambiguous`。マスクする側に倒す | `timeout_seconds` を伸ばす。安全側なので放置しても構わない |
 | 端末が無いので何も聞かれない | 仕様です。パイプ・CI・リダイレクトでは確認をせず、候補をマスクする | 端末から実行する。意思を持って非対話にするなら `-y` を明示する |
-| `[output gate] refusing to write` と、行番号 + `sha256:<prefix>` | マスクをすり抜けた実値が出力に残った。書かずに exit 1（エクスポートは停止し、vault も更新しない） | その値を `mask dict add` で登録し、コマンドをやり直す。何も書かれていないので、消すものは無い |
+| `[output gate] refusing to write` と、行番号 + `sha256:<prefix>` | マスクをすり抜けた実値が出力に残った。または、これから作るファイル名に実値が入っている。書かずに exit 1（エクスポートは停止し、vault も更新しない） | その値を `mask dict add` で登録し、コマンドをやり直す。何も書かれていないので、消すものは無い |
 | `mask notes.md` → `<path> already exists (the original file is never modified)` | クイックマスクは自分の出力を上書きせず、元ファイルも触らない | `--force` で置換、または `--stdout` で表示 |
 | ``note: no such file `…` — masked it as text`` | 1 引数が実在せず、文字列として扱われた。パスの形をしているときだけ注記する | パスを直す。意図して文字列なら `mask --text '…'` |
 | `check` という名前のファイルを渡したのにサブコマンドが動く | サブコマンド名と同名の第 1 引数は常にサブコマンド | パスで指定する: `mask ./check` |

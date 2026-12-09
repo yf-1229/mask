@@ -88,9 +88,44 @@ OPERATOR_FILE = re.compile(
     r"(^|[/\s\"'=])\.env\b"
 )
 
+#: Characters a shell strips before the command runs. Removing them is what
+#: makes `mask 'dict' list`, `mask di"ct" list` and `--allow-agent-'host'` the
+#: commands they are: quoting is shell syntax, not a change of meaning, and
+#: matching the literal spelling let all three through.
+QUOTE_STRIP = str.maketrans("", "", "'\"\\")
+
+#: The guard's own wiring: the script that decides, the hook config that routes
+#: calls to it, and the two host-side deny lists. An agent that can rewrite these
+#: can switch the guard off, so they are the one thing the guard defends against
+#: being edited. Reading them and running the self-test stay allowed — reviewing
+#: the guard is how its rules get better.
+GUARD_WIRING = re.compile(
+    r"agent-guard\.(?:py|sh)|\.vibe/hooks\.toml|\.vibe/config\.toml|"
+    r"\.claude/settings\.json|mask-guard\.py|ai\.mistral\.vibe/hooks\.toml"
+)
+
+#: Shapes that write a file. Paired with [`GUARD_WIRING`]: a redirect onto the
+#: guard, or a write verb naming it, is the edit that would disable it.
+GUARD_WIRING_WRITE = re.compile(
+    r"(?:>>?\s*[^\s;|&]*(?:agent-guard|hooks\.toml|config\.toml|settings\.json|mask-guard))"
+    r"|(?:\b(?:sed\s+-i|perl\s+-i|tee|truncate|install|cp|mv|rm|chmod|chown|touch|"
+    r"patch|dd|ed|python3?\s+-c|git\s+(?:checkout|restore|apply|stash|reset))\b"
+    r"[^\n]*(?:agent-guard|hooks\.toml|config\.toml|settings\.json|mask-guard))",
+    re.IGNORECASE,
+)
+
 #: Where a shell starts a command: line start, or after a separator (and an
 #: opening quote, so `sh -c "mask restore"` is still read as a command).
 CMD_START = r"""(?:^|[\s;&|("'`$])"""
+
+#: Why a write to the guard's own wiring is refused, said the same way from the
+#: command rules and from the path rules.
+GUARD_WIRING_WHY = (
+    "this writes the guard's own wiring (scripts/agent-guard.py, .vibe/hooks.toml, "
+    ".vibe/config.toml, .claude/settings.json). A guard an agent can edit is not a "
+    "guard: the edit that weakens a rule and the edit that fixes one look the same "
+    "from here, so ask the operator to make it."
+)
 
 #: The `mask` executable, optionally addressed through a path (`~/.local/bin/mask`,
 #: `./target/release/mask`, `mask.exe`). A path prefix is allowed on purpose:
@@ -132,10 +167,10 @@ HARD_RULES: list[tuple[re.Pattern[str], str]] = [
         "Ask the operator to run it, or work with the masked text.",
     ),
     (
-        re.compile(CMD_START + MASK_EXE + MASK_ARGS + r"[^\S\n]+setup\b[^\n]*--vault\b",
-                   re.IGNORECASE),
-        "creating or opening the vault is an operator action: it sets the passphrase "
-        "that is the only way back to every value. Ask the operator to run it.",
+        mask_subcommand("setup"),
+        "creating the config, the dictionary or the vault is an operator action: it sets "
+        "the passphrase that is the only way back to every value, and it writes the "
+        "operator's own files. Ask the operator to run it.",
     ),
     (
         mask_subcommand("dict"),
@@ -158,6 +193,19 @@ HARD_RULES: list[tuple[re.Pattern[str], str]] = [
         "reading another process's environment, memory or command line is how an agent "
         "lifts the vault passphrase or the operator's terms out of a running command. "
         "Ask the human for what you need.",
+    ),
+    (
+        GUARD_WIRING_WRITE,
+        GUARD_WIRING_WHY,
+    ),
+    (
+        re.compile(
+            CMD_START + MASK_EXE + MASK_ARGS + r"[^\S\n]+(?:update|export|import|chat|status|serve)\b",
+            re.IGNORECASE,
+        ),
+        "`mask check` and `mask audit` are the only subcommands an agent needs: this one "
+        "either asks the network, moves operator data or belongs to the server era. Ask "
+        "the operator to run it.",
     ),
 ]
 
@@ -215,6 +263,12 @@ def inspect(text: str) -> str | None:
     if not text.strip():
         return None
 
+    # Judge what the shell would run, not what was typed: `mask 'dict' list`,
+    # `mask di"ct" list` and `--allow-agent-'host'` are the same commands as
+    # their unquoted spellings, and matching the literal text let all three
+    # through.
+    text = text.translate(QUOTE_STRIP)
+
     # The hard rules are exactly the ones that need neither a path nor a verb:
     # the vault, the dictionary and the switches that turn the guards off. They
     # run first and unconditionally, because a repository path elsewhere in the
@@ -270,6 +324,15 @@ def first_refusal(payload: dict) -> str | None:
     if not isinstance(tool_input, dict):
         return None
     tool = str(payload.get("tool_name", "")).lower()
+    # The guard's own wiring is refused as a *target* of a write tool, before any
+    # key selection: a writer's content is allowed to describe the vault, and
+    # this rule must not become content-driven (it protects the path).
+    if any(word in tool for word in WRITE_NAME_HINTS):
+        for key in PATH_KEYS:
+            if key in tool_input:
+                for text in _strings(tool_input[key]):
+                    if GUARD_WIRING.search(text):
+                        return GUARD_WIRING_WHY
     for key in inspected_keys(tool, tool_input):
         if key in tool_input:
             for text in _strings(tool_input[key]):

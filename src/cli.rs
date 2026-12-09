@@ -416,19 +416,33 @@ async fn run(mut cli: Cli) -> Result<i32> {
 ///
 /// The vault is the re-identification key: what it protects is not a network
 /// port any more but the one artefact that turns pseudonyms back into people.
-/// `--allow-agent-host` is still the deliberate way out, exactly as it was for
+/// The override flag is still the deliberate way out, exactly as it was for
 /// `mask serve` in 1.x.
-fn refuse_agent_host(_action_guard: &str, config: &Config, allow_agent_host: bool) -> Result<()> {
+///
+/// An unproven origin is refused too, but only when it also lost its controlling
+/// terminal: a detached process (a double fork, `setsid -f`) has no ancestry left
+/// to read, and refusing every process whose chain reaches init would refuse
+/// every human instead.
+fn refuse_agent_host(action_guard: &str, config: &Config, allow_agent_host: bool) -> Result<()> {
     let _ = config;
     if allow_agent_host {
         return Ok(());
     }
     match crate::guard::agent_origin() {
-        Some(origin) => bail!(
+        crate::guard::Origin::Agent(origin) => bail!(
             "{}",
-            crate::guard::agent_host_refusal_for(_action_guard, &origin)
+            crate::guard::agent_host_refusal_for(action_guard, &origin)
         ),
-        None => Ok(()),
+        crate::guard::Origin::Unproven(reason) => {
+            if crate::guard::has_controlling_terminal() {
+                return Ok(());
+            }
+            bail!(
+                "{}",
+                crate::guard::unproven_host_refusal_for(action_guard, &reason)
+            )
+        }
+        crate::guard::Origin::Proven => Ok(()),
     }
 }
 
@@ -755,6 +769,24 @@ fn read_stdin_text() -> Option<String> {
 /// been printed, and the command exits 1.
 fn gate_refused(output: &str, masked: &str, session: &Session, colorize: bool) -> bool {
     let hits = crate::gate::scan(output, masked, &session.pseudonyms.raw_values());
+    report_gate(&hits, colorize)
+}
+
+/// The gate over the name this run is about to create. `mask 山田太郎.md` writes
+/// `山田太郎_masked.md` — the name is written text too, and it used to be the
+/// one artefact the gate never read.
+fn name_gate_refused(target: &Path, session: &Session, colorize: bool) -> bool {
+    let Some(name) = target.file_name() else {
+        return false;
+    };
+    let hits = crate::gate::scan_names(
+        &[name.to_string_lossy().into_owned()],
+        &session.pseudonyms.raw_values(),
+    );
+    report_gate(&hits, colorize)
+}
+
+fn report_gate(hits: &[crate::gate::GateHit], colorize: bool) -> bool {
     if hits.is_empty() {
         return false;
     }
@@ -762,7 +794,7 @@ fn gate_refused(output: &str, masked: &str, session: &Session, colorize: bool) -
         "{}",
         paint("[output gate] refusing to write", RED, colorize)
     );
-    eprintln!("{}", crate::gate::render(&hits, colorize));
+    eprintln!("{}", crate::gate::render(hits, colorize));
     true
 }
 
@@ -832,7 +864,9 @@ fn cmd_check(
             for entity in &result.entities {
                 eprintln!(
                     "  {} {} ({}..{})",
-                    paint(&entity.text, YELLOW, colorize),
+                    // A document may be printed here, so it is escaped: this is
+                    // a terminal, and a CSI/OSC sequence would act on it.
+                    paint(&crate::terminal::escape(&entity.text), YELLOW, colorize),
                     type_ja(entity.kind),
                     entity.start,
                     entity.end
@@ -1317,7 +1351,9 @@ fn cmd_quick_mask(
                 suspicious += hints.len();
                 let label = path.display().to_string();
                 let target = masked_path(path);
-                if gate_refused(&target.display().to_string(), &masked, &session, colorize) {
+                if name_gate_refused(&target, &session, colorize)
+                    || gate_refused(&target.display().to_string(), &masked, &session, colorize)
+                {
                     refused = true;
                     continue;
                 }
@@ -2099,7 +2135,7 @@ fn prompt_passphrase(label: &str) -> Result<String> {
     let mut reader = std::io::BufReader::new(tty);
     write!(out, "{label}: ")?;
     out.flush()?;
-    let guard = EchoGuard::disable(out.try_clone()?);
+    let guard = EchoGuard::disable(out.try_clone()?)?;
     let mut line = String::new();
     let read = reader.read_line(&mut line);
     drop(guard);
@@ -2137,6 +2173,16 @@ fn prompt_passphrase(label: &str) -> Result<String> {
 /// Turn terminal echo off while a passphrase is typed, and back on however
 /// this scope ends (including a read error).
 ///
+/// The helper is addressed by absolute path (`/bin/stty` or `/usr/bin/stty`)
+/// and only when it is a regular file no group or other account can write.
+/// Resolving `stty` through `PATH` — the obvious spelling — meant a directory
+/// the operator's environment puts first (a checkout's `.venv/bin`, a project
+/// `bin/`, a shim) could hold a program named `stty` that runs as the operator,
+/// inherits the open terminal and reads the passphrase that is typed next.
+///
+/// Failing to turn echo off is a refusal, not a fallback: reading a passphrase
+/// that is about to be displayed is worse than not asking for it.
+///
 /// Unix only, like the terminal it configures: the platform without `/dev/tty`
 /// reads with echo on and needs no guard.
 #[cfg(unix)]
@@ -2145,23 +2191,55 @@ struct EchoGuard {
     disabled: bool,
 }
 
+/// Absolute candidates for the terminal helper, in order. Never `PATH`.
+#[cfg(unix)]
+const STTY_CANDIDATES: &[&str] = &["/bin/stty", "/usr/bin/stty"];
+
+/// The first trusted `stty`, or `None` when there is none to trust.
+#[cfg(unix)]
+fn trusted_stty() -> Option<&'static std::path::Path> {
+    use std::os::unix::fs::PermissionsExt;
+
+    STTY_CANDIDATES.iter().find_map(|candidate| {
+        let path = std::path::Path::new(candidate);
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        // Group- or world-writable means someone other than an administrator
+        // can replace it, and this helper holds the terminal while a secret is
+        // typed.
+        (metadata.permissions().mode() & 0o022 == 0).then_some(path)
+    })
+}
+
 #[cfg(unix)]
 impl EchoGuard {
-    fn disable(tty: std::fs::File) -> Self {
-        let disabled = std::process::Command::new("stty")
+    fn disable(tty: std::fs::File) -> Result<Self> {
+        let path = trusted_stty().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot find a trusted `stty` (/bin/stty or /usr/bin/stty, not group- or \
+                 world-writable) to turn terminal echo off, and typing a passphrase that \
+                 would be displayed is worse than not asking for it"
+            )
+        })?;
+        let clone = tty.try_clone().context("cannot use the terminal")?;
+        let disabled = std::process::Command::new(path)
             .arg("-echo")
-            .stdin(std::process::Stdio::from(tty.try_clone().unwrap_or_else(
-                |_| {
-                    std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open("/dev/tty")
-                        .expect("/dev/tty is open")
-                },
-            )))
+            .stdin(std::process::Stdio::from(clone))
             .status()
             .is_ok_and(|status| status.success());
-        EchoGuard { tty, disabled }
+        if !disabled {
+            bail!(
+                "cannot turn terminal echo off ({} -echo failed), so the passphrase would be \
+                 displayed: refusing to ask for it",
+                path.display()
+            );
+        }
+        Ok(EchoGuard {
+            tty,
+            disabled: true,
+        })
     }
 }
 
@@ -2171,8 +2249,11 @@ impl Drop for EchoGuard {
         if !self.disabled {
             return;
         }
+        let Some(path) = trusted_stty() else {
+            return;
+        };
         if let Ok(clone) = self.tty.try_clone() {
-            let _ = std::process::Command::new("stty")
+            let _ = std::process::Command::new(path)
                 .arg("echo")
                 .stdin(std::process::Stdio::from(clone))
                 .status();
@@ -2872,6 +2953,25 @@ fn toml_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The echo helper used to be `Command::new("stty")`, so a directory earlier
+    /// on `PATH` could hold a program of that name and read the passphrase that
+    /// is typed next. It is addressed by absolute path now, and only when no
+    /// unprivileged account can replace it.
+    #[cfg(unix)]
+    #[test]
+    fn the_echo_helper_is_never_resolved_through_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for candidate in STTY_CANDIDATES {
+            assert!(candidate.starts_with('/'), "{candidate}");
+        }
+        if let Some(path) = trusted_stty() {
+            assert!(path.is_absolute(), "{}", path.display());
+            let mode = std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode & 0o022, 0, "{} is writable by others", path.display());
+        }
+    }
 
     fn args(raw: &[&str]) -> Vec<String> {
         raw.iter().map(|value| value.to_string()).collect()
