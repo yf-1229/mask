@@ -1,7 +1,9 @@
 # mask-guard hooks — the last net under the vault workflow.
 #
-# The policy lives in `policy.toml` (this directory, overridable at
-# `$PLUGIN_DATA/policy.toml`). `on_violation` is "halt" (default) or "deny";
+# The policy lives in `policy.toml`. The enforcement keys are read from this
+# directory's copy only (a data-directory overlay could quiet the guard); the
+# bookkeeping keys may be overridden at `$PLUGIN_DATA/policy.toml`.
+# `on_violation` is "halt" (default) or "deny";
 # the script is the same either way, the mode only changes the decision it
 # sends back.
 #

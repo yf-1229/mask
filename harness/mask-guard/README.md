@@ -27,8 +27,14 @@ guard fail closed (the hooks are `strict = true`).
 
 ## Policy
 
-`policy.toml` in this directory is the default; copy it to
-`$PLUGIN_DATA/policy.toml` to override without touching the plugin copy.
+`policy.toml` in this directory is the default. The *enforcement* keys
+(`on_violation`, `mask_binary`, `allow_env_binary`, `scan_prompt`,
+`scan_transcript_on_resume`) are read from this file only — this directory is a
+read-only copy inside a session, while `$PLUGIN_DATA` is a directory the governed
+agent works in, so an overlay from there could silence the tripwire or point the
+scanner at a program that answers "clean". The *bookkeeping* keys (`metrics`,
+`transcript_scan_bytes`, `marker_ttl_seconds`) may be overridden by copying this
+file to `$PLUGIN_DATA/policy.toml`.
 
 ```toml
 on_violation = "halt"   # "halt" (default) | "deny"

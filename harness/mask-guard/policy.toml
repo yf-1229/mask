@@ -1,7 +1,14 @@
 # mask-guard policy.
 #
-# Copy this file to `$PLUGIN_DATA/policy.toml` to change it without touching
-# the plugin (the plugin directory is a read-only copy inside a session).
+# The *enforcement* keys (on_violation, mask_binary, allow_env_binary,
+# scan_prompt, scan_transcript_on_resume) are read from this file only: the
+# plugin directory is a read-only copy inside a session, while
+# `$PLUGIN_DATA/policy.toml` lives in a directory the agent works in, and an
+# overlay from there could silence the tripwire, stop the prompt being scanned,
+# or point the scanner at a program that answers "clean".
+#
+# The *bookkeeping* keys (metrics, transcript_scan_bytes, marker_ttl_seconds)
+# may be overridden from `$PLUGIN_DATA/policy.toml`.
 
 # What a violation does. Both modes refuse the item; they differ in what the
 # agent is told and whether the work continues.
@@ -15,8 +22,15 @@
 on_violation = "halt"
 
 # The binary the guard calls for `mask check --json`. A path is fine; the guard
-# never passes it a passphrase or any other secret.
+# never passes it a passphrase or any other secret. A binary that is not there is
+# a refusal, not a reason to skip the scan.
 mask_binary = "mask"
+
+# Honour `MASK_GUARD_MASK_BIN` over `mask_binary`. That variable belongs to the
+# harness's environment, which the agent cannot set; it is how the project's own
+# tests point the guard at a freshly built binary. Set this to false to take the
+# variable out of the decision entirely.
+allow_env_binary = true
 
 # Scan the user's message (`pre_agent`).
 scan_prompt = true
