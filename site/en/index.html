@@ -649,7 +649,7 @@
             <span class="what"><b>mask (dedicated user / VM)</b>
               upstream API key, mapping table and dictionary live here only</span>
           </div>
-          <div class="arrow"><span>↓ HTTPS — only pseudonyms leave</span></div>
+          <div class="arrow"><span>↓ to upstream.base_url (TLS when https) — only pseudonyms leave</span></div>
           <div class="row">
             <span class="who">Upstream</span>
             <span class="what">LLM API — receives <span class="tok">⟦人名1⟧</span> and nothing else</span>
@@ -940,6 +940,7 @@ X-Mask-Leak-Gate: block</code></pre>
           <li><b>Name detection is lexicon-based.</b><span>Not a statistical model. Register an unfamiliar name with <code>mask dict add 山田太郎</code>; a running gateway picks up additions without a restart (only removals wait for one).</span></li>
           <li><b>A malicious process running as the same user is not stopped by the defaults.</b><span>It shares the gateway's uid and can try to read its memory. Running the gateway under a dedicated user or in a VM is the rung that closes this (rung 3 of the design).</span></li>
           <li><b>Services whose base URL cannot be changed are out of scope.</b><span>ChatGPT web and anything else you cannot put in the middle.</span></li>
+          <li><b>mask does not terminate TLS itself.</b><span>The client-to-gateway hop is plain HTTP over loopback. TLS applies to the upstream only, and only when <code>upstream.base_url</code> is <code>https://</code> (rustls, system roots). If you set <code>gateway.host</code> to bind on a LAN, that hop is plain too — <code>gateway.token</code> is authentication, not encryption.</span></li>
           <li><b>Paths added to the allowlist pass through unmasked.</b><span>The leak gate still applies. Be careful adding schemas that can carry PII (embeddings, …).</span></li>
         </ul>
 

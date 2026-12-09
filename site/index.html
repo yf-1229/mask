@@ -646,7 +646,7 @@
             <span class="what"><b>mask（専用ユーザー / VM）</b>
               上流の API キー・対応表・辞書をここだけに置く</span>
           </div>
-          <div class="arrow"><span>↓ HTTPS — 上流へ出るのは疑似名だけ</span></div>
+          <div class="arrow"><span>↓ 上流の base_url へ（https なら TLS） — 出るのは疑似名だけ</span></div>
           <div class="row">
             <span class="who">上流</span>
             <span class="what">LLM API — 受け取るのは <span class="tok">⟦人名1⟧</span> だけ</span>
@@ -936,6 +936,7 @@ X-Mask-Leak-Gate: block</code></pre>
           <li><b>人名検出は辞書ベースです。</b><span>統計モデルではありません。珍しい名前は <code>mask dict add 山田太郎</code> で登録してください。稼働中のゲートウェイは再起動なしで追加分を反映します（削除の反映だけは再起動まで待ちます）。</span></li>
           <li><b>同じユーザーの悪意あるプロセスまでは、既定の設定で止まりません。</b><span>クライアントと同じユーザーで動くプロセスは、ゲートウェイのメモリを覗こうとします。専用ユーザー / VM にゲートウェイを置くのが、そのための段です（設計の 3 段目）。</span></li>
           <li><b>base URL を変えられないサービスは対象外です。</b><span>ChatGPT の web 版など、間に立てないものは通りません。</span></li>
+          <li><b>mask 自身は TLS を終端しません。</b><span>クライアントとゲートウェイの間は、ループバックの平文 HTTP です。TLS がかかるのは上流との通信だけで、<code>upstream.base_url</code> が <code>https://</code> のときに rustls が使われます。<code>gateway.host</code> を LAN に開く場合、その区間も平文です（<code>gateway.token</code> は認証であって暗号化ではありません）。</span></li>
           <li><b>許可リストに足した経路は、マスクされずに通過します。</b><span>リークゲートは効いたままです。PII を運びうるスキーマ（embeddings など）を足すときは注意してください。</span></li>
         </ul>
 
