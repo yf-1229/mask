@@ -1,13 +1,13 @@
 //! Environment-override tests, isolated in their own test binary.
 //!
-//! `GatewayConfig::load` layers environment variables on top of the file, so an
-//! operator can point a container at a different upstream without mounting a
-//! config. Environment variables are process-global, hence the separate file:
-//! nothing else in the suite can observe these mutations.
+//! `Config::load` layers `MASK_*` variables on top of the file, so an operator
+//! can point a container at another dictionary without mounting a config.
+//! Environment variables are process-global, hence the separate file: nothing
+//! else in the suite can observe these mutations.
 
 use std::sync::{Mutex, MutexGuard};
 
-use mask::gateway::config::{GatewayConfig, LeakGate};
+use mask::config::{Config, DEFAULT_CONFIG_NAME};
 
 /// Environment variables are process-global: serialise the whole file.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -16,51 +16,63 @@ fn env_lock() -> MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+fn temp_path(name: &str) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!("mask-env-{}-{name}", std::process::id()));
+    path
+}
+
+/// An empty config, so a `load(None)` in this test binary never reads the
+/// machine's own file (a 1.x one is refused by name, which is not what these
+/// tests are about). Returns the path it set.
+fn isolate(name: &str) -> std::path::PathBuf {
+    let path = temp_path(name);
+    std::fs::write(&path, "").expect("write");
+    std::env::set_var("MASK_CONFIG", &path);
+    path
+}
+
 #[test]
 fn environment_overrides_the_file() {
     let _guard = env_lock();
-    let mut path = std::env::temp_dir();
-    path.push(format!("mask-env-{}.toml", std::process::id()));
+    let path = temp_path("override.toml");
     std::fs::write(
         &path,
-        "[server]\nport = 1111\n[upstream]\nbase_url = \"http://file.test/v1\"\n",
+        "[mask]\nuse_ner = false\n[session]\ncapacity = 1111\n",
     )
     .expect("write");
 
-    std::env::set_var("MASK_SERVER_PORT", "2222");
-    std::env::set_var("MASK_SERVER_HOST", "0.0.0.0");
-    std::env::set_var("MASK_UPSTREAM_BASE_URL", "http://env.test/v1");
-    std::env::set_var("MASK_UPSTREAM_API_KEY", "sk-env");
-    std::env::set_var("MASK_GATEWAY_TOKEN", "env-token");
-    std::env::set_var("MASK_LEAK_GATE", "warn");
-    std::env::set_var("MASK_HANDOFF_TTL_SECONDS", "120");
-    std::env::set_var("MASK_HANDOFF_MAX_ATTEMPTS", "7");
-    std::env::set_var("MASK_ADMIN_ALLOW_REMOTE", "true");
-    std::env::set_var("MASK_STATUS_PUBLIC", "1");
+    std::env::set_var("MASK_USE_NER", "1");
+    std::env::set_var("MASK_SESSION_CAPACITY", "2222");
+    std::env::set_var("MASK_DICTIONARY", "/tmp/env-dict.tsv");
+    std::env::set_var("MASK_JUDGE_ENDPOINT", "http://127.0.0.1:11434/v1");
+    std::env::set_var("MASK_JUDGE_MODEL", "qwen2.5:7b");
+    std::env::set_var("MASK_JUDGE_TIMEOUT_SECONDS", "4.5");
+    std::env::set_var("MASK_JUDGE_CONTEXT_CHARS", "16");
 
-    let config = GatewayConfig::load(Some(&path)).expect("load");
-    assert_eq!(config.port, 2222);
-    assert_eq!(config.host, "0.0.0.0");
-    assert_eq!(config.upstream_base_url, "http://env.test/v1");
-    assert_eq!(config.upstream_api_key, "sk-env");
-    assert_eq!(config.gateway_token, "env-token");
-    assert_eq!(config.leak_gate, LeakGate::Warn);
-    assert_eq!(config.handoff_ttl_seconds, 120);
-    assert_eq!(config.handoff_max_attempts, 7);
-    assert!(config.admin_allow_remote);
-    assert!(config.status_public);
+    let config = Config::load(Some(&path)).expect("load");
+    assert!(config.use_ner);
+    assert_eq!(config.session_capacity, 2222);
+    assert_eq!(
+        config.dictionary_path.as_deref(),
+        Some(std::path::Path::new("/tmp/env-dict.tsv"))
+    );
+    assert_eq!(
+        config.judge.endpoint.as_deref(),
+        Some("http://127.0.0.1:11434/v1")
+    );
+    assert_eq!(config.judge.model.as_deref(), Some("qwen2.5:7b"));
+    assert_eq!(config.judge.timeout_seconds, 4.5);
+    assert_eq!(config.judge.context_chars, 16);
 
     for key in [
-        "MASK_SERVER_PORT",
-        "MASK_SERVER_HOST",
-        "MASK_UPSTREAM_BASE_URL",
-        "MASK_UPSTREAM_API_KEY",
-        "MASK_GATEWAY_TOKEN",
-        "MASK_LEAK_GATE",
-        "MASK_HANDOFF_TTL_SECONDS",
-        "MASK_HANDOFF_MAX_ATTEMPTS",
-        "MASK_ADMIN_ALLOW_REMOTE",
-        "MASK_STATUS_PUBLIC",
+        "MASK_USE_NER",
+        "MASK_SESSION_CAPACITY",
+        "MASK_DICTIONARY",
+        "MASK_JUDGE_ENDPOINT",
+        "MASK_JUDGE_MODEL",
+        "MASK_JUDGE_TIMEOUT_SECONDS",
+        "MASK_JUDGE_CONTEXT_CHARS",
     ] {
         std::env::remove_var(key);
     }
@@ -70,49 +82,67 @@ fn environment_overrides_the_file() {
 #[test]
 fn nonsense_environment_values_are_ignored() {
     let _guard = env_lock();
-    std::env::set_var("MASK_SERVER_PORT", "not-a-port");
-    std::env::set_var("MASK_HANDOFF_TTL_SECONDS", "0");
-    std::env::set_var("MASK_HANDOFF_MAX_ATTEMPTS", "0");
-    std::env::set_var("MASK_LEAK_GATE", "nonsense");
-    std::env::set_var("MASK_HANDOFF_KDF_MEMLIMIT", "1");
+    let isolated = isolate("nonsense.toml");
+    std::env::set_var("MASK_SESSION_CAPACITY", "0");
+    std::env::set_var("MASK_JUDGE_TIMEOUT_SECONDS", "0");
+    std::env::set_var("MASK_DICTIONARY", "   ");
 
-    let config = GatewayConfig::load(None).expect("load");
-    assert_eq!(config.port, GatewayConfig::default().port);
+    let config = Config::load(None).expect("load");
+    assert_eq!(config.session_capacity, Config::default().session_capacity);
     assert_eq!(
-        config.handoff_ttl_seconds,
-        GatewayConfig::default().handoff_ttl_seconds
+        config.judge.timeout_seconds,
+        Config::default().judge.timeout_seconds
     );
-    assert_eq!(
-        config.handoff_max_attempts,
-        GatewayConfig::default().handoff_max_attempts
-    );
-    assert_eq!(config.leak_gate, LeakGate::Block);
-    assert_eq!(
-        config.handoff_kdf_memlimit,
-        GatewayConfig::default().handoff_kdf_memlimit
-    );
+    assert!(config.dictionary_path.is_none());
 
     for key in [
-        "MASK_SERVER_PORT",
-        "MASK_HANDOFF_TTL_SECONDS",
-        "MASK_HANDOFF_MAX_ATTEMPTS",
-        "MASK_LEAK_GATE",
-        "MASK_HANDOFF_KDF_MEMLIMIT",
+        "MASK_SESSION_CAPACITY",
+        "MASK_JUDGE_TIMEOUT_SECONDS",
+        "MASK_DICTIONARY",
+        "MASK_CONFIG",
     ] {
         std::env::remove_var(key);
     }
+    let _ = std::fs::remove_file(&isolated);
+}
+
+/// The 1.x variables are gone with the gateway: set them and the config must not
+/// move, because nothing reads them any more.
+#[test]
+fn gateway_environment_variables_have_no_effect() {
+    let _guard = env_lock();
+    let isolated = isolate("stale.toml");
+    std::env::set_var("MASK_LEAK_GATE", "warn");
+    std::env::set_var("MASK_UPSTREAM_API_KEY", "sk-env");
+    std::env::set_var("MASK_GATEWAY_TOKEN", "env-token");
+    std::env::set_var("MASK_AGENT_HOST_GUARD", "0");
+
+    let config = Config::from_env();
+    assert_eq!(config.session_capacity, Config::default().session_capacity);
+    assert!(config.use_ner);
+    assert!(!config.judge.is_configured());
+
+    for key in [
+        "MASK_LEAK_GATE",
+        "MASK_UPSTREAM_API_KEY",
+        "MASK_GATEWAY_TOKEN",
+        "MASK_AGENT_HOST_GUARD",
+        "MASK_CONFIG",
+    ] {
+        std::env::remove_var(key);
+    }
+    let _ = std::fs::remove_file(&isolated);
 }
 
 #[test]
 fn mask_config_env_selects_the_file() {
     let _guard = env_lock();
-    let mut path = std::env::temp_dir();
-    path.push(format!("mask-env-file-{}.toml", std::process::id()));
-    std::fs::write(&path, "[server]\nport = 3333\n").expect("write");
+    let path = temp_path("file.toml");
+    std::fs::write(&path, "[session]\ncapacity = 33\n").expect("write");
     std::env::set_var("MASK_CONFIG", &path);
 
-    let config = GatewayConfig::load(None).expect("load");
-    assert_eq!(config.port, 3333);
+    let config = Config::load(None).expect("load");
+    assert_eq!(config.session_capacity, 33);
 
     std::env::remove_var("MASK_CONFIG");
     let _ = std::fs::remove_file(&path);
@@ -121,36 +151,31 @@ fn mask_config_env_selects_the_file() {
 #[test]
 fn the_operator_config_directory_outranks_the_working_directory() {
     // The real file belongs in the operator's config directory, outside any
-    // checkout an agent writes to. This pins that precedence.
+    // checkout an agent writes to. This pins that precedence without ever
+    // writing a config into the checkout.
     let _guard = env_lock();
     let mut dir = std::env::temp_dir();
     dir.push(format!("mask-xdg-{}", std::process::id()));
     let mask_dir = dir.join("mask");
     std::fs::create_dir_all(&mask_dir).expect("mkdir");
-    std::fs::write(mask_dir.join("mask.toml"), "[server]\nport = 4444\n").expect("write");
+    std::fs::write(
+        mask_dir.join(DEFAULT_CONFIG_NAME),
+        "[session]\ncapacity = 44\n",
+    )
+    .expect("write");
+    std::env::remove_var("MASK_CONFIG");
     std::env::set_var("XDG_CONFIG_HOME", &dir);
 
     assert_eq!(
-        mask::gateway::config::user_config_path(),
-        Some(mask_dir.join("mask.toml"))
+        mask::config::user_config_path(),
+        Some(mask_dir.join(DEFAULT_CONFIG_NAME))
     );
-    let config = GatewayConfig::load(None).expect("load");
-    assert_eq!(config.port, 4444);
+    let config = Config::load(None).expect("load");
+    assert_eq!(
+        config.session_capacity, 44,
+        "the user config is the one that is read"
+    );
 
     std::env::remove_var("XDG_CONFIG_HOME");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_guard_configuration_can_be_set_from_the_environment() {
-    let _guard = env_lock();
-    std::env::set_var("MASK_ADMIN_REQUIRE_HUMAN", "false");
-    std::env::set_var("MASK_AGENT_HOST_GUARD", "0");
-
-    let config = GatewayConfig::load(None).expect("load");
-    assert!(!config.admin_require_human);
-    assert!(!config.agent_host_guard);
-
-    std::env::remove_var("MASK_ADMIN_REQUIRE_HUMAN");
-    std::env::remove_var("MASK_AGENT_HOST_GUARD");
 }

@@ -2,6 +2,104 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
+## 2.0.0 — 2026-12-09
+
+`mask` is no longer a gateway. It is a CLI that turns sensitive data into data
+you can use, keeps the way back in a vault, and gets out of the way. The purpose
+— real values never reach the model — is unchanged; the relay was the means, and
+the means is gone.
+
+### Breaking — the relay is removed
+
+- **`mask serve` is gone**, with both proxy entrances (OpenAI and Anthropic
+  compatible). There is no server to start, no port to bind, no upstream key to
+  hold. Naming a removed subcommand answers "removed in 2.0" instead of masking
+  the word
+- **`mask chat`, `mask status` and `mask session` are gone.** There is no
+  upstream to talk to and no running process to inspect; `mask check --explain`
+  shows what a run would mask, and the stderr report is the only indicator
+  surface
+- **`/admin/export`, `/admin/import`, the operator token, the handoff envelope,
+  the passthrough allowlist, the image `pass` mode and the leak gate** are all
+  removed with the gateway. The envelope cryptography survives as
+  `mask::sealed` (`box_seal` / `box_open`) and the vault is built on it
+- **`mask setup` is smaller**: it writes the config and the dictionary, and
+  `--vault` creates the vault. `--print-env`, the upstream key prompt, the client
+  token and `--upstream` are gone — there is nothing to point a harness at
+- **Configuration**: `[server]`, `[upstream]` and `[gateway]` are refused by name
+  when a 1.x file is loaded, so an old posture cannot look like a current one.
+  `session.scope = "request"` is refused too: one CLI process is one command, and
+  there is no request boundary to reset a table at. `gateway.ocr_models` becomes
+  `[mask] ocr_models`
+- **Environment variables removed**: `MASK_SERVER_*`, `MASK_UPSTREAM_*`,
+  `MASK_GATEWAY_*`, `MASK_LEAK_GATE`, `MASK_HANDOFF_*`, `MASK_ADMIN_*`,
+  `MASK_AGENT_HOST_GUARD`, `MASK_ALLOW_AGENT_HOST`, `MASK_STATUS_PUBLIC`.
+  `--allow-agent-host` remains the (flag-only) way past the agent guard
+- **A configured dictionary that cannot be read is an error**, not an empty
+  dictionary: running without the operator's terms would silently mask less
+
+### The output gate replaces the leak gate
+
+The outbound gate answered "does this request still carry a real value?".
+Nothing leaves over HTTP any more, so the same control moved to the other end:
+
+- every byte mask writes — a quick-masked file, `mask check` / `mask audit`
+  stdout, each file of an export — is re-read NFKC-normalized and whole-word
+  against every value the session bound. A hit means masking left a real value
+  somewhere: the output is not written, the export stops, and the command exits 1
+- the report is a line number and a sha256 prefix. Never the value
+- there is no `warn` mode and no flag to add one
+
+### New — a local correctness judge
+
+- **`[judge]` asks a local AI about the candidates no rule could settle**: a
+  lexicon surname in a name position, a run of kanji before an honorific, a
+  key-shaped string. Rules and dictionary hits bypass it — they are settled
+- two ways to ask: an **OpenAI-compatible endpoint** on this machine (`endpoint`,
+  `model`) or **any local CLI** (`command`: candidate on stdin, one verdict on
+  stdout). The endpoint is refused at config-load time unless it is loopback,
+  because candidates carry real values; `allow_remote = true` is the recorded
+  human exception
+- verdicts are `confirm` / `reject` / `ambiguous`. A timeout, a crash or an
+  unparseable answer is `ambiguous`, which masks — a silent "reject" is the one
+  outcome that must never happen by accident
+- **interactive confirmation** for the ambiguous ones, on the terminal only:
+  `[y] mask`, `[n] skip`, `[a] always mask this value for the rest of the run`,
+  `[d] register the term` (the same validation as `mask dict add`). Without a
+  terminal — a pipe, CI, `--yes` / `--no-interactive` — nothing is asked and the
+  candidate is masked
+- with no judge configured, everything ambiguous is masked and reported: that is
+  a supported way to run, and the conservative layer is the reason it stays safe
+- `mask setup --check` probes the judge once with a synthetic candidate
+
+### New — a source layer for the conservative spans
+
+- `Source::Suspect` marks the spans the conservative layer proposes, so the judge
+  can tell "a rule found this" from "nothing found this, so we guessed". Ordering
+  of span ties is unchanged for the deterministic layers: rule > dictionary >
+  lexicon > suspect
+
+### Unchanged on purpose
+
+- vault format, dictionary format and the canary corpus: an existing environment
+  keeps working with no migration
+- the one-way quick mask (its table dies with the process), the atomic
+  owner-only writes, and the vault's sealed table, attempt lockout and short
+  unlock window
+
+### Verification
+
+- `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` are green,
+  with and without `--features ocr`
+- the gateway-era suites (`tests/gateway.rs`, `tests/agent_entry.rs`,
+  `tests/indicators.rs`, `tests/sharing.rs`, the admin half of
+  `tests/session.rs`) are replaced by: the output-gate tests in `tests/cli.rs`
+  and `tests/export.rs`, the export-path image tests in `tests/image_gate.rs`,
+  the vault/setup half of `tests/guard.rs`, and unit tests for the judge, the
+  confirmation prompt and `src/sealed.rs`
+- the canary corpus, the dictionary-priority tests, the vault round trip and the
+  export exclusions still pass unchanged
+
 ## 1.1.1 — 2026-12-09
 
 1.1.0 was published before the first security audit finished, and a crates.io

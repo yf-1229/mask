@@ -9,7 +9,7 @@ rejected even when they are convenient.
 ```sh
 git clone https://github.com/yf-1229/mask.git && cd mask
 cargo build            # debug binary at target/debug/mask
-cargo test             # 159 tests
+cargo test             # 245 tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 
@@ -18,25 +18,26 @@ cargo build --release && sh scripts/install-test.sh
 ```
 
 The [Rust toolchain](https://rustup.rs) (1.88+) is all you need: no C compiler
-step, no OpenSSL, no model download. The suite is a real loopback mock upstream,
-so it needs no network and no credentials.
+step, no OpenSSL, no model download. The suite starts its own loopback fakes
+(a judge endpoint, mock origins) and needs no network and no credentials.
 
 ## What a good change looks like
 
 - **Tests first.** Every behaviour change needs a test. Security-relevant
-  behaviour needs a test that fails loudly if the guarantee breaks — see
-  `tests/gateway.rs` (canary corpus in `tests/common/mod.rs`) for the pattern
-- **No new low roads.** If you add an entrance, a protocol or a forwarded path,
-  it must pass through the same masking layer, leak gate and indicators. A
-  feature that bypasses them will not be merged
-- **Fail closed.** When in doubt, refuse the request. `warn` modes exist only
-  where they are explicitly configured
-- **Numbers, not values.** Indicators, logs and error messages must never contain
+  behaviour needs a test that fails loudly if the guarantee breaks — see the
+  output-gate cases in `tests/cli.rs` and `tests/export.rs`, or the canary corpus
+  (`tests/corpus/canary.txt`, checked by `tests/corpus.rs`) for the pattern
+- **No new low roads.** Every path that writes masked output must pass through
+  the same detection layers and the output gate. A feature that bypasses them
+  will not be merged
+- **Fail closed.** When in doubt, refuse, mask or exit non-zero. There is no
+  `warn` mode to opt into
+- **Numbers, not values.** Reports, logs and error messages must never contain
   real values, tokens or entity paths
 - **No new runtime dependencies** without a clear reason. The dependency list is
-  deliberately short (axum, tokio, reqwest+rustls, argon2, xsalsa20poly1305,
-  regex, serde, clap): every one of them has to be auditable, and the binary has
-  to stay self-contained on all three platforms
+  deliberately short (tokio, reqwest+rustls, argon2, xsalsa20poly1305, regex,
+  serde, clap, tract-onnx behind `ocr`): every one of them has to be auditable,
+  and the binary has to stay self-contained on all three platforms
 
 ## Style
 
@@ -74,8 +75,8 @@ scripts/install-test.sh                             # both doors, against a loca
   `Architecture` from the ELF header and the `libc6` floor from the versioned
   symbols the binary imports, so the metadata cannot drift from the payload. The
   package ships the binary, the man page and the documents: **no service, no
-  `/etc` configuration** — starting the gateway is a human's act, and the config
-  holds the upstream key. Two builds of one commit are byte-identical
+  `/etc` configuration** — mask is a command, not a daemon, and the config names
+  the dictionary and the judge. Two builds of one commit are byte-identical
   (`SOURCE_DATE_EPOCH` defaults to the commit time), which the test asserts
 - `scripts/install.sh` is what `https://mask.branchead.com/install.sh` serves.
   The site copy is staged from this file at deploy time (`.github/workflows/deploy-site.yml`),

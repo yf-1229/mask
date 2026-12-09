@@ -226,9 +226,13 @@ fn dictionary_load_tsv_and_missing_file() {
     assert!(!masked.contains("鈴木一郎"));
     assert!(!masked.contains("○○銀行"));
 
-    let missing = UserDictionary::load("/nonexistent/dict.tsv").unwrap();
-    assert!(missing.is_empty());
-    assert!(missing.scan("山田太郎です").is_empty());
+    // A dictionary the config names but that is gone is an error: running with
+    // no terms would mask less than the operator set up, silently.
+    let missing = UserDictionary::load("/nonexistent/dict.tsv");
+    assert!(
+        missing.is_err(),
+        "a missing dictionary must not read as empty"
+    );
 }
 
 #[test]

@@ -1,20 +1,27 @@
-//! Top-level pipeline facade: detect -> mask -> (LLM) -> restore -> audit.
+//! Top-level pipeline facade: detect -> judge -> mask (and, from a vault,
+//! restore -> audit).
 
 use crate::detect::suspect::{self, Suspicion};
 use crate::detect::{detect, dictionary::UserDictionary, ner::NativeNer};
+use crate::judge::{Adjudicator, JudgeStats};
 use crate::replace::{mask_text, PseudonymMap, SessionFull, DEFAULT_SESSION_CAPACITY};
 use crate::restore::{audit_output, restore, RestoreResult};
 use crate::types::DetectionResult;
 
 /// One pseudonymization session: shared mapping table + detector config.
 ///
-/// Everything here is process-local. Nothing in a Session is ever sent to an
-/// LLM backend; the LLM only ever sees text the harness built.
-#[derive(Clone, Debug)]
+/// Everything here is process-local. A CLI run *is* the session, so the table
+/// lives exactly as long as the command: nothing can leave it, and nothing can
+/// restore a quick mask after the process exits. The vault is the entrance that
+/// keeps the way back.
+#[derive(Debug)]
 pub struct Session {
     pub pseudonyms: PseudonymMap,
     pub dictionary: UserDictionary,
     ner: Option<NativeNer>,
+    /// The local judge and the human, in that order, for spans the detectors
+    /// could not vouch for. Absent judges mean "mask and report".
+    adjudicator: Adjudicator,
 }
 
 impl Session {
@@ -32,29 +39,40 @@ impl Session {
             } else {
                 None
             },
+            adjudicator: Adjudicator::conservative(),
         }
+    }
+
+    /// Install the judge and the confirmer this run should use.
+    pub fn with_adjudicator(mut self, adjudicator: Adjudicator) -> Self {
+        self.adjudicator = adjudicator;
+        self
+    }
+
+    /// What judging did so far: counts only, for the report.
+    pub fn judge_stats(&self) -> JudgeStats {
+        self.adjudicator.stats()
     }
 
     /// Detect and mask. `Err(SessionFull)` when this session has no id left
     /// for a new entity; already-bound values keep their tokens.
     pub fn masked(&mut self, text: &str) -> Result<(String, DetectionResult), SessionFull> {
-        let result = detect(text, Some(&self.dictionary), self.ner.as_ref());
+        let mut result = detect(text, Some(&self.dictionary), self.ner.as_ref());
+        result.entities = self.adjudicator.adjudicate(text, result.entities);
         let masked = mask_text(&result, &mut self.pseudonyms)?;
         Ok((masked, result))
     }
 
     /// Mask what the detectors could not vouch for, as well as what they found.
     ///
-    /// The entrances a human points at their own data — the shell entrance and
-    /// the file export — use this instead of [`Self::masked`]: an unmasked
-    /// name-shaped run before an honorific, or a string too random to be prose,
-    /// gets a pseudonym rather than a report nobody reads in time. The
-    /// suspicions are returned so the report can name their lines and never
-    /// their values.
+    /// The entrances a human points at their own data — the shell entrance, the
+    /// file audit and the export — use this: an unmasked name-shaped run before
+    /// an honorific, or a string too random to be prose, gets a pseudonym rather
+    /// than a report nobody reads in time. The suspicions are returned so the
+    /// report can name their lines and never their values.
     ///
-    /// The gateway keeps using [`Self::masked`]: its traffic is a conversation
-    /// with a live upstream, where a needless pseudonym costs the model's
-    /// understanding, and the leak gate is the fail-closed layer there.
+    /// Over-masking is the failure this chooses on purpose: it shows up in the
+    /// report, while a miss does not show up at all.
     pub fn masked_conservatively(
         &mut self,
         text: &str,
@@ -67,10 +85,14 @@ impl Session {
                 .entities
                 .sort_by_key(|entity| (entity.start, entity.end));
         }
+        result.entities = self.adjudicator.adjudicate(text, result.entities);
         let masked = mask_text(&result, &mut self.pseudonyms)?;
         Ok((masked, result, suspicions))
     }
 
+    /// Resolve pseudonyms back to real values in `llm_output` and audit what was
+    /// left unresolved. The text comes from wherever the human sent it; mask has
+    /// no opinion about that any more.
     pub fn unmasked(&self, llm_output: &str) -> RestoreResult {
         let mut restored = restore(llm_output, &self.pseudonyms);
         restored
@@ -80,7 +102,8 @@ impl Session {
     }
 
     /// Same detection as [`Self::masked`], with the accepting rule per span.
-    /// Read-only: it cannot change the mapping table.
+    /// Read-only: it cannot change the mapping table, and it does not ask the
+    /// judge (the report is about the layers, not about their verdicts).
     pub fn explain(&self, text: &str) -> Vec<crate::detect::Explanation> {
         crate::detect::explain(text, Some(&self.dictionary), self.ner.as_ref())
     }

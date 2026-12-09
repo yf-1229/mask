@@ -15,7 +15,7 @@
 #                                     checksum, a missing SHA256SUMS, plain http
 #                                     off loopback, an unknown flag).
 #
-# No network, no root, no gateway: the real install runs against a file://
+# No network, no root, no daemon: the real install runs against a file://
 # directory holding the same asset names a release publishes, and the URL-policy
 # cases run with a stub `curl` on PATH, so even those open no socket. Exit status
 # is the number of failures.

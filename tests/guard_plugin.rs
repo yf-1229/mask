@@ -44,7 +44,9 @@ fn run(payload: Value, data: &Path, policy: Option<&str>) -> std::process::Outpu
         )
         .env("PLUGIN_DATA", data)
         .env("MASK_GUARD_MASK_BIN", env!("CARGO_BIN_EXE_mask"))
-        .env_remove("MASK_CONFIG")
+        // An empty config: the guard shells out to `mask check --json`, and the
+        // machine's own config is not what these tests are about.
+        .env("MASK_CONFIG", isolated_config())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -60,6 +62,19 @@ fn run(payload: Value, data: &Path, policy: Option<&str>) -> std::process::Outpu
             .unwrap();
     }
     child.wait_with_output().expect("finishes")
+}
+
+/// An empty config, written once per test process.
+fn isolated_config() -> PathBuf {
+    static CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut path = std::env::temp_dir();
+            path.push(format!("mask-guard-plugin-{}.toml", std::process::id()));
+            std::fs::write(&path, "").expect("write config");
+            path
+        })
+        .clone()
 }
 
 fn decision(output: &std::process::Output) -> Value {

@@ -1,11 +1,11 @@
-//! Dictionary lifecycle tests: the file format, the additive reload rule, the
-//! live pickup a running gateway does, and the `mask dict` commands.
+//! Dictionary lifecycle tests: the file format, the additive merge rule, and
+//! the `mask dict` commands.
 //!
 //! Two properties are pinned here:
 //!
-//! - a file edit can add coverage to a running process, never remove it;
-//! - nothing in the reporting surfaces (status, admin response, `dict check`)
-//!   carries a term value — counts and line numbers only.
+//! - a file edit can add coverage, never remove it (the merge is additive);
+//! - nothing in the reporting surfaces (`dict check`, the merge report) carries
+//!   a term value — counts and line numbers only.
 
 mod common;
 
@@ -13,19 +13,18 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use common::{base_config, chat_body, dict_file, start_with, MockKind};
+use common::{dict_file, temp_file};
 use mask::cli::render_dict_check;
 use mask::detect::dictionary::{append_or_update, AddOutcome, ParseReport, UserDictionary};
-use mask::gateway::config::GatewayConfig;
+use mask::session::Session;
 use mask::types::EntityType;
-use serde_json::{json, Value};
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_mask"))
 }
 
 fn isolated_config() -> std::path::PathBuf {
-    common::temp_file("empty.toml", "")
+    temp_file("empty.toml", "")
 }
 
 // --- file format -------------------------------------------------------------
@@ -47,7 +46,7 @@ fn parse_accepts_crlf_and_ignores_comments() {
     assert_eq!(dictionary.get("山田太郎"), Some(EntityType::Person));
 }
 
-// --- additive reload ---------------------------------------------------------
+// --- additive merge ----------------------------------------------------------
 
 #[test]
 fn merge_adds_and_retypes_but_never_removes() {
@@ -68,7 +67,7 @@ fn merge_adds_and_retypes_but_never_removes() {
     assert_eq!(live.get("ACME"), Some(EntityType::Location));
     assert!(report.changed());
 
-    // A later file that dropped every term removes nothing from the process.
+    // A later file that dropped every term removes nothing.
     let report = live.merge_additive(&UserDictionary::new());
     assert!(!report.changed());
     assert_eq!(report.kept, 3);
@@ -86,11 +85,55 @@ fn merge_is_idempotent() {
     assert_eq!(again.terms, 1);
 }
 
+// --- one run's coverage ------------------------------------------------------
+
+/// The 2.0 shape of "a new term takes effect": every command loads the file
+/// when it starts, so the next run sees the addition and the current one cannot
+/// see a torn file.
+#[test]
+fn a_new_term_reaches_the_next_run() {
+    let path = dict_file(&[("山田太郎", "person")]);
+    let text = "山田太郎と鈴木一郎の件をお願いします";
+
+    let mut first = Session::new(UserDictionary::load(&path).unwrap(), false);
+    let (masked, detected) = first.masked(text).unwrap();
+    assert!(
+        detected.entities.iter().any(|e| e.text == "山田太郎"),
+        "the registered term is detected"
+    );
+    assert!(masked.contains('⟦'), "{masked}");
+    assert!(
+        masked.contains("鈴木一郎"),
+        "precondition: an unregistered name is left alone here: {masked}"
+    );
+
+    assert_eq!(
+        append_or_update(&path, "鈴木一郎", EntityType::Person).unwrap(),
+        AddOutcome::Added
+    );
+    let mut second = Session::new(UserDictionary::load(&path).unwrap(), false);
+    let (masked, _) = second.masked(text).unwrap();
+    assert!(
+        !masked.contains("鈴木一郎"),
+        "the next run did not read the addition: {masked}"
+    );
+}
+
+/// A configured dictionary that cannot be read is an error, not "no dictionary":
+/// running without the operator's terms would quietly mask less than they set up.
+#[test]
+fn a_missing_dictionary_file_is_an_error() {
+    let mut path = std::env::temp_dir();
+    path.push(format!("mask-test-gone-{}.tsv", std::process::id()));
+    let _ = fs::remove_file(&path);
+    assert!(UserDictionary::load(&path).is_err());
+}
+
 // --- writing the file --------------------------------------------------------
 
 #[test]
 fn append_or_update_preserves_layout_and_line_endings() {
-    let path = common::temp_file("dict-add.tsv", "# team names\r\n山田太郎\tperson\r\n");
+    let path = temp_file("dict-add.tsv", "# team names\r\n山田太郎\tperson\r\n");
     assert_eq!(
         append_or_update(&path, "鈴木一郎", EntityType::Person).unwrap(),
         AddOutcome::Added
@@ -127,7 +170,7 @@ fn append_or_update_preserves_layout_and_line_endings() {
 
 #[test]
 fn a_spreadsheet_byte_order_mark_is_not_part_of_the_term() {
-    let path = common::temp_file("dict-bom.tsv", "\u{feff}山田太郎\tperson\n");
+    let path = temp_file("dict-bom.tsv", "\u{feff}山田太郎\tperson\n");
     let dictionary = UserDictionary::load(&path).unwrap();
     assert_eq!(dictionary.get("山田太郎"), Some(EntityType::Person));
     assert_eq!(
@@ -145,7 +188,7 @@ fn a_spreadsheet_byte_order_mark_is_not_part_of_the_term() {
 
 #[test]
 fn append_or_update_refuses_layout_breakers() {
-    let path = common::temp_file("dict-bad.tsv", "");
+    let path = temp_file("dict-bad.tsv", "");
     for term in ["", "  ", "a\tb", "a\nb", "#comment"] {
         let error = append_or_update(&path, term, EntityType::Person).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{term:?}");
@@ -168,165 +211,11 @@ fn append_or_update_creates_a_missing_file() {
     let _ = fs::remove_file(&path);
 }
 
-// --- the running gateway -----------------------------------------------------
-
-#[tokio::test]
-async fn additions_reach_a_running_gateway_without_a_restart() {
-    let path = dict_file(&[("山田太郎", "person")]);
-    let config = GatewayConfig {
-        dictionary_path: Some(path.clone()),
-        ..base_config()
-    };
-    let h = start_with(config, MockKind::Echo).await;
-
-    let response = h
-        .post_json(
-            "/v1/chat/completions",
-            chat_body("山田太郎と鈴木一郎の件をお願いします"),
-        )
-        .await;
-    assert_eq!(response.status(), 200);
-    let first = h.upstream.sent()["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(first.contains('⟦'), "{first}");
-    assert!(
-        first.contains("鈴木一郎"),
-        "precondition: only the dictionary term is masked: {first}"
-    );
-
-    // The operator registers the missed name; no restart, no lost mapping.
-    assert_eq!(
-        append_or_update(&path, "鈴木一郎", EntityType::Person).unwrap(),
-        AddOutcome::Added
-    );
-    let response = h
-        .post_json(
-            "/v1/chat/completions",
-            chat_body("山田太郎と鈴木一郎の件をお願いします"),
-        )
-        .await;
-    assert_eq!(response.status(), 200);
-    let second = h.upstream.sent()["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        !second.contains("鈴木一郎"),
-        "a live addition did not reach the session: {second}"
-    );
-
-    let status: Value = h.get("/status").await.json().await.unwrap();
-    assert_eq!(status["posture"]["dictionary_terms"], 2);
-    assert_eq!(status["counts"]["dictionary_reloads"], 1);
-    // the snapshot stays value-free
-    let snapshot = status.to_string();
-    assert!(!snapshot.contains("山田太郎"), "{snapshot}");
-    assert!(!snapshot.contains("鈴木一郎"), "{snapshot}");
-}
-
-#[tokio::test]
-async fn deleting_the_file_does_not_disable_detection() {
-    let path = dict_file(&[("山田太郎", "person")]);
-    let config = GatewayConfig {
-        dictionary_path: Some(path.clone()),
-        ..base_config()
-    };
-    let h = start_with(config, MockKind::Echo).await;
-
-    // Exercise the file once so the watch has a stamp.
-    let _ = h
-        .post_json("/v1/chat/completions", chat_body("山田太郎の件"))
-        .await;
-
-    fs::remove_file(&path).unwrap();
-    let response = h
-        .post_json("/v1/chat/completions", chat_body("山田太郎の件"))
-        .await;
-    assert_eq!(response.status(), 200);
-    let sent = h.upstream.sent()["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(
-        !sent.contains("山田太郎"),
-        "removing the file must not unmask: {sent}"
-    );
-}
-
-// --- admin reload ------------------------------------------------------------
-
-#[tokio::test]
-async fn admin_reload_reports_counts_only_and_keeps_removed_terms() {
-    let path = dict_file(&[("山田太郎", "person"), ("ACME", "org")]);
-    let config = GatewayConfig {
-        gateway_token: "team-secret".to_string(),
-        dictionary_path: Some(path.clone()),
-        ..base_config()
-    };
-    let h = start_with(config, MockKind::Echo).await;
-
-    // Rewrite the file: one addition, one removal, one type change.
-    fs::write(&path, "ACME\tlocation\n鈴木一郎\tperson\n").unwrap();
-    let response = h
-        .post_json_auth("/admin/dictionary/reload", json!({}), "team-secret")
-        .await;
-    assert_eq!(response.status(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["added"], 1);
-    assert_eq!(body["updated"], 1);
-    assert_eq!(body["kept"], 1);
-    assert_eq!(body["terms"], 3);
-    let raw = body.to_string();
-    assert!(
-        !raw.contains("山田太郎") && !raw.contains("鈴木一郎"),
-        "{raw}"
-    );
-
-    // The old name is still masked: reloads cannot reduce coverage.
-    let response = h
-        .post_json_auth(
-            "/v1/chat/completions",
-            chat_body("山田太郎と鈴木一郎の件"),
-            "team-secret",
-        )
-        .await;
-    assert_eq!(response.status(), 200);
-    let sent = h.upstream.sent()["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(!sent.contains("山田太郎"), "{sent}");
-    assert!(!sent.contains("鈴木一郎"), "{sent}");
-}
-
-#[tokio::test]
-async fn admin_reload_needs_the_gateway_token_and_a_configured_file() {
-    let h = start_with(base_config(), MockKind::Echo).await;
-    let response = h.post_json("/admin/dictionary/reload", json!({})).await;
-    assert_eq!(response.status(), 403);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "mask_admin_disabled");
-
-    let config = GatewayConfig {
-        gateway_token: "team-secret".to_string(),
-        ..base_config()
-    };
-    let h = start_with(config, MockKind::Echo).await;
-    let response = h
-        .post_json_auth("/admin/dictionary/reload", json!({}), "team-secret")
-        .await;
-    assert_eq!(response.status(), 409);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "mask_no_dictionary");
-}
-
 // --- `mask dict` -------------------------------------------------------------
 
 #[test]
 fn cli_dict_add_list_and_check_roundtrip() {
-    let path = common::temp_file("cli-dict.tsv", "山田太郎\tperson\n");
+    let path = temp_file("cli-dict.tsv", "山田太郎\tperson\n");
     let config = isolated_config();
     let config = config.to_str().unwrap();
 
@@ -399,7 +288,7 @@ fn cli_dict_add_list_and_check_roundtrip() {
 
 #[test]
 fn cli_dict_add_refuses_an_unknown_type() {
-    let path = common::temp_file("cli-dict-type.tsv", "");
+    let path = temp_file("cli-dict-type.tsv", "");
     let config = isolated_config();
     let output = binary()
         .args([

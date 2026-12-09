@@ -1,13 +1,13 @@
 //! Persistent encrypted vault: the mapping table, and on request the original
 //! files, sealed under a passphrase only the human knows.
 //!
-//! The short-lived handoff envelope (`gateway::sharing`) dies after an hour and
-//! can be imported once. A vault is the same cryptography with the opposite
-//! lifetime: it stays, so `mask <src> <dst>` can export a working copy now and
-//! `mask restore` can still resolve its pseudonyms next week. What that costs
-//! is stated in SECURITY.md — a copied vault is offline-attackable, and the
-//! argon2id cost, the passphrase strength and [`DEFAULT_ATTEMPT_LIMIT`] are
-//! what bound it.
+//! The mapping table is the re-identification key, so it only ever leaves this
+//! process as a sealed file ([`crate::sealed`]). The vault is that sealed file
+//! with a long lifetime: it stays, so `mask <src> <dst>` can export a working
+//! copy now and `mask restore` can still resolve its pseudonyms next week. What
+//! that costs is stated in SECURITY.md — a copied vault is offline-attackable,
+//! and the argon2id cost, the passphrase strength and [`DEFAULT_ATTEMPT_LIMIT`]
+//! are what bound it.
 //!
 //! Layout:
 //!
@@ -47,7 +47,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::gateway::sharing::{box_open, box_seal, now_unix, KdfParams, SealedBox};
+use crate::sealed::{box_open, box_seal, now_unix, KdfParams, SealedBox};
 
 pub const VAULT_VERSION: u32 = 1;
 
@@ -211,7 +211,7 @@ impl Vault {
     /// Where a vault lives when nobody says otherwise:
     /// `$XDG_CONFIG_HOME/mask/vault` (mode 600, outside any checkout).
     pub fn default_dir() -> PathBuf {
-        crate::gateway::config::user_config_dir().join("vault")
+        crate::config::user_config_dir().join("vault")
     }
 
     /// A different unlock window. Tests use a short one; an embedder that knows
@@ -522,9 +522,7 @@ impl Vault {
                 let _ = std::fs::remove_file(self.attempts_path());
                 Ok(value)
             }
-            Err(crate::gateway::sharing::UnsealError::Crypto) => {
-                Err(self.record_failure(&fingerprint))
-            }
+            Err(crate::sealed::UnsealError::Crypto) => Err(self.record_failure(&fingerprint)),
             Err(error) => Err(VaultError::Crypto(error.to_string())),
         }
     }

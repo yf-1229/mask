@@ -81,20 +81,36 @@ impl fmt::Display for EntityType {
 }
 
 /// Which detection layer produced an entity. Higher priority wins span ties.
+///
+/// The variant also says how much the span can be trusted, which is what the
+/// local judge reads: `Rule` and `Dict` spans are settled (an exact rule, a term
+/// the operator registered), while `Ner` (a lexicon surname) and `Suspect` (a
+/// name-shaped run or a key-shaped string) are guesses worth a second opinion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Rule,
     Dict,
     Ner,
+    /// The conservative layer: a span the detectors left alone but could not
+    /// vouch for (`crate::detect::suspect`). Never overlaps a detected span, so
+    /// its rank only decides between two conservative claims.
+    Suspect,
 }
 
 impl Source {
     pub fn priority(self) -> u8 {
         match self {
-            Source::Rule => 2,
-            Source::Dict => 1,
-            Source::Ner => 0,
+            Source::Rule => 3,
+            Source::Dict => 2,
+            Source::Ner => 1,
+            Source::Suspect => 0,
         }
+    }
+
+    /// Is this span a guess, rather than something a rule or the operator
+    /// settled? Guesses go to the judge and then, if still unclear, to the human.
+    pub fn is_guess(self) -> bool {
+        matches!(self, Source::Ner | Source::Suspect)
     }
 }
 

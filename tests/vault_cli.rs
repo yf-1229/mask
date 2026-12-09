@@ -18,7 +18,23 @@ use mask::types::EntityType;
 use mask::vault::{Vault, VaultRecord};
 
 fn binary() -> std::process::Command {
-    std::process::Command::new(env!("CARGO_BIN_EXE_mask"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mask"));
+    // An empty config: the machine's own file is never what a test reads.
+    command.env("MASK_CONFIG", isolated_config());
+    command
+}
+
+/// An empty config, written once per test process.
+fn isolated_config() -> std::path::PathBuf {
+    static CONFIG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut path = std::env::temp_dir();
+            path.push(format!("mask-vault-cli-{}.toml", std::process::id()));
+            std::fs::write(&path, "").expect("write config");
+            path
+        })
+        .clone()
 }
 
 /// `mask export` then `mask restore`, with the vault standing in for the

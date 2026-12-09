@@ -8,9 +8,9 @@ A Vibe plugin that keeps two things out of an agent session:
    text instead and lets the work continue (`deny`).
 2. **A `mask` command the agent should not run.** `pre_tool` refuses `mask` in
    a shell command, always — only `mask check` and `mask audit` are open
-   (offline, counts only). `mask restore`, `mask setup`, `mask serve` and the
-   rest belong to a human's terminal, where the vault passphrase can be typed
-   and the agent host guard passes.
+   (offline, counts only). `mask restore`, `mask setup`, an export
+   (`mask RAW/ WORK/`) and the rest belong to a human's terminal, where the
+   vault passphrase can be typed and the agent host guard passes.
 
 ## Install
 
@@ -53,7 +53,8 @@ measures becomes background noise: either it fires so often that the human
 waves it through unread, or it is switched off after one false positive that
 nobody could see. `stats.json` in `$PLUGIN_DATA` (next to `sessions/`) is what
 makes the answer countable instead of argued about — the same measurement loop
-as the gateway's `leak_false_positives`.
+SECURITY.md asks of every fail-closed layer: count the refusals, so a false
+positive can be seen and argued with instead of felt.
 
 ```json
 {"v": 1, "updated_at": 1765000000, "halted_prompts": 3, "auto_masked_prompts": 1,
@@ -84,9 +85,9 @@ guard refuses is unchanged.
 
 ## What it does not do
 
-- It does not mask files — that is `mask <src> <dst>` — and it does not run a
-  gateway. Point the harness at a gateway a human started if you want
-  conversation-level masking too.
+- It does not mask files — that is `mask <src> <dst>` (once, with a vault) or
+  `mask notes.md` (one-way) — and it never unseals anything. Restoring the
+  pseudonyms in an agent's artefacts is `mask restore`, run by a human.
 - It is not a sandbox. A same-uid process can still read what the human's user
   can read; SECURITY.md states that boundary for the whole tool.
 - It never prints a detected value: it reads the count line from

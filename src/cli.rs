@@ -1,41 +1,48 @@
 //! Shell entrance: the `mask` command.
 //!
-//! The gateway is the machine's entrance (agents arrive via the proxy); the CLI
-//! is the human's entrance from the shell:
+//! mask 2.0 is a plain CLI tool: sensitive data goes in, data you can use comes
+//! out, and the real values stay behind (in the vault, if you asked for a way
+//! back).
 //!
 //! ```text
-//! mask setup          # write a config the first time (a human's terminal)
-//! mask setup --vault  # create the vault the export records its mapping in
+//! mask setup          # write a config the first time (dictionary, judge)
+//! mask setup --vault  # create the vault `mask <src> <dst>` records its table in
 //! mask FILE           # quick mask: FILE → FILE_masked, one way
-//! mask RAW/ WORK/     # cp-shaped export: WORK/ gets masked files only
-//! mask restore FILE   # resolve the pseudonyms from the vault (a human's terminal)
 //! mask '...'          # quick mask a string, same contract as `mask check`
+//! mask < file         # stdin
+//! mask RAW/ WORK/     # cp-shaped export: WORK/ gets masked files only
 //! mask check '...'    # dry-run: what would be masked, no network, no LLM
 //! mask audit FILE     # dry-run over files, plus likely-miss line numbers
-//! mask chat '...'     # one prompt, through the gateway, restored answer
-//! mask status         # reliability indicator panel of a running gateway
-//! mask session        # what this session masked (hashes by default)
-//! mask dict add ...   # register a term; a running gateway picks it up live
+//! mask restore FILE   # resolve the pseudonyms from the vault (a human's terminal)
+//! mask dict add ...   # register a term
 //! mask update         # is this binary the newest one, and what on PATH wins?
-//! mask serve          # start the gateway
 //! ```
+//!
+//! `mask serve`, `mask chat`, `mask status` and `mask session` are gone with the
+//! gateway: there is no relay to run, no upstream to talk to and no process to
+//! inspect. Naming one of them says so instead of masking the word.
 //!
 //! Output discipline: masked/checked text goes to stdout so it can be piped;
 //! indicators go to stderr so pipes stay clean; exit status is 0 even when PII
-//! is detected (detection is the tool working, not failing).
+//! is detected (detection is the tool working, not failing). A value that
+//! survives masking is the exception: the output gate refuses to write it, and
+//! the command exits 1.
 
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+use crate::config::Config;
 use crate::detect::dictionary::{append_or_update, AddOutcome, ParseReport, UserDictionary};
 use crate::detect::suspect::{scan as scan_suspicions, Suspicion};
 use crate::detect::Explanation;
-use crate::gateway::config::GatewayConfig;
+use crate::judge::confirm::{Confirmer, NonInteractive, TerminalConfirmer};
+use crate::judge::{Adjudicator, Candidate, Claim, JudgeStats};
 use crate::session::Session;
 use crate::types::{DetectionResult, EntityType, Source};
 
@@ -67,11 +74,38 @@ fn light(ok: bool, colorize: bool) -> String {
 
 // --- command line ------------------------------------------------------------
 
+/// Subcommands that existed in 1.x and are gone with the gateway. Named here so
+/// `mask serve` answers "removed" instead of masking the word "serve".
+const REMOVED_COMMANDS: &[(&str, &str)] = &[
+    (
+        "serve",
+        "the gateway is gone: mask 2.0 does not proxy an LLM API, so there is no server to start",
+    ),
+    (
+        "server",
+        "the gateway is gone: mask 2.0 does not proxy an LLM API, so there is no server to start",
+    ),
+    (
+        "chat",
+        "there is no upstream to talk to: mask the text (`mask '...'` or `mask <src> <dst>`) and \
+         send it with your own client",
+    ),
+    (
+        "status",
+        "there is no running gateway to inspect; the indicator panel went with it",
+    ),
+    (
+        "session",
+        "the mapping table lives inside one command; `mask check --explain` shows what a run \
+         would mask",
+    ),
+];
+
 #[derive(Parser, Debug)]
 #[command(
     name = "mask",
     version,
-    about = "mask — PII pseudonymization: shell entrance to the mask gateway",
+    about = "mask — PII pseudonymization: turn sensitive data into data you can use",
     // Quick mask is the fallback: a first token that is not one of the
     // subcommands below becomes `INPUT` (`mask notes.md`, `mask '090-…'`). A
     // token that *is* a subcommand name always wins, so the existing commands
@@ -116,6 +150,11 @@ struct Cli {
     #[arg(long = "vault-path", value_name = "DIR")]
     vault_path: Option<PathBuf>,
 
+    /// do not ask about ambiguous candidates: mask them and report (a pipe is
+    /// treated this way whether or not the flag is given)
+    #[arg(long, short = 'y', visible_alias = "no-interactive", global = true)]
+    yes: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -127,7 +166,7 @@ enum Command {
         /// text to check (or pipe via stdin)
         text: Vec<String>,
         /// print the rule that accepted each span and the raw detected values
-        /// to stderr (local opt-in; the gateway never prints raw values)
+        /// to stderr (local opt-in; nothing is ever logged)
         #[arg(long)]
         explain: bool,
         /// replace the human indicator panel on stderr with one JSON line
@@ -146,81 +185,24 @@ enum Command {
         #[arg(long)]
         no_output: bool,
     },
-    /// one prompt through the gateway; the answer is restored PII
-    Chat {
-        /// prompt (or pipe via stdin)
-        text: Vec<String>,
-        /// model for the upstream
-        #[arg(long, default_value = "gpt-4o-mini")]
-        model: String,
-        /// gateway base URL (default: config server host/port)
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long, default_value_t = 120.0)]
-        timeout: f64,
-    },
     /// register a term, list terms, or validate the dictionary file
     Dict {
         #[command(subcommand)]
         action: DictAction,
     },
-    /// reliability indicator panel of the running gateway
-    Status {
-        /// gateway base URL (default: config server host/port)
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long, default_value_t = 5.0)]
-        timeout: f64,
-        /// raw /status JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// what this session has masked (reads the gateway's live table)
-    Session {
-        /// gateway base URL (default: config server host/port)
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long, default_value_t = 5.0)]
-        timeout: f64,
-        /// raw /admin/session JSON (jq-friendly)
-        #[arg(long)]
-        json: bool,
-        /// do not truncate long tokens/values
-        #[arg(long)]
-        full: bool,
-        /// print raw values instead of sha256 prefixes (stdout only)
-        #[arg(long)]
-        values: bool,
-        /// operator token printed on the gateway's terminal
-        #[arg(long)]
-        admin_token: Option<String>,
-    },
     /// write a config the first time, or validate the one you have
     Setup {
         /// validate the config as it stands (a doctor); writes nothing
-        #[arg(long, conflicts_with = "print_env")]
+        #[arg(long)]
         check: bool,
-        /// overwrite an existing config (its upstream key and token are kept)
+        /// overwrite an existing config
         #[arg(long)]
         force: bool,
-        /// print harness export lines to stdout (copy-paste; nothing is edited)
-        #[arg(long = "print-env")]
-        print_env: bool,
-        /// upstream base URL to write into a new config
-        #[arg(long)]
-        upstream: Option<String>,
         /// write the config even though this shell belongs to an AI agent
-        #[arg(long)]
+        #[arg(long = "allow-agent-host")]
         allow_agent_host: bool,
-        /// do not ask for the upstream values; write the scaffold with an
-        /// empty key (a pipe, CI, or a key supplied by the environment)
-        #[arg(long)]
-        no_prompt: bool,
         /// set up the vault that `mask <src> <dst>` records its mapping in
-        #[arg(
-            long,
-            conflicts_with_all = ["check", "print_env", "upstream", "no_prompt"]
-        )]
+        #[arg(long, conflicts_with = "check")]
         vault: bool,
         /// vault directory (default: $XDG_CONFIG_HOME/mask/vault)
         #[arg(long = "vault-path", value_name = "DIR", requires = "vault")]
@@ -255,22 +237,7 @@ enum Command {
         #[arg(long = "vault-path", value_name = "DIR")]
         vault_path: Option<PathBuf>,
         /// restore even though this shell belongs to an AI agent
-        #[arg(long)]
-        allow_agent_host: bool,
-    },
-    /// start the gateway (same as `mask-server`)
-    #[command(alias = "server")]
-    Serve {
-        #[arg(long, default_value = "info")]
-        log_level: String,
-        /// bind address (overrides config/env)
-        #[arg(long)]
-        host: Option<String>,
-        /// port (overrides config/env)
-        #[arg(long)]
-        port: Option<u16>,
-        /// start the gateway even though this shell belongs to an AI agent
-        #[arg(long)]
+        #[arg(long = "allow-agent-host")]
         allow_agent_host: bool,
     },
     /// quick mask: a file, a string, or stdin (no subcommand)
@@ -301,34 +268,25 @@ pub fn main() -> i32 {
 
 async fn run(mut cli: Cli) -> Result<i32> {
     let colorize = !cli.no_color;
+    let interactive = !cli.yes;
+    // The quick-mask flags are global, so they also apply to the form with no
+    // positional argument at all (`mask --strict < notes.md`).
+    let global_flags = QuickFlags {
+        force: cli.force,
+        stdout: cli.stdout,
+        text: cli.text,
+        strict: cli.strict,
+        copy_unknown: cli.copy_unknown,
+        allow_agent_host: cli.allow_agent_host,
+        vault_path: cli.vault_path.clone(),
+    };
     match cli.command.take() {
-        Some(Command::Serve {
-            log_level,
-            host,
-            port,
-            allow_agent_host,
-        }) => {
-            init_tracing(&log_level);
-            let mut config = GatewayConfig::load(cli.config.as_deref())?;
-            if let Some(host) = host {
-                config.host = host;
-            }
-            if let Some(port) = port {
-                config.port = port;
-            }
-            refuse_agent_host(&config, allow_agent_host)?;
-            crate::gateway::serve(config).await?;
-            Ok(0)
-        }
         // `setup` runs before a config exists on purpose, so it resolves its
-        // own target path instead of asking `GatewayConfig::load` for one.
+        // own target path instead of asking `Config::load` for one.
         Some(Command::Setup {
             check,
             force,
-            print_env,
-            upstream,
             allow_agent_host,
-            no_prompt,
             vault,
             vault_path,
             import,
@@ -336,10 +294,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             SetupOptions {
                 check,
                 force,
-                print_env,
-                upstream,
                 allow_agent_host,
-                no_prompt,
                 vault,
                 vault_path,
                 import,
@@ -348,18 +303,25 @@ async fn run(mut cli: Cli) -> Result<i32> {
             colorize,
         ),
         // Same reasoning: `update` answers a question about the binary, not
-        // about a gateway, and must work when the config is broken.
+        // about a config, and must work when the config is broken.
         Some(Command::Update {
             offline,
             json,
             timeout,
         }) => cmd_update(offline, json, timeout, colorize).await,
+        // No subcommand and no positional: stdin, when there is a pipe. A
+        // terminal gets the short help instead of a prompt nobody asked for.
         None => {
+            if !std::io::stdin().is_terminal() {
+                let config = Config::load(cli.config.as_deref())?;
+                return cmd_quick_mask(&[], &global_flags, &config, interactive, colorize);
+            }
             eprintln!("error: nothing to mask");
             eprintln!();
             eprintln!("  mask FILE…             mask it to FILE_masked, next to the original");
             eprintln!("  mask 'text'             masked text on stdout");
             eprintln!("  mask < file             stdin");
+            eprintln!("  mask RAW/ WORK/         masked working copy (needs a vault)");
             eprintln!();
             eprintln!("  mask --help             every command");
             Ok(2)
@@ -376,30 +338,46 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 }
             };
             let flags = QuickFlags {
-                force: flags.force || cli.force,
-                stdout: flags.stdout || cli.stdout,
-                text: flags.text || cli.text,
-                strict: flags.strict || cli.strict,
-                copy_unknown: flags.copy_unknown || cli.copy_unknown,
-                allow_agent_host: flags.allow_agent_host || cli.allow_agent_host,
-                vault_path: flags.vault_path.or(cli.vault_path.clone()),
+                force: flags.force || global_flags.force,
+                stdout: flags.stdout || global_flags.stdout,
+                text: flags.text || global_flags.text,
+                strict: flags.strict || global_flags.strict,
+                copy_unknown: flags.copy_unknown || global_flags.copy_unknown,
+                allow_agent_host: flags.allow_agent_host || global_flags.allow_agent_host,
+                vault_path: flags.vault_path.or(global_flags.vault_path.clone()),
             };
-            let config = GatewayConfig::load(cli.config.as_deref())?;
-            cmd_quick_mask(&input, &flags, &config, colorize)
+            // A 1.x subcommand name is not something to mask: answering with
+            // the removal is the difference between a clear migration and a
+            // command that looks like it worked.
+            if !flags.text {
+                if let Some(argument) = input.first() {
+                    if !Path::new(argument).exists() {
+                        if let Some((name, why)) =
+                            REMOVED_COMMANDS.iter().find(|(name, _)| name == argument)
+                        {
+                            eprintln!("error: `mask {name}` was removed in 2.0 — {why}");
+                            eprintln!("hint: `mask --help` lists what is left");
+                            return Ok(2);
+                        }
+                    }
+                }
+            }
+            let config = Config::load(cli.config.as_deref())?;
+            cmd_quick_mask(&input, &flags, &config, interactive, colorize)
         }
         Some(command) => {
-            let config = GatewayConfig::load(cli.config.as_deref())?;
+            let config = Config::load(cli.config.as_deref())?;
             match command {
                 Command::Check {
                     text,
                     explain,
                     json,
-                } => cmd_check(&text, explain, json, &config, colorize),
+                } => cmd_check(&text, explain, json, &config, interactive, colorize),
                 Command::Audit {
                     files,
                     strict,
                     no_output,
-                } => cmd_audit(&files, strict, no_output, &config, colorize),
+                } => cmd_audit(&files, strict, no_output, &config, interactive, colorize),
                 Command::Dict { action } => match action {
                     DictAction::Add { term, kind, file } => {
                         cmd_dict_add(&term, &kind, file.as_deref(), &config, colorize)
@@ -409,35 +387,6 @@ async fn run(mut cli: Cli) -> Result<i32> {
                         cmd_dict_check(file.as_deref(), &config, colorize)
                     }
                 },
-                Command::Chat {
-                    text,
-                    model,
-                    url,
-                    timeout,
-                } => cmd_chat(&text, &config, &model, url.as_deref(), timeout, colorize).await,
-                Command::Status { url, timeout, json } => {
-                    cmd_status(&config, url.as_deref(), timeout, json, colorize).await
-                }
-                Command::Session {
-                    url,
-                    timeout,
-                    json,
-                    full,
-                    values,
-                    admin_token,
-                } => {
-                    cmd_session(
-                        &config,
-                        url.as_deref(),
-                        timeout,
-                        json,
-                        full,
-                        values,
-                        admin_token.as_deref(),
-                        colorize,
-                    )
-                    .await
-                }
                 Command::Restore {
                     file,
                     original,
@@ -455,73 +404,42 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     &config,
                     colorize,
                 ),
-                Command::Serve { .. }
-                | Command::Setup { .. }
-                | Command::Update { .. }
-                | Command::Quick(_) => unreachable!("handled above"),
+                Command::Setup { .. } | Command::Update { .. } | Command::Quick(_) => {
+                    unreachable!("handled above")
+                }
             }
         }
     }
 }
 
-/// The gateway is an operator-run process: it holds the upstream key and the
-/// live mapping table, so an AI agent's shell may not start it by accident.
+/// The commands that open the vault refuse a shell that belongs to an AI agent.
 ///
-/// Agents are welcome as *clients* of a gateway a human started. This check
-/// covers the other direction — an agent quietly standing up an instance with
-/// the human's credentials — and is deliberately loud and overridable rather
-/// than silent.
-fn refuse_agent_host(config: &GatewayConfig, allow_agent_host: bool) -> Result<()> {
-    refuse_agent_host_for("start the gateway", config, allow_agent_host)
-}
-
-/// The same guard for `mask setup`: it writes the file that holds the upstream
-/// key, so it belongs to a human's terminal for the same reason `mask serve`
-/// does. One flag (`--allow-agent-host`) and one variable
-/// (`MASK_ALLOW_AGENT_HOST`) opt out, exactly as for `serve`.
-fn refuse_agent_host_for(
-    action: &str,
-    config: &GatewayConfig,
-    allow_agent_host: bool,
-) -> Result<()> {
-    if !config.agent_host_guard || allow_agent_host {
+/// The vault is the re-identification key: what it protects is not a network
+/// port any more but the one artefact that turns pseudonyms back into people.
+/// `--allow-agent-host` is still the deliberate way out, exactly as it was for
+/// `mask serve` in 1.x.
+fn refuse_agent_host(_action_guard: &str, config: &Config, allow_agent_host: bool) -> Result<()> {
+    let _ = config;
+    if allow_agent_host {
         return Ok(());
     }
-    if std::env::var("MASK_ALLOW_AGENT_HOST").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    }) {
-        return Ok(());
-    }
-    match crate::gateway::guard::agent_origin() {
+    match crate::guard::agent_origin() {
         Some(origin) => bail!(
             "{}",
-            crate::gateway::guard::agent_host_refusal_for(action, &origin)
+            crate::guard::agent_host_refusal_for(_action_guard, &origin)
         ),
         None => Ok(()),
     }
 }
 
-fn init_tracing(level: &str) {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_new(level.to_uppercase())
-        .or_else(|_| EnvFilter::try_new("info"))
-        .expect("static filter is valid");
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
-}
-
 #[derive(Subcommand, Debug)]
 enum DictAction {
-    /// add a term (or correct its type); a running gateway merges it live
+    /// add a term (or correct its type)
     Add {
         /// the term to register
         term: String,
-        /// entity type: person, org, location, address, phone, email, account
+        /// entity type: person, org, location, address, phone, email, account,
+        /// card, secret
         #[arg(short = 't', long = "type", default_value = "person")]
         kind: String,
         /// dictionary file (default: [mask].dictionary, else ./dictionary.tsv)
@@ -544,412 +462,34 @@ enum DictAction {
 
 // --- session / config helpers ------------------------------------------------
 
-fn session_for(config: &GatewayConfig) -> Result<Session> {
+/// Build the session one command runs with: the dictionary, the detector and
+/// the judge/confirmation chain in front of the spans nobody could vouch for.
+fn session_for(config: &Config, interactive: bool) -> Result<Session> {
     let dictionary = match &config.dictionary_path {
         Some(path) => UserDictionary::load(path)
             .with_context(|| format!("cannot load dictionary {}", path.display()))?,
         None => UserDictionary::new(),
     };
-    Ok(Session::with_capacity(
-        dictionary,
-        config.use_ner,
-        config.session_capacity,
-    ))
-}
-
-fn gateway_url(config: &GatewayConfig, override_url: Option<&str>) -> String {
-    match override_url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => format!("http://{}:{}", config.host, config.port),
-    }
-}
-
-fn http_client(timeout_secs: f64) -> Result<reqwest::Client> {
-    crate::install_crypto_provider();
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs_f64(timeout_secs.max(0.1)))
-        .build()
-        .context("cannot build HTTP client")
-}
-
-async fn fetch_snapshot(base_url: &str, token: &str, timeout_secs: f64) -> Result<Value> {
-    let client = http_client(timeout_secs)?;
-    let mut request = client.get(format!("{base_url}/status"));
-    if !token.is_empty() {
-        request = request.bearer_auth(token);
-    }
-    let response = request.send().await.context("gateway unreachable")?;
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        anyhow::bail!("gateway returned {status}: {}", body.trim());
-    }
-    serde_json::from_str(&body).context("gateway returned invalid JSON")
+    let judge = config.judge.build();
+    let confirmer: Arc<dyn Confirmer> = if interactive {
+        Arc::new(TerminalConfirmer::new(config.dictionary_path.clone()))
+    } else {
+        Arc::new(NonInteractive)
+    };
+    Ok(
+        Session::with_capacity(dictionary, config.use_ner, config.session_capacity)
+            .with_adjudicator(Adjudicator::new(
+                judge,
+                Some(confirmer),
+                config.judge.context_chars,
+            )),
+    )
 }
 
 // --- rendering ---------------------------------------------------------------
 
-fn get_u64(snapshot: &Value, section: &str, key: &str) -> u64 {
-    snapshot
-        .get(section)
-        .and_then(|s| s.get(key))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-}
-
-fn get_str<'a>(snapshot: &'a Value, section: &str, key: &str) -> Option<&'a str> {
-    snapshot
-        .get(section)
-        .and_then(|s| s.get(key))
-        .and_then(Value::as_str)
-}
-
-fn get_bool(snapshot: &Value, section: &str, key: &str) -> bool {
-    snapshot
-        .get(section)
-        .and_then(|s| s.get(key))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-fn get_list(snapshot: &Value, section: &str, key: &str) -> Vec<String> {
-    snapshot
-        .get(section)
-        .and_then(|s| s.get(key))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Indicator panel for `mask status` and the website widget (pure).
-pub fn render_status(snapshot: &Value, colorize: bool) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(paint(
-        "mask gateway — reliability indicators",
-        BOLD,
-        colorize,
-    ));
-    let uptime = snapshot
-        .get("uptime_seconds")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    lines.push(paint(&format!("uptime {uptime:.0}s"), DIM, colorize));
-    lines.push(String::new());
-
-    let leak_gate = get_str(snapshot, "posture", "leak_gate").unwrap_or("?");
-    let leak_gate_active = get_bool(snapshot, "posture", "leak_gate_active");
-    lines.push(format!(
-        "{} leak gate        {}{}",
-        light(leak_gate_active, colorize),
-        leak_gate,
-        if leak_gate_active {
-            paint("  (fail-closed)", GREEN, colorize)
-        } else {
-            paint("  (warn only — PII may pass)", RED, colorize)
-        }
-    ));
-
-    let scope = get_str(snapshot, "posture", "session_scope").unwrap_or("?");
-    let records = get_u64(snapshot, "posture", "mapping_records");
-    lines.push(format!(
-        "{} session         {}  (mapping table: {} records)",
-        light(true, colorize),
-        scope,
-        records
-    ));
-
-    let ner = get_bool(snapshot, "posture", "ner");
-    lines.push(format!(
-        "{} ner             {}",
-        light(ner, colorize),
-        if ner {
-            "built-in name detection on"
-        } else {
-            "off — rules/dictionary only"
-        }
-    ));
-
-    let terms = get_u64(snapshot, "posture", "dictionary_terms");
-    let reloads = get_u64(snapshot, "counts", "dictionary_reloads");
-    let live = if reloads > 0 {
-        paint(
-            &format!(
-                "  ({reloads} live reload{})",
-                if reloads == 1 { "" } else { "s" }
-            ),
-            DIM,
-            colorize,
-        )
-    } else {
-        String::new()
-    };
-    lines.push(format!(
-        "{} dictionary      {} terms{}",
-        light(true, colorize),
-        terms,
-        live
-    ));
-
-    let token_set = get_bool(snapshot, "posture", "gateway_token");
-    lines.push(format!(
-        "{} gateway token  {}",
-        light(token_set, colorize),
-        if token_set {
-            "required (both entrances)"
-        } else {
-            "not set (localhost only)"
-        }
-    ));
-
-    // Unmasked paths: the one posture that can put a request on a route the
-    // masking layer never saw. Amber as soon as the allowlist carries a path
-    // mask does not ship with; the shipped default is named, not hidden.
-    let widened = get_bool(snapshot, "posture", "passthrough_widened");
-    let allowlist = get_list(snapshot, "posture", "passthrough_allowlist");
-    let listed = if allowlist.is_empty() {
-        "none".to_string()
-    } else {
-        allowlist.join(", ")
-    };
-    lines.push(format!(
-        "{} unmasked paths  {}{}",
-        light(!widened, colorize),
-        listed,
-        if widened {
-            paint(
-                "  (forwarded without masking — widened past the default)",
-                YELLOW,
-                colorize,
-            )
-        } else {
-            paint("  (default)", DIM, colorize)
-        }
-    ));
-
-    // The admin channel: whether an operator token exists in this process. A
-    // green lamp means "the table leaves only if you ask from this terminal".
-    let admin = get_str(snapshot, "posture", "admin_channel").unwrap_or("off");
-    lines.push(format!(
-        "{} admin channel  {}",
-        light(admin == "human", colorize),
-        match admin {
-            "human" => "human (export/import/reload need the terminal token)",
-            "closed" => "closed — no operator terminal (admin refused; dictionary reload is local)",
-            _ => "off (admin_require_human = false)",
-        }
-    ));
-    lines.push(String::new());
-
-    for (label, key) in [
-        ("requests", "requests_total"),
-        ("entities masked", "entities_masked"),
-        ("tokens restored", "tokens_restored"),
-        ("leak blocks", "leak_blocks"),
-        ("paths denied", "paths_denied"),
-        ("auth denied", "auth_denied"),
-        ("admin refusals", "admin_gate_refusals"),
-        ("unmasked forwards", "passthrough_forwards"),
-    ] {
-        lines.push(format!(
-            "  {label:<16}{}",
-            paint(&get_u64(snapshot, "counts", key).to_string(), DIM, colorize)
-        ));
-    }
-    let unresolved = get_u64(snapshot, "counts", "tokens_unresolved");
-    lines.push(format!(
-        "  {:<16}{}",
-        "unresolved",
-        paint(
-            &unresolved.to_string(),
-            if unresolved == 0 { GREEN } else { RED },
-            colorize
-        )
-    ));
-    let repaired = get_u64(snapshot, "counts", "tokens_fuzzy_repaired");
-    if repaired > 0 {
-        lines.push(format!(
-            "  {:<16}{}",
-            "repaired tokens",
-            paint(&repaired.to_string(), YELLOW, colorize)
-        ));
-    }
-    lines.join("\n")
-}
-
-/// Longest cell `mask session` prints before `--full` (terminal cells).
-const SESSION_CELL_WIDTH: usize = 24;
-
-/// Terminal cells, approximated: CJK and most emoji take two.
-/// ponytail: not the full Unicode width table; the wide text here is Japanese
-/// labels and values, which this covers.
-fn char_width(c: char) -> usize {
-    if c as u32 >= 0x1100 {
-        2
-    } else {
-        1
-    }
-}
-
-fn cell_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
-}
-
-fn truncate_cell(text: &str, full: bool) -> String {
-    if full || cell_width(text) <= SESSION_CELL_WIDTH {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut width = 0;
-    for ch in text.chars() {
-        let w = char_width(ch);
-        if width + w > SESSION_CELL_WIDTH {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-        width += w;
-    }
-    out
-}
-
-fn pad_cell(text: &str, width: usize) -> String {
-    format!(
-        "{text}{}",
-        " ".repeat(width.saturating_sub(cell_width(text)))
-    )
-}
-
-/// Table for `mask session` (pure; the gateway's `/admin/session` snapshot).
-///
-/// `value_sha256_prefix` is the default because a terminal may be shared or
-/// scrolled back; `--values` is the same opt-in shape as `check --explain`.
-pub fn render_session(snapshot: &Value, full: bool, values: bool, colorize: bool) -> String {
-    let scope = snapshot
-        .get("session_scope")
-        .and_then(Value::as_str)
-        .unwrap_or("?");
-    if scope == "request" {
-        return format!(
-            "mask session — request  {}\n  nothing persists between requests; set session.scope = \"global\" to inspect a session",
-            paint("(empty by design)", DIM, colorize)
-        );
-    }
-    let records = snapshot.get("records").and_then(Value::as_u64).unwrap_or(0);
-    let total = snapshot
-        .get("total_occurrences")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let capacity = snapshot
-        .get("capacity")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let remaining = snapshot
-        .get("remaining")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut lines = vec![format!(
-        "{} {}  ({} {}, {} {} · id pool {}/{} left)",
-        paint("mask session —", BOLD, colorize),
-        scope,
-        records,
-        if records == 1 { "entity" } else { "entities" },
-        total,
-        if total == 1 {
-            "occurrence"
-        } else {
-            "occurrences"
-        },
-        remaining,
-        capacity
-    )];
-    let entries = snapshot
-        .get("entries")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if entries.is_empty() {
-        lines.push("  (nothing masked this session yet)".to_string());
-        return lines.join("\n");
-    }
-    let rows: Vec<(String, String, String, String)> = entries
-        .iter()
-        .map(|entry| {
-            let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("?");
-            let token = entry.get("token").and_then(Value::as_str).unwrap_or("?");
-            let occurrences = entry
-                .get("occurrences")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .to_string();
-            let value: String = if values {
-                entry
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("—")
-                    .to_string()
-            } else {
-                match entry.get("value_sha256_prefix").and_then(Value::as_str) {
-                    Some(hash) => format!("sha256:{hash}"),
-                    None => "—".to_string(),
-                }
-            };
-            (
-                truncate_cell(kind, full),
-                truncate_cell(token, full),
-                occurrences,
-                truncate_cell(&value, full),
-            )
-        })
-        .collect();
-    let kind_w = rows
-        .iter()
-        .map(|r| cell_width(&r.0))
-        .chain([cell_width("kind")])
-        .max()
-        .unwrap_or(4);
-    let token_w = rows
-        .iter()
-        .map(|r| cell_width(&r.1))
-        .chain([cell_width("token")])
-        .max()
-        .unwrap_or(5);
-    let occ_w = rows
-        .iter()
-        .map(|r| r.2.len())
-        .chain([cell_width("occurrences")])
-        .max()
-        .unwrap_or(11);
-    lines.push(format!(
-        "  {}  {}  {}  {}",
-        pad_cell("kind", kind_w),
-        pad_cell("token", token_w),
-        pad_cell("occurrences", occ_w),
-        "value"
-    ));
-    for (kind, token, occurrences, value) in rows {
-        let value = if values {
-            value
-        } else {
-            paint(&value, DIM, colorize)
-        };
-        lines.push(format!(
-            "  {}  {}  {}  {}",
-            pad_cell(&kind, kind_w),
-            pad_cell(&token, token_w),
-            pad_cell(&occurrences, occ_w),
-            value
-        ));
-    }
-    lines.join("\n")
-}
-
-/// Counts per entity type, ordered by label; shared by `check` and `audit`.
+/// Counts per entity type, ordered by label; shared by `check`, `audit` and
+/// the quick-mask report.
 fn type_counts(result: &DetectionResult) -> Vec<(&'static str, usize)> {
     let mut by_type: Vec<(&'static str, usize)> = Vec::new();
     for entity in &result.entities {
@@ -976,7 +516,7 @@ fn type_summary(by_type: &[(&'static str, usize)], empty: &str) -> String {
 }
 
 /// Indicator report for `mask check` (pure; text output separate).
-pub fn render_check(_masked: &str, result: &DetectionResult, colorize: bool) -> String {
+pub fn render_check(masked: &str, result: &DetectionResult, colorize: bool) -> String {
     let by_type = type_counts(result);
     let summary = type_summary(&by_type, "  (nothing found — check the dictionary)");
     let lines = [
@@ -987,9 +527,11 @@ pub fn render_check(_masked: &str, result: &DetectionResult, colorize: bool) -> 
             summary
         ),
         format!(
-            "  {} ready          phrases like this leave the machine only as {} via the gateway (if the gateway isn't running, run `mask serve` next)",
+            "  {} ready          {}  ({} char{})",
             light(true, colorize),
-            paint("⟦token⟧", DIM, colorize)
+            paint("⟦token⟧ is what replaces a value", DIM, colorize),
+            masked.chars().count(),
+            if masked.chars().count() == 1 { "" } else { "s" }
         ),
     ];
     lines.join("\n")
@@ -1022,7 +564,13 @@ fn source_label(source: Source) -> &'static str {
         Source::Rule => "rule",
         Source::Dict => "dict",
         Source::Ner => "ner",
+        Source::Suspect => "suspect",
     }
+}
+
+/// The judge's one report line, when a judge was involved at all.
+fn judge_line(stats: &JudgeStats, colorize: bool) -> Option<String> {
+    (!stats.is_empty()).then(|| paint(&stats.line(), DIM, colorize))
 }
 
 /// Report for `mask audit` (pure). Locations and counts only: the audited
@@ -1055,7 +603,11 @@ pub fn render_audit(
             if suspicions.is_empty() {
                 String::new()
             } else {
-                paint("  (unmasked name before an honorific)", YELLOW, colorize)
+                paint(
+                    "  (names before an honorific, key-shaped strings)",
+                    YELLOW,
+                    colorize,
+                )
             }
         ),
     ];
@@ -1067,7 +619,7 @@ pub fn render_audit(
     }
     if !suspicions.is_empty() {
         lines.push(format!(
-            "  next            {} and re-run: the line stays unmasked until then",
+            "  next            {} and re-run: the span stays as it is until then",
             paint("`mask dict add <term> person`", DIM, colorize)
         ));
     }
@@ -1113,7 +665,11 @@ pub fn render_quick_mask(
             if suspicions.is_empty() {
                 String::new()
             } else {
-                paint("  (unmasked name before an honorific)", YELLOW, colorize)
+                paint(
+                    "  (names before an honorific, key-shaped strings)",
+                    YELLOW,
+                    colorize,
+                )
             }
         ),
     ];
@@ -1125,7 +681,7 @@ pub fn render_quick_mask(
     }
     if !suspicions.is_empty() {
         lines.push(format!(
-            "  next            {} and run it again: the line stays unmasked until then",
+            "  next            {} and run it again: the span stays as it is until then",
             paint("`mask dict add <term> person`", DIM, colorize)
         ));
     }
@@ -1193,23 +749,41 @@ fn read_stdin_text() -> Option<String> {
     }
 }
 
+/// The output gate, applied before anything is written or printed.
+///
+/// A `true` return means it fired and the caller must not write: the report has
+/// been printed, and the command exits 1.
+fn gate_refused(output: &str, masked: &str, session: &Session, colorize: bool) -> bool {
+    let hits = crate::gate::scan(output, masked, &session.pseudonyms.raw_values());
+    if hits.is_empty() {
+        return false;
+    }
+    eprintln!(
+        "{}",
+        paint("[output gate] refusing to write", RED, colorize)
+    );
+    eprintln!("{}", crate::gate::render(&hits, colorize));
+    true
+}
+
 fn cmd_check(
     args: &[String],
     explain: bool,
     json: bool,
-    config: &GatewayConfig,
+    config: &Config,
+    interactive: bool,
     colorize: bool,
 ) -> Result<i32> {
     let Some(text) = read_prompt(args) else {
         eprintln!("error: no text given (pass it as an argument or pipe via stdin)");
         return Ok(1);
     };
-    let mut session = session_for(config)?;
+    let mut session = session_for(config, interactive)?;
     let (masked, result, suspicions) = session.masked_conservatively(&text)?;
-    // Detection already ran in `masked`; explain re-runs the same layers for
-    // labels only, so enabling it cannot change what is masked.
+    let stats = session.judge_stats();
+    // Detection already ran in `masked_conservatively`; explain re-runs the
+    // layers for labels only, so enabling it cannot change what is masked.
     let explanations = explain.then(|| session.explain(&text));
-    println!("{masked}");
     if json {
         // One machine-readable line on stderr, counts only: the contract
         // `mask-guard` parses to decide "this message carries PII". stdout
@@ -1231,62 +805,85 @@ fn cmd_check(
                 "suspicions": suspicions.len(),
             }))?
         );
-        return Ok(0);
     }
-    eprintln!("{}", paint("[mask check]", DIM, colorize));
-    eprintln!("{}", render_check(&masked, &result, colorize));
-    if let Some(explanations) = explanations {
-        eprintln!("{}", paint("[explain]", DIM, colorize));
-        eprintln!("{}", render_explain(&explanations));
-        // Opt-in and local only: the gateway's logs and block responses always
-        // carry hashes, never raw values. Printed to stderr so stdout stays the
-        // pipeable masked text.
-        eprintln!(
-            "{}",
-            paint(
-                "[mask check] explain — raw values (local only)",
-                YELLOW,
-                colorize
-            )
-        );
-        for entity in &result.entities {
+    let refused = gate_refused("stdout", &masked, &session, colorize);
+    if !refused {
+        println!("{masked}");
+    }
+    if !json {
+        eprintln!("{}", paint("[mask check]", DIM, colorize));
+        eprintln!("{}", render_check(&masked, &result, colorize));
+        if let Some(line) = judge_line(&stats, colorize) {
+            eprintln!("{line}");
+        }
+        if let Some(explanations) = explanations {
+            eprintln!("{}", paint("[explain]", DIM, colorize));
+            eprintln!("{}", render_explain(&explanations));
+            // Opt-in and local only: no log and no report ever carries a raw
+            // value. Printed to stderr so stdout stays the pipeable masked text.
             eprintln!(
-                "  {} {} ({}..{})",
-                paint(&entity.text, YELLOW, colorize),
-                type_ja(entity.kind),
-                entity.start,
-                entity.end
+                "{}",
+                paint(
+                    "[mask check] explain — raw values (local only)",
+                    YELLOW,
+                    colorize
+                )
             );
+            for entity in &result.entities {
+                eprintln!(
+                    "  {} {} ({}..{})",
+                    paint(&entity.text, YELLOW, colorize),
+                    type_ja(entity.kind),
+                    entity.start,
+                    entity.end
+                );
+            }
         }
     }
-    Ok(0)
+    Ok(if refused { 1 } else { 0 })
 }
 
 fn cmd_audit(
     files: &[PathBuf],
     strict: bool,
     no_output: bool,
-    config: &GatewayConfig,
+    config: &Config,
+    interactive: bool,
     colorize: bool,
 ) -> Result<i32> {
     let inputs = read_audit_inputs(files)?;
-    let mut session = session_for(config)?;
+    let mut session = session_for(config, interactive)?;
     let multiple = inputs.len() > 1;
     let mut suspicious = 0usize;
+    let mut refused = false;
     for (label, text) in &inputs {
+        // `audit` is the review surface, so it masks what a detector claimed and
+        // reports the rest: a likely miss has to stay visible in the output for
+        // the line number next to it to mean anything. The gross-over-mask
+        // entrance is the quick mask and the export.
         let (masked, result) = session.masked(text)?;
         let hints = scan_suspicions(text, &result);
         suspicious += hints.len();
         if !no_output {
-            if multiple {
-                println!("==> {label} <==");
-            }
-            println!("{masked}");
-            if multiple {
-                println!();
+            if gate_refused(label, &masked, &session, colorize) {
+                refused = true;
+            } else {
+                if multiple {
+                    println!("==> {label} <==");
+                }
+                println!("{masked}");
+                if multiple {
+                    println!();
+                }
             }
         }
         eprintln!("{}", render_audit(label, text, &result, &hints, colorize));
+    }
+    if let Some(line) = judge_line(&session.judge_stats(), colorize) {
+        eprintln!("{line}");
+    }
+    if refused {
+        return Ok(1);
     }
     if strict && suspicious > 0 {
         return Ok(1);
@@ -1320,7 +917,7 @@ fn read_audit_inputs(files: &[PathBuf]) -> Result<Vec<(String, String)>> {
 
 /// Where `mask dict ...` reads and writes: `--file`, then `[mask].dictionary`,
 /// then the working-directory convention `./dictionary.tsv`.
-fn dictionary_path(config: &GatewayConfig, file: Option<&Path>) -> PathBuf {
+fn dictionary_path(config: &Config, file: Option<&Path>) -> PathBuf {
     file.map(Path::to_path_buf)
         .or_else(|| config.dictionary_path.clone())
         .unwrap_or_else(|| PathBuf::from("dictionary.tsv"))
@@ -1330,7 +927,7 @@ fn cmd_dict_add(
     term: &str,
     kind: &str,
     file: Option<&Path>,
-    config: &GatewayConfig,
+    config: &Config,
     colorize: bool,
 ) -> Result<i32> {
     let Some(kind) = EntityType::from_name(kind) else {
@@ -1370,20 +967,16 @@ fn cmd_dict_add(
     );
     match config.dictionary_path.as_deref() {
         None => eprintln!(
-            "note: mask.toml has no [mask].dictionary — add `dictionary = \"{}\"` so the gateway loads this file",
+            "note: mask.toml has no [mask].dictionary — add `dictionary = \"{}\"` so the tool loads this file",
             path.display()
         ),
         Some(configured) if !same_file(configured, &path) => eprintln!(
-            "note: the gateway watches {}; this edit is not live. Pass --file to match",
+            "note: mask.toml points at {}; this edit is in a different file",
             configured.display()
         ),
         Some(_) => eprintln!(
             "{}",
-            paint(
-                "[mask] a running gateway merges additions on the next request; removals take effect on restart",
-                DIM,
-                colorize
-            )
+            paint("[mask] the next run picks this up", DIM, colorize)
         ),
     }
     Ok(0)
@@ -1397,10 +990,16 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn cmd_dict_list(file: Option<&Path>, config: &GatewayConfig, colorize: bool) -> Result<i32> {
+fn cmd_dict_list(file: Option<&Path>, config: &Config, colorize: bool) -> Result<i32> {
     let path = dictionary_path(config, file);
-    let dictionary = UserDictionary::load(&path)
-        .with_context(|| format!("cannot load dictionary {}", path.display()))?;
+    let dictionary = match UserDictionary::load(&path) {
+        Ok(dictionary) => dictionary,
+        // Listing is the one command where "no file yet" is an answer.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => UserDictionary::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot load dictionary {}", path.display()))
+        }
+    };
     if dictionary.is_empty() {
         eprintln!("(no terms in {})", path.display());
         return Ok(0);
@@ -1421,7 +1020,7 @@ fn cmd_dict_list(file: Option<&Path>, config: &GatewayConfig, colorize: bool) ->
     Ok(0)
 }
 
-fn cmd_dict_check(file: Option<&Path>, config: &GatewayConfig, colorize: bool) -> Result<i32> {
+fn cmd_dict_check(file: Option<&Path>, config: &Config, colorize: bool) -> Result<i32> {
     let path = dictionary_path(config, file);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1440,7 +1039,7 @@ fn cmd_dict_check(file: Option<&Path>, config: &GatewayConfig, colorize: bool) -
         eprintln!(
             "{}",
             paint(
-                "[mask] skipped lines would be ignored by the gateway; fix them or they never mask",
+                "[mask] skipped lines are ignored; fix them or they never mask",
                 YELLOW,
                 colorize
             )
@@ -1601,7 +1200,8 @@ pub fn masked_path(path: &Path) -> PathBuf {
 fn cmd_quick_mask(
     args: &[String],
     flags: &QuickFlags,
-    config: &GatewayConfig,
+    config: &Config,
+    interactive: bool,
     colorize: bool,
 ) -> Result<i32> {
     // `mask DIR DST` is the cp-shaped export. A directory can never be
@@ -1610,7 +1210,14 @@ fn cmd_quick_mask(
     if args.len() == 2 && !flags.text && !flags.stdout {
         let src = Path::new(&args[0]);
         if src.is_dir() {
-            return cmd_export(src, Path::new(&args[1]), flags, config, colorize);
+            return cmd_export(
+                src,
+                Path::new(&args[1]),
+                flags,
+                config,
+                interactive,
+                colorize,
+            );
         }
     }
     if args.len() == 1 && !flags.text && Path::new(&args[0]).is_dir() {
@@ -1638,8 +1245,9 @@ fn cmd_quick_mask(
         }
         _ => Vec::new(),
     };
-    let mut session = session_for(config)?;
+    let mut session = session_for(config, interactive)?;
     let mut suspicious = 0usize;
+    let mut refused = false;
     if !files.is_empty() && !flags.stdout && !flags.force {
         // Refuse before masking anything: a stale `_masked` file is a delivery
         // mistake, and half a run would leave the rest missing.
@@ -1673,6 +1281,9 @@ fn cmd_quick_mask(
             }
             let (masked, result, hints) = session.masked_conservatively(&text)?;
             suspicious += hints.len();
+            if gate_refused("stdout", &masked, &session, colorize) {
+                return Ok(1);
+            }
             println!("{masked}");
             eprintln!(
                 "{}",
@@ -1688,6 +1299,9 @@ fn cmd_quick_mask(
             };
             let (masked, result, hints) = session.masked_conservatively(&text)?;
             suspicious += hints.len();
+            if gate_refused("stdout", &masked, &session, colorize) {
+                return Ok(1);
+            }
             println!("{masked}");
             eprintln!(
                 "{}",
@@ -1699,11 +1313,14 @@ fn cmd_quick_mask(
             for path in &files {
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("cannot read {}", path.display()))?;
-                let (masked, result) = session.masked(&text)?;
-                let hints = scan_suspicions(&text, &result);
+                let (masked, result, hints) = session.masked_conservatively(&text)?;
                 suspicious += hints.len();
                 let label = path.display().to_string();
                 let target = masked_path(path);
+                if gate_refused(&target.display().to_string(), &masked, &session, colorize) {
+                    refused = true;
+                    continue;
+                }
                 if flags.stdout {
                     if multiple {
                         println!("==> {label} <==");
@@ -1726,7 +1343,13 @@ fn cmd_quick_mask(
             }
         }
     }
+    if let Some(line) = judge_line(&session.judge_stats(), colorize) {
+        eprintln!("{line}");
+    }
     eprintln!("{}", one_way_note(colorize));
+    if refused {
+        return Ok(1);
+    }
     if flags.strict && suspicious > 0 {
         eprintln!(
             "{}",
@@ -1746,11 +1369,12 @@ fn cmd_quick_mask(
 /// `check` and `audit` are dry runs, so the property is invisible there. A file
 /// someone keeps and shares is not, and the mapping table that could restore it
 /// dies with the process — by design (a `_masked` file needs no table, and no
-/// table is left on disk to leak).
+/// table is left on disk to leak). `mask <src> <dst>` is the entrance that keeps
+/// the way back, because it records its table in the vault.
 fn one_way_note(colorize: bool) -> String {
     paint(
         "  one-way: this table lives in this process only — the masked text cannot be restored. \
-         `mask chat` or a harness pointed at `mask serve` is the route that keeps the way back.",
+         `mask RAW/ WORK/` (with a vault) is the route that keeps the way back.",
         DIM,
         colorize,
     )
@@ -1856,17 +1480,11 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 struct SetupOptions {
     check: bool,
     force: bool,
-    print_env: bool,
-    upstream: Option<String>,
     allow_agent_host: bool,
-    no_prompt: bool,
     vault: bool,
     vault_path: Option<PathBuf>,
     import: Option<PathBuf>,
 }
-
-/// Default upstream for a new config, same as `GatewayConfig::default()`.
-const DEFAULT_UPSTREAM_BASE: &str = "https://api.openai.com/v1";
 
 /// Environment variables reqwest reads for its system proxy support. Reported
 /// as set/unset only: a proxy URL may carry credentials.
@@ -1884,34 +1502,14 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             colorize,
         );
     }
-    // The file this writes holds the upstream key, so it is a human's action
-    // for the same reason `mask serve` is. Checked before any file is read.
-    refuse_agent_host_for(
+    refuse_agent_host(
         "write the config",
-        &GatewayConfig::from_env(),
+        &Config::from_env(),
         opts.allow_agent_host,
     )?;
 
     let target = setup_target(config)?;
     if target.exists() && !opts.force {
-        // `--print-env` asks a question about the config that is already there,
-        // so it answers without writing anything: the client token lives in
-        // that file, and this is the operator taking their own copy of it.
-        if opts.print_env {
-            let existing = GatewayConfig::load(Some(&target))?;
-            for line in harness_exports(&endpoint(&existing), &existing.gateway_token) {
-                println!("{line}");
-            }
-            eprintln!(
-                "{}",
-                paint(
-                    &format!("[mask setup] {} left untouched", target.display()),
-                    DIM,
-                    colorize
-                )
-            );
-            return Ok(0);
-        }
         eprintln!(
             "{}",
             paint(
@@ -1924,36 +1522,10 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             )
         );
         eprintln!(
-            "hint: `mask setup --check` validates it without printing a value; `--print-env` prints the client exports; `--force` regenerates it"
+            "hint: `mask setup --check` validates it without writing; `--force` regenerates it"
         );
         return Ok(1);
     }
-
-    // A regeneration must not lose the secret the operator already has.
-    let kept_key = std::fs::read_to_string(&target)
-        .ok()
-        .and_then(|text| GatewayConfig::from_toml(&text).ok())
-        .map(|old| (old.upstream_api_key, old.gateway_token))
-        .unwrap_or_default();
-    let (kept_key, kept_token) = kept_key;
-
-    let answers = ask_upstream(
-        opts.upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM_BASE),
-        &kept_key,
-        opts.no_prompt,
-        colorize,
-    )?;
-    // A URL that cannot work is a usage error (2), whether it came from a
-    // prompt or from `--upstream`, and nothing is written for it.
-    if let Err(message) = check_upstream_url(&answers.base_url) {
-        eprintln!("error: {message}");
-        return Ok(2);
-    }
-    let token = if kept_token.is_empty() {
-        mint_client_token()?
-    } else {
-        kept_token
-    };
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1963,7 +1535,7 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
         .with_context(|| format!("cannot create {}", parent.display()))?;
     let dictionary = absolute_path(&parent.join("dictionary.tsv"));
 
-    let config_text = setup_config_text(&answers.base_url, &answers.api_key, &token, &dictionary);
+    let config_text = setup_config_text(&dictionary);
     write_file_atomic(&target, &config_text, 0o600)?;
     // Never overwritten, not even by --force: it holds the operator's own terms
     // and `mask dict add` wrote them.
@@ -1984,26 +1556,6 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             paint(&target.display().to_string(), DIM, colorize)
         ),
         format!(
-            "  upstream        {}",
-            paint(&answers.base_url, DIM, colorize)
-        ),
-        format!(
-            "{} upstream key    {}",
-            light(!answers.api_key.is_empty(), colorize),
-            match answers.key_source {
-                KeySource::Prompted => "set (read from the terminal; never printed)".to_string(),
-                KeySource::Kept => "kept from the previous config (never printed)".to_string(),
-                KeySource::Empty => paint(
-                    &format!(
-                        "empty — paste it into {} (or set MASK_UPSTREAM_API_KEY)",
-                        target.display()
-                    ),
-                    YELLOW,
-                    colorize
-                ),
-            }
-        ),
-        format!(
             "{} dictionary      {}{}",
             light(true, colorize),
             paint(&dictionary.display().to_string(), DIM, colorize),
@@ -2013,16 +1565,12 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
                 format!("  (left as it was, {terms} terms)")
             }
         ),
-        format!(
-            "  client token    {}  (hand this to clients as their API key)",
-            paint(&token, BOLD, colorize)
-        ),
         format!("  proxy env       {}", proxy_env_summary(colorize)),
     ];
-    // The "it works" line: the same detector the gateway runs, on a fixed
-    // sample, with no network and no upstream key involved. Parsed from the
-    // text that was just written, so what gets verified is the real file.
-    match GatewayConfig::from_toml(&config_text)
+    // The "it works" line: the same detector the commands run, on a fixed
+    // sample, with no network involved. Parsed from the text that was just
+    // written, so what gets verified is the real file.
+    match Config::from_toml(&config_text)
         .map_err(|error| format!("{error:#}"))
         .and_then(|config| masking_canary(&config).map_err(|error| format!("{error:#}")))
     {
@@ -2040,70 +1588,34 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             paint(&format!("not verified: {reason}"), RED, colorize)
         )),
     }
-    let base = endpoint(&GatewayConfig::from_env());
-    // `--print-env` is for `mask setup --print-env >> ~/.profile`: stdout then
-    // carries the export lines and nothing else, so a pipe stays usable.
-    if opts.print_env {
-        eprintln!("{}", lines.join("\n"));
-        for line in harness_exports(&base, &token) {
-            println!("{line}");
-        }
-    } else {
-        println!("{}", lines.join("\n"));
-    }
+    lines.push(judge_check_line(&Config::from_env(), colorize).render(colorize));
+    println!("{}", lines.join("\n"));
     eprintln!("{}", paint("[mask setup] next", DIM, colorize));
-    if answers.api_key.is_empty() {
-        eprintln!("  1. paste the upstream key:  $EDITOR {}", target.display());
-    } else {
-        eprintln!("  1. upstream key: set — nothing to paste");
-    }
     eprintln!(
-        "  2. verify without printing a value:  mask setup --check{}",
+        "  1. verify without printing a value:  mask setup --check{}",
         if config.is_some() {
             " --config <same path>"
         } else {
             ""
         }
     );
-    eprintln!("  3. start the gateway from this terminal:  mask serve");
-    eprintln!(
-        "  4. point a harness at it (`mask setup --print-env` prints these as export lines):"
-    );
-    for line in harness_exports(&base, &token) {
-        eprintln!("     {line}");
-    }
+    eprintln!("  2. register the names your documents use:  mask dict add <term> --type person");
+    eprintln!("  3. optional, and local only: uncomment [judge] to have a local AI check");
+    eprintln!("     the ambiguous candidates instead of masking all of them");
     Ok(0)
-}
-
-/// Where the upstream key in the new config came from.
-#[derive(Debug, PartialEq, Eq)]
-pub enum KeySource {
-    /// Typed into a hidden prompt on the operator's terminal.
-    Prompted,
-    /// Carried over from the config being regenerated.
-    Kept,
-    /// Nothing to write: the file says how to add one.
-    Empty,
-}
-
-struct UpstreamAnswers {
-    base_url: String,
-    api_key: String,
-    key_source: KeySource,
 }
 
 /// The fixed sample the canary masks. Synthetic on purpose: proving that
 /// masking works must not require — or reveal — anything of the operator's.
 const CANARY_SAMPLE: &str = "山田太郎さんに 090-1234-5678 で連絡する";
 
-/// Mask the sample through the same detector the gateway uses.
+/// Mask the sample through the same detector the commands use.
 ///
 /// This is what makes "it works" observable at setup time: detection is local,
-/// so it needs no key, no network and no running gateway. It fails closed — a
-/// sample that comes back with a real value still in it is a failure, not a
-/// warning.
-fn masking_canary(config: &GatewayConfig) -> Result<(String, usize)> {
-    let mut session = session_for(config)?;
+/// so it needs no key and no network. It fails closed — a sample that comes back
+/// with a real value still in it is a failure, not a warning.
+fn masking_canary(config: &Config) -> Result<(String, usize)> {
+    let mut session = session_for(config, false)?;
     let (masked, result) = session.masked(CANARY_SAMPLE)?;
     if masked.contains("山田太郎") || masked.contains("090-1234-5678") {
         bail!("the sample came back unmasked; rules or dictionary are not being applied");
@@ -2114,233 +1626,11 @@ fn masking_canary(config: &GatewayConfig) -> Result<(String, usize)> {
     Ok((masked, result.entities.len()))
 }
 
-/// Ask for the two upstream values on the operator's terminal.
-///
-/// The key is read with echo off, from `/dev/tty` rather than stdin, so it
-/// never travels through a pipe, a shell history, `ps`, or a log. When there is
-/// no terminal to ask on (a pipe, CI, Windows), the scaffold is written with an
-/// empty key and the file says how to add one — never read with echo on.
-fn ask_upstream(
-    default_base: &str,
-    kept_key: &str,
-    no_prompt: bool,
-    colorize: bool,
-) -> Result<UpstreamAnswers> {
-    if no_prompt || !terminal_ready() {
-        return Ok(UpstreamAnswers {
-            base_url: default_base.to_string(),
-            api_key: kept_key.to_string(),
-            key_source: if kept_key.is_empty() {
-                KeySource::Empty
-            } else {
-                KeySource::Kept
-            },
-        });
-    }
-    let prompt = format!("upstream base_url [{default_base}]: ");
-    let base_url = match prompt_line(&prompt)? {
-        Some(line) if !line.trim().is_empty() => line.trim().to_string(),
-        _ => default_base.to_string(),
-    };
-    let hint = if kept_key.is_empty() {
-        "upstream api_key (hidden, Enter to add it later): "
-    } else {
-        "upstream api_key (hidden, Enter keeps the current key): "
-    };
-    let typed = prompt_secret(hint)?.unwrap_or_default();
-    let (api_key, key_source) = classify_key(&typed, kept_key);
-    eprintln!(
-        "{}",
-        paint(
-            &format!(
-                "[mask setup] upstream key {}",
-                match key_source {
-                    KeySource::Prompted => "read from the terminal (never echoed, never logged)",
-                    KeySource::Kept => "kept from the existing config",
-                    KeySource::Empty => "left empty — add it to the file when you are ready",
-                }
-            ),
-            DIM,
-            colorize
-        )
-    );
-    Ok(UpstreamAnswers {
-        base_url,
-        api_key,
-        key_source,
-    })
-}
-
-/// Which key a new config gets, and where it came from.
-///
-/// The whole decision, with no terminal in it: a typed key wins, a blank answer
-/// keeps what the file already had, and nothing at all stays empty. Everything
-/// else in [`ask_upstream`] is the terminal plumbing around this answer.
-pub fn classify_key(typed: &str, kept: &str) -> (String, KeySource) {
-    let typed = typed.trim();
-    if !typed.is_empty() {
-        return (typed.to_string(), KeySource::Prompted);
-    }
-    if kept.is_empty() {
-        (String::new(), KeySource::Empty)
-    } else {
-        (kept.to_string(), KeySource::Kept)
-    }
-}
-
-/// Whether there is a terminal to ask on. Asking is never attempted otherwise:
-/// a prompt read from a pipe would put the key in a shell pipeline.
-#[cfg(unix)]
-fn terminal_ready() -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .is_ok()
-}
-
-#[cfg(not(unix))]
-fn terminal_ready() -> bool {
-    // No portable way to turn echo off, and reading a key with echo on is worse
-    // than asking the operator to paste it into the file.
-    false
-}
-
-/// Read one line from the terminal (echo as usual).
-#[cfg(unix)]
-fn prompt_line(prompt: &str) -> Result<Option<String>> {
-    use std::io::{BufRead, Write};
-
-    let Ok(mut tty) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-    else {
-        return Ok(None);
-    };
-    write!(tty, "{prompt}")?;
-    tty.flush()?;
-    let mut reader = std::io::BufReader::new(tty);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Ok(None);
-    }
-    Ok(Some(line))
-}
-
-/// Read one line from the terminal with echo off.
-///
-/// If echo cannot be turned off, this fails instead of reading: an echoed key
-/// is on the terminal's scrollback, in a screen share, in a recording. The
-/// guard restores echo even when the read fails.
-#[cfg(unix)]
-fn prompt_secret(prompt: &str) -> Result<Option<String>> {
-    use std::io::{BufRead, Write};
-
-    let Ok(tty) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-    else {
-        return Ok(None);
-    };
-    let mut out = tty
-        .try_clone()
-        .context("cannot use the terminal for input")?;
-    write!(out, "{prompt}")?;
-    out.flush()?;
-    let echo_off = EchoOff::disable()?;
-    let mut reader = std::io::BufReader::new(tty);
-    let mut line = String::new();
-    let read = reader.read_line(&mut line);
-    drop(echo_off);
-    let _ = writeln!(out);
-    let _ = out.flush();
-    read.context("cannot read the terminal")?;
-    Ok(Some(line))
-}
-
-#[cfg(not(unix))]
-fn prompt_line(_prompt: &str) -> Result<Option<String>> {
-    Ok(None)
-}
-
-#[cfg(not(unix))]
-fn prompt_secret(_prompt: &str) -> Result<Option<String>> {
-    Ok(None)
-}
-
-/// Turns terminal echo off for as long as it lives.
-///
-/// Unix only: where there is no `/dev/tty` to configure the read happens with
-/// echo on and says so, so there is no guard to own on those platforms.
-#[cfg(unix)]
-struct EchoOff;
-
-#[cfg(unix)]
-impl EchoOff {
-    fn disable() -> Result<Self> {
-        stty(&["-echo"])?;
-        Ok(EchoOff)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        let _ = stty(&["echo"]);
-    }
-}
-
-#[cfg(unix)]
-fn stty(args: &[&str]) -> Result<()> {
-    let tty = std::fs::File::open("/dev/tty").context("no terminal to configure")?;
-    let status = std::process::Command::new("stty")
-        .args(args)
-        .stdin(tty)
-        .status()
-        .context("cannot run stty to control terminal echo")?;
-    if !status.success() {
-        bail!("cannot control terminal echo (stty {args:?} failed)");
-    }
-    Ok(())
-}
-
-/// Harness export lines for copy-paste. Nothing is edited on the client side:
-/// those settings belong to the user.
-///
-/// With no `gateway.token`, an empty API key would be worse than useless (a
-/// harness may reject it, or the reader may paste it over a real one), so the
-/// key lines become a comment that says why no credential is needed.
-fn harness_exports(base: &str, token: &str) -> Vec<String> {
-    let key = |name: &str| {
-        if token.is_empty() {
-            format!(
-                "# {name}: gateway.token is not set (loopback only), so no credential is needed"
-            )
-        } else {
-            format!("export {name}={token}")
-        }
-    };
-    vec![
-        format!("export ANTHROPIC_BASE_URL={base}"),
-        key("ANTHROPIC_API_KEY"),
-        format!("export OPENAI_BASE_URL={base}/v1"),
-        key("OPENAI_API_KEY"),
-    ]
-}
-
-/// Where clients reach a gateway running with this config.
-fn endpoint(config: &GatewayConfig) -> String {
-    format!("http://{}:{}", config.host, config.port)
-}
-
 const SETUP_DICTIONARY_STUB: &str = "\
 # mask dictionary: <term>\\t<type>, one term per line.
 #
-# `mask dict add <term> --type person` appends here, and a running gateway
-# merges the addition on the next request. Anything the detector misses
-# (`mask audit` points at the likely ones) belongs here.
+# `mask dict add <term> --type person` appends here. Anything the detector
+# misses (`mask audit` points at the likely ones) belongs here.
 ";
 
 /// Where `mask setup` writes: the config already in use, else the operator's
@@ -2358,11 +1648,11 @@ pub fn setup_target(explicit: Option<&Path>) -> Result<PathBuf> {
             return Ok(PathBuf::from(trimmed));
         }
     }
-    let user = crate::gateway::config::user_config_path();
+    let user = crate::config::user_config_path();
     if let Some(path) = user.as_deref().filter(|path| path.exists()) {
         return Ok(path.to_path_buf());
     }
-    let local = PathBuf::from(crate::gateway::config::DEFAULT_CONFIG_NAME);
+    let local = PathBuf::from(crate::config::DEFAULT_CONFIG_NAME);
     if local.exists() {
         return Ok(local);
     }
@@ -2376,66 +1666,6 @@ fn absolute_path(path: &Path) -> PathBuf {
     std::env::current_dir()
         .map(|cwd| cwd.join(path))
         .unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// 32 bytes from the OS CSPRNG, base64: a client token long enough that the
-/// only way in is the copy the operator hands out.
-fn mint_client_token() -> Result<String> {
-    use base64::Engine as _;
-
-    let mut bytes = [0u8; 32];
-    getrandom::getrandom(&mut bytes).context("OS CSPRNG unavailable")?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-/// Shape of an upstream base URL, without ever reproducing the URL.
-#[derive(Debug, PartialEq, Eq)]
-pub enum UrlShape {
-    /// http(s), a host, and whether credentials sit in the userinfo part.
-    Ok {
-        tls: bool,
-        userinfo: bool,
-    },
-    /// Something else — `ftp://`, a bare host, a relative path.
-    NotHttp,
-    Empty,
-}
-
-pub fn upstream_url_shape(url: &str) -> UrlShape {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return UrlShape::Empty;
-    }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return UrlShape::NotHttp;
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return UrlShape::NotHttp;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return UrlShape::NotHttp;
-    }
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    if host.is_empty() {
-        return UrlShape::NotHttp;
-    }
-    UrlShape::Ok {
-        tls: scheme == "https",
-        userinfo: authority.contains('@'),
-    }
-}
-
-pub fn check_upstream_url(url: &str) -> Result<(), String> {
-    match upstream_url_shape(url) {
-        UrlShape::Ok { .. } => Ok(()),
-        UrlShape::Empty => Err("the upstream base URL is empty; pass --upstream <url>".to_string()),
-        UrlShape::NotHttp => Err(
-            "the upstream base URL must start with http:// or https:// — pass --upstream <url>"
-                .to_string(),
-        ),
-    }
 }
 
 /// One `mask` executable found on `PATH`, with what it answers to `--version`.
@@ -2592,7 +1822,7 @@ pub fn render_update(
     }
     if let Some(first) = entries.first().filter(|entry| !entry.current) {
         // Only a *different* version is a problem: a dev tree running
-        // `target/debug/mask` while an identical 1.0.1 sits on PATH is the
+        // `target/debug/mask` while an identical 2.0.0 sits on PATH is the
         // expected state, not a stale copy.
         if first.version.as_deref() != Some(installed) {
             lines.push(String::new());
@@ -2640,11 +1870,9 @@ async fn cmd_update(offline: bool, json: bool, timeout: f64, colorize: bool) -> 
             Err(error) => lookup_error = Some(format!("{error:#}")),
         }
     }
-    let up_to_date = match (&latest, offline) {
-        (Some(latest), _) => Some(!is_behind(&installed, latest)),
-        (None, true) => None,
-        (None, false) => None,
-    };
+    let up_to_date = latest
+        .as_deref()
+        .map(|latest| !is_behind(&installed, latest));
     if json {
         let paths: Vec<Value> = entries
             .iter()
@@ -2753,31 +1981,37 @@ pub struct CheckLine {
     pub detail: String,
 }
 
-/// The doctor's report (pure). Counts, names and booleans only: `/status` makes
-/// the same promise, and this panel is meant to be pasteable into an issue.
+impl CheckLine {
+    fn render(&self, colorize: bool) -> String {
+        format!(
+            "{} {:<14}{}",
+            light(self.ok, colorize),
+            self.label,
+            self.detail
+        )
+    }
+}
+
+/// The doctor's report (pure). Counts, names and booleans only, and no value:
+/// this panel is meant to be pasteable into an issue.
 pub fn render_setup_check(path: &Path, lines: &[CheckLine], colorize: bool) -> String {
     let mut out = vec![format!(
         "mask setup --check — {}",
         paint(&path.display().to_string(), DIM, colorize)
     )];
     for line in lines {
-        out.push(format!(
-            "{} {:<14}{}",
-            light(line.ok, colorize),
-            line.label,
-            line.detail
-        ));
+        out.push(line.render(colorize));
     }
     let problems = lines.iter().filter(|line| !line.ok).count();
     out.push(String::new());
     out.push(if problems == 0 {
         format!(
-            "{} nothing to fix — `mask serve` will start from this file",
+            "{} nothing to fix — every command reads this file",
             light(true, colorize)
         )
     } else {
         format!(
-            "{} {problems} thing{} to fix before `mask serve` behaves",
+            "{} {problems} thing{} to fix",
             light(false, colorize),
             if problems == 1 { "" } else { "s" }
         )
@@ -2953,12 +2187,8 @@ fn cmd_setup_vault(
     colorize: bool,
 ) -> Result<i32> {
     // The vault holds the re-identification key, so creating it is a human's
-    // action for the same reason `mask serve` is.
-    refuse_agent_host_for(
-        "create the vault",
-        &GatewayConfig::from_env(),
-        allow_agent_host,
-    )?;
+    // action: one process, one passphrase, one sealed table.
+    refuse_agent_host("create the vault", &Config::from_env(), allow_agent_host)?;
     let vault = vault_at(dir);
     let mut passphrase = None;
     if vault.exists() {
@@ -3068,10 +2298,11 @@ fn cmd_export(
     src: &Path,
     dst: &Path,
     flags: &QuickFlags,
-    config: &GatewayConfig,
+    config: &Config,
+    interactive: bool,
     colorize: bool,
 ) -> Result<i32> {
-    refuse_agent_host_for(
+    refuse_agent_host(
         "export a masked working copy",
         config,
         flags.allow_agent_host,
@@ -3094,7 +2325,7 @@ fn cmd_export(
             return Ok(1);
         }
     };
-    let mut session = session_for(config)?;
+    let mut session = session_for(config, interactive)?;
     // Allocate this export's ids against the vault, not against a fresh
     // shuffle: every binding the vault already holds is imported first, so an id
     // it owns is never handed to a different value and the copy we are about to
@@ -3103,7 +2334,7 @@ fn cmd_export(
     if let Err(clash) = crate::export::bind_against_vault(&mut session, &table) {
         eprintln!("error: {clash}");
         eprintln!(
-            "hint: the vault's own table is inconsistent; nothing was exported. `mask export` \
+            "hint: the vault's own table is inconsistent; nothing was exported. The export \
              refuses rather than write a copy that could restore to the wrong person"
         );
         return Ok(1);
@@ -3112,6 +2343,7 @@ fn cmd_export(
         copy_unknown: flags.copy_unknown,
         force: flags.force,
         ocr_models: config.ocr_models.as_deref(),
+        ocr_engine: None,
     };
     let report = match crate::export::export_tree(&mut session, src, dst, &options) {
         Ok(report) => report,
@@ -3146,6 +2378,9 @@ fn cmd_export(
     vault.relock();
 
     render_export_report(&report, added, table.records.len(), dst, colorize);
+    if let Some(line) = judge_line(&session.judge_stats(), colorize) {
+        eprintln!("{line}");
+    }
     if flags.strict && !report.is_clean() {
         eprintln!(
             "{}",
@@ -3229,10 +2464,10 @@ struct RestoreOptions {
     allow_agent_host: bool,
 }
 
-fn cmd_restore(opts: RestoreOptions, config: &GatewayConfig, colorize: bool) -> Result<i32> {
+fn cmd_restore(opts: RestoreOptions, config: &Config, colorize: bool) -> Result<i32> {
     // Restoring is the human's side of the vault: it produces the values
-    // themselves, so it belongs to a human's terminal exactly as `serve` does.
-    refuse_agent_host_for("restore the mapping table", config, opts.allow_agent_host)?;
+    // themselves, so it belongs to a human's terminal.
+    refuse_agent_host("restore the mapping table", config, opts.allow_agent_host)?;
     let vault = vault_at(opts.vault_path.as_deref());
     if !vault.exists() {
         eprintln!("error: no vault at {}", vault.dir().display());
@@ -3325,7 +2560,7 @@ fn cmd_restore(opts: RestoreOptions, config: &GatewayConfig, colorize: bool) -> 
 }
 
 fn cmd_setup_check(config: Option<&Path>, colorize: bool) -> Result<i32> {
-    let resolved = match GatewayConfig::resolve_path(config) {
+    let resolved = match Config::resolve_path(config) {
         Ok(resolved) => resolved,
         Err(error) => {
             eprintln!("error: {error:#}");
@@ -3339,7 +2574,7 @@ fn cmd_setup_check(config: Option<&Path>, colorize: bool) -> Result<i32> {
         eprintln!("hint: run `mask setup` from your own terminal to write one");
         return Ok(1);
     };
-    let loaded = match GatewayConfig::load(config) {
+    let loaded = match Config::load(config) {
         Ok(config) => config,
         Err(error) => {
             let lines = [CheckLine {
@@ -3351,94 +2586,15 @@ fn cmd_setup_check(config: Option<&Path>, colorize: bool) -> Result<i32> {
             return Ok(1);
         }
     };
-    let mut lines: Vec<CheckLine> = Vec::new();
-    lines.push(CheckLine {
+    let mut lines: Vec<CheckLine> = vec![CheckLine {
         label: "file",
         ok: true,
         detail: file_mode_detail(&path),
-    });
-    lines.push(match upstream_url_shape(&loaded.upstream_base_url) {
-        UrlShape::Ok { tls, userinfo } => CheckLine {
-            label: "upstream url",
-            ok: !userinfo,
-            detail: format!(
-                "{}{}",
-                if tls {
-                    "https"
-                } else {
-                    "http — plaintext (fine on loopback, a downgrade off it)"
-                },
-                if userinfo {
-                    " with credentials in the URL; move them to MASK_UPSTREAM_API_KEY"
-                } else {
-                    ", no userinfo"
-                }
-            ),
-        },
-        UrlShape::Empty => CheckLine {
-            label: "upstream url",
-            ok: false,
-            detail: "empty — `mask serve` would send requests nowhere".to_string(),
-        },
-        UrlShape::NotHttp => CheckLine {
-            label: "upstream url",
-            ok: false,
-            detail: "not http:// or https://".to_string(),
-        },
-    });
-    lines.push(CheckLine {
-        label: "upstream key",
-        ok: !loaded.upstream_api_key.is_empty(),
-        detail: if loaded.upstream_api_key.is_empty() {
-            "not set — paste it into the file or set MASK_UPSTREAM_API_KEY".to_string()
-        } else {
-            "set (never printed)".to_string()
-        },
-    });
-    lines.push(CheckLine {
-        label: "gateway token",
-        ok: true,
-        detail: if loaded.gateway_token.is_empty() {
-            "not set — loopback only, no client authentication".to_string()
-        } else {
-            format!("set ({} chars)", loaded.gateway_token.len())
-        },
-    });
+    }];
     lines.push(dictionary_check_line(&loaded));
     lines.push(masking_check_line(&loaded));
+    lines.push(judge_check_line(&loaded, colorize));
     lines.push(images_check_line(&loaded));
-    lines.push(CheckLine {
-        label: "agent guard",
-        ok: loaded.agent_host_guard,
-        detail: if loaded.agent_host_guard {
-            "on — `mask serve`/`mask setup` refuse an agent's shell".to_string()
-        } else {
-            "off — an agent's shell may start the gateway".to_string()
-        },
-    });
-    lines.push(CheckLine {
-        label: "admin channel",
-        ok: loaded.admin_require_human && !loaded.admin_allow_remote,
-        detail: match (loaded.admin_require_human, loaded.admin_allow_remote) {
-            (true, false) => "human only — export/import need the terminal token".to_string(),
-            (true, true) => {
-                "human only, but reachable off loopback (admin_allow_remote)".to_string()
-            }
-            (false, _) => {
-                "off — export/import need no operator token (admin_require_human = false)"
-                    .to_string()
-            }
-        },
-    });
-    lines.push(CheckLine {
-        label: "leak gate",
-        ok: loaded.leak_gate.is_active(),
-        detail: if loaded.leak_gate.is_active() {
-            "block — a request that still holds a real value is refused".to_string()
-        } else {
-            "warn — a detected value is logged and then sent".to_string()
-        },
-    });
     lines.push(CheckLine {
         label: "proxy env",
         ok: true,
@@ -3489,7 +2645,7 @@ fn file_mode_detail(path: &Path) -> String {
     }
 }
 
-fn dictionary_check_line(config: &GatewayConfig) -> CheckLine {
+fn dictionary_check_line(config: &Config) -> CheckLine {
     let Some(path) = config.dictionary_path.as_deref() else {
         return CheckLine {
             label: "dictionary",
@@ -3530,14 +2686,12 @@ fn dictionary_check_line(config: &GatewayConfig) -> CheckLine {
 ///
 /// It runs the real detector on the fixed sample, so the answer is a
 /// demonstration rather than a reading of settings.
-fn masking_check_line(config: &GatewayConfig) -> CheckLine {
+fn masking_check_line(config: &Config) -> CheckLine {
     match masking_canary(config) {
         Ok((masked, entities)) => CheckLine {
             label: "masking",
             ok: true,
-            detail: format!(
-                "works — sample → 「{masked}」  ({entities} entities, no network, no key)"
-            ),
+            detail: format!("works — sample → 「{masked}」  ({entities} entities, no network)"),
         },
         Err(error) => CheckLine {
             label: "masking",
@@ -3547,53 +2701,94 @@ fn masking_check_line(config: &GatewayConfig) -> CheckLine {
     }
 }
 
-fn images_check_line(config: &GatewayConfig) -> CheckLine {
-    use crate::images::ImageMode;
+/// The judge's line of the doctor: configured, reachable, and on this machine.
+///
+/// The probe sends one synthetic candidate (`山田太郎`) — nothing of the
+/// operator's — so "reachable" is a real answer rather than a reading of the
+/// endpoint string.
+fn judge_check_line(config: &Config, _colorize: bool) -> CheckLine {
+    if !config.judge.is_configured() {
+        return CheckLine {
+            label: "judge",
+            ok: true,
+            detail: "not configured — ambiguous candidates are masked and reported".to_string(),
+        };
+    }
+    let Some(judge) = config.judge.build() else {
+        return CheckLine {
+            label: "judge",
+            ok: false,
+            detail: "configured but could not be built".to_string(),
+        };
+    };
+    let candidate = Candidate {
+        text: "山田太郎",
+        kind: EntityType::Person,
+        claim: Claim::LexiconName,
+        context: "（setup --check の疎通確認）山田太郎さん",
+    };
+    match judge.probe(&candidate) {
+        Ok(()) => CheckLine {
+            label: "judge",
+            ok: true,
+            detail: format!(
+                "reachable — answered {}{}{}",
+                judge.verdict(&candidate).as_str(),
+                if config.judge.allow_remote {
+                    " (allow_remote: candidates leave this machine)"
+                } else {
+                    " (local only)"
+                },
+                match &config.judge.model {
+                    Some(model) => format!(", model {model}"),
+                    None => String::new(),
+                }
+            ),
+        },
+        Err(error) => CheckLine {
+            label: "judge",
+            ok: false,
+            detail: format!("{error} — ambiguous candidates are masked instead (fail-closed)"),
+        },
+    }
+}
 
-    match config.image_mode {
-        ImageMode::Drop => CheckLine {
+fn images_check_line(config: &Config) -> CheckLine {
+    #[cfg(feature = "ocr")]
+    {
+        use crate::images::pp_ocr::resolve_model_dir;
+        match resolve_model_dir(config.ocr_models.as_deref()) {
+            Some(dir) if dir.is_dir() => CheckLine {
+                label: "images",
+                ok: true,
+                detail: format!(
+                    "OCR text is masked and pixels are never copied — model directory {}",
+                    dir.display()
+                ),
+            },
+            _ => CheckLine {
+                label: "images",
+                ok: true,
+                detail: "no model directory — images are excluded, pixels are never copied"
+                    .to_string(),
+            },
+        }
+    }
+    #[cfg(not(feature = "ocr"))]
+    {
+        let _ = config;
+        CheckLine {
             label: "images",
             ok: true,
-            detail: "drop — pixels never leave (the default)".to_string(),
-        },
-        ImageMode::Pass => CheckLine {
-            label: "images",
-            ok: true,
-            detail: "pass — pixels are forwarded unexamined (explicit opt-out)".to_string(),
-        },
-        ImageMode::Ocr => {
-            #[cfg(feature = "ocr")]
-            {
-                match crate::images::pp_ocr::resolve_model_dir(config.ocr_models.as_deref()) {
-                    Some(dir) if dir.is_dir() => CheckLine {
-                        label: "images",
-                        ok: true,
-                        detail: format!("ocr — model directory {}", dir.display()),
-                    },
-                    _ => CheckLine {
-                        label: "images",
-                        ok: false,
-                        detail: "ocr — no model directory found; the gateway would drop images"
-                            .to_string(),
-                    },
-                }
-            }
-            #[cfg(not(feature = "ocr"))]
-            {
-                CheckLine {
-                    label: "images",
-                    ok: false,
-                    detail: "ocr — this binary has no `ocr` feature; it refuses to start"
-                        .to_string(),
-                }
-            }
+            detail:
+                "this build has no `ocr` feature — images are excluded, pixels are never copied"
+                    .to_string(),
         }
     }
 }
 
 /// Which proxy variables are set — names only. A proxy URL can carry
-/// credentials, and reqwest reads these straight from the gateway's
-/// environment: there is no `[upstream] proxy` key in mask.toml to leak from.
+/// credentials, and reqwest reads these straight from the environment.
 fn proxy_env_summary(colorize: bool) -> String {
     let set: Vec<&str> = PROXY_VARIABLES
         .iter()
@@ -3601,7 +2796,7 @@ fn proxy_env_summary(colorize: bool) -> String {
         .filter(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
         .collect();
     if set.is_empty() {
-        paint("none set (upstream calls go direct)", DIM, colorize)
+        paint("none set (outbound calls go direct)", DIM, colorize)
     } else {
         let unset: Vec<&str> = PROXY_VARIABLES
             .iter()
@@ -3609,7 +2804,7 @@ fn proxy_env_summary(colorize: bool) -> String {
             .filter(|name| !set.contains(name))
             .collect();
         format!(
-            "{} set{} — reqwest honours them for upstream calls",
+            "{} set{} — reqwest honours them",
             set.join(", "),
             if unset.is_empty() {
                 String::new()
@@ -3621,47 +2816,38 @@ fn proxy_env_summary(colorize: bool) -> String {
 }
 
 /// The scaffold `mask setup` writes. Every non-default in here is a deliberate
-/// fail-closed choice, and the file says which is which.
-fn setup_config_text(base_url: &str, api_key: &str, token: &str, dictionary: &Path) -> String {
+/// fail-closed choice, and the file says which is which. No secret is written:
+/// there is no upstream key and no token any more.
+fn setup_config_text(dictionary: &Path) -> String {
     format!(
         "\
-# mask gateway configuration — written by `mask setup`
+# mask configuration — written by `mask setup`
 #
-# This file holds your upstream API key: keep it mode 600 and outside any
-# checkout a coding agent works in (that is why setup put it here).
-# `mask setup --check` re-reads it without printing a value.
+# There is no upstream key here: mask 2.0 does not relay traffic. This file says
+# where your dictionary is and, optionally, which local AI checks the ambiguous
+# candidates. `mask setup --check` re-reads it without printing a value.
 #
 # Environment variables override this file; mask.toml.example lists them all.
-
-[server]
-host = \"127.0.0.1\"
-port = 8080
-
-[upstream]
-base_url = {base_url}
-api_key = {api_key}                 # paste the upstream key here, or use MASK_UPSTREAM_API_KEY
 
 [mask]
 use_ner = true                   # built-in name detection, no model download
 dictionary = {dictionary}
+# ocr_models = \"~/.config/mask/ocr-models\"   # only for builds with --features ocr
 
 [session]
-scope = \"global\"                 # pseudonyms stay stable across the turns of a conversation
-capacity = 256                   # entities one session can bind before it refuses more
+capacity = 256                   # entities one command can bind before it refuses more
 
-[gateway]
-token = {token}
-passthrough_allowlist = [\"/v1/models\"]   # every other path is refused (403)
-leak_gate = \"block\"              # a request that still holds a real value is refused
-admin_require_human = true        # export/import need the token printed at startup
-admin_allow_remote = false        # admin endpoints answer loopback clients only
-agent_host_guard = true           # `mask serve` refuses an AI agent's shell
-status_public = false             # /status stays behind gateway.token
-# images = \"drop\"                # \"drop\" (default) | \"ocr\" (needs --features ocr + models) | \"pass\"
+# [judge]
+# A local, OpenAI-compatible endpoint that gives a second opinion on the
+# candidates no rule could settle. Loopback only, unless you record
+# allow_remote = true: the candidates carry the real values.
+# endpoint = \"http://127.0.0.1:11434/v1\"
+# model = \"qwen2.5:7b\"
+# command = [\"my-local-judge\", \"--one-shot\"]   # or any local CLI, one verdict per call
+# timeout_seconds = 10
+# context_chars = 64
+# allow_remote = false
 ",
-        base_url = toml_string(base_url),
-        api_key = toml_string(api_key),
-        token = toml_string(token),
         dictionary = toml_string(&dictionary.display().to_string()),
     )
 }
@@ -3681,186 +2867,6 @@ fn toml_string(value: &str) -> String {
     }
     out.push('"');
     out
-}
-
-async fn cmd_chat(
-    args: &[String],
-    config: &GatewayConfig,
-    model: &str,
-    url: Option<&str>,
-    timeout: f64,
-    colorize: bool,
-) -> Result<i32> {
-    let Some(prompt) = read_prompt(args) else {
-        eprintln!("error: no prompt given");
-        return Ok(1);
-    };
-    let base = gateway_url(config, url);
-    let client = http_client(timeout)?;
-    let mut request = client
-        .post(format!("{base}/v1/chat/completions"))
-        .json(&json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-        }));
-    if !config.gateway_token.is_empty() {
-        request = request.bearer_auth(&config.gateway_token);
-    }
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            eprintln!(
-                "error: gateway at {base} unreachable ({}); is `mask serve` running?",
-                error
-                    .without_url()
-                    .to_string()
-                    .split(':')
-                    .next()
-                    .unwrap_or("request failed")
-            );
-            return Ok(1);
-        }
-    };
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let message = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| body.chars().take(200).collect());
-        eprintln!("error: gateway returned {}: {message}", status.as_u16());
-        return Ok(1);
-    }
-    let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    let mut content = String::new();
-    if let Some(choices) = data.get("choices").and_then(Value::as_array) {
-        for choice in choices {
-            if let Some(text) = choice
-                .get("message")
-                .and_then(|message| message.get("content"))
-                .and_then(Value::as_str)
-            {
-                content = text.to_string();
-                break;
-            }
-        }
-    }
-    println!("{content}");
-
-    // Instant-reliability footer: the gateway's own per-request indicators.
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("?")
-            .to_string()
-    };
-    let masked_n = header("X-Mask-Masked");
-    let restored_n = header("X-Mask-Restored");
-    let unresolved_n = header("X-Mask-Unresolved");
-    let clean = unresolved_n == "0" || unresolved_n == "?";
-    let line = format!(
-        "masked {masked_n} / restored {restored_n} / unresolved {unresolved_n} / leak gate {}",
-        header("X-Mask-Leak-Gate")
-    );
-    eprintln!(
-        "{}{}",
-        paint("[mask] ", DIM, colorize),
-        paint(&line, if clean { GREEN } else { RED }, colorize)
-    );
-    Ok(0)
-}
-
-async fn cmd_status(
-    config: &GatewayConfig,
-    url: Option<&str>,
-    timeout: f64,
-    json: bool,
-    colorize: bool,
-) -> Result<i32> {
-    let base = gateway_url(config, url);
-    let snapshot = match fetch_snapshot(&base, &config.gateway_token, timeout).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!("error: gateway at {base} unreachable ({error})");
-            return Ok(1);
-        }
-    };
-    if json {
-        println!("{}", serde_json::to_string_pretty(&snapshot)?);
-        return Ok(0);
-    }
-    println!("{}", render_status(&snapshot, colorize));
-    Ok(0)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn cmd_session(
-    config: &GatewayConfig,
-    url: Option<&str>,
-    timeout: f64,
-    json: bool,
-    full: bool,
-    values: bool,
-    admin_token: Option<&str>,
-    colorize: bool,
-) -> Result<i32> {
-    let base = gateway_url(config, url);
-    let client = http_client(timeout)?;
-    let mut request = client.get(format!("{base}/admin/session"));
-    if values {
-        request = request.query(&[("values", "true")]);
-    }
-    if !config.gateway_token.is_empty() {
-        request = request.bearer_auth(&config.gateway_token);
-    }
-    if let Some(token) = admin_token {
-        request = request.header("x-mask-admin", token);
-    }
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            eprintln!("error: gateway at {base} unreachable ({error})");
-            return Ok(1);
-        }
-    };
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        let code = parsed
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let message = parsed
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| body.trim());
-        eprintln!("error: gateway returned {}: {message}", status.as_u16());
-        if matches!(
-            code,
-            "mask_admin_no_human" | "mask_admin_closed" | "mask_admin_disabled"
-        ) {
-            eprintln!(
-                "hint: pass the operator token printed on the gateway's terminal as --admin-token"
-            );
-        }
-        return Ok(1);
-    }
-    let snapshot: Value = serde_json::from_str(&body).context("gateway returned invalid JSON")?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&snapshot)?);
-        return Ok(0);
-    }
-    println!("{}", render_session(&snapshot, full, values, colorize));
-    Ok(0)
 }
 
 #[cfg(test)]
@@ -3973,5 +2979,13 @@ mod tests {
         let (_input, flags) =
             parse_quick_args(&args(&["raw/", "work/", "--allow-agent-host"])).expect("parses");
         assert!(flags.allow_agent_host);
+    }
+
+    #[test]
+    fn a_removed_subcommand_is_recognized_by_name() {
+        let names: Vec<&str> = REMOVED_COMMANDS.iter().map(|(name, _)| *name).collect();
+        for gone in ["serve", "chat", "status", "session"] {
+            assert!(names.contains(&gone), "{gone} should be in the removal map");
+        }
     }
 }

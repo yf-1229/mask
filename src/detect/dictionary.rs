@@ -9,10 +9,10 @@
 //! - [`UserDictionary::parse_report`] reports what could not be used as counts
 //!   and line numbers only — never values — so `mask dict check` can fail on a
 //!   typo instead of silently shrinking recall.
-//! - [`UserDictionary::merge_additive`] is the reload rule: additions and type
-//!   changes apply, removals wait for a restart. A running gateway therefore
-//!   only ever gains coverage when the file changes; a reload cannot be used to
-//!   quiet detection.
+//! - [`UserDictionary::merge_additive`] is the reload rule for an embedder that
+//!   keeps a table alive across edits: additions and type changes apply,
+//!   removals wait for a restart, so a reload cannot be used to quiet detection.
+//!   The CLI needs no reload — it reads the file once, when a command starts.
 //! - [`append_or_update`] is the one writer: it validates the term, preserves
 //!   comments and line endings, and replaces the file atomically so a reader
 //!   never sees half a line.
@@ -126,11 +126,12 @@ impl UserDictionary {
 
     /// Load TSV lines: `<term>\t<type>`. A missing file yields an empty
     /// dictionary (same as the reference implementation).
+    /// Read the file. A path the config names but that does not exist is an
+    /// error, not an empty dictionary: running without the operator's terms
+    /// would quietly mask less than they set up, and that is the failure this
+    /// project refuses to make silent.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path: PathBuf = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Ok(UserDictionary::new());
-        }
         let text = std::fs::read_to_string(&path)?;
         Ok(Self::parse(&text))
     }

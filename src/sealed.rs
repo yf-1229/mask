@@ -1,39 +1,25 @@
-//! Encrypted mapping-table handoff between teammates (封筒 scheme).
+//! A sealed JSON object: passphrase-sealed, tamper-evident, no expiry attached.
 //!
-//! The mapping table is the re-identification key, so it only ever leaves a
-//! process as ciphertext. The receiving gateway completes the whole process:
-//! unseal with the shared passphrase, merge into its session, done.
+//! This is the cryptographic building block the vault is built on
+//! (`crate::vault`): the mapping table and any sealed original are
+//! [`SealedBox`]es, and a wrong passphrase or a tampered blob fails
+//! authentication instead of half-opening.
 //!
-//! Envelope format (v1):
+//! Format (v1):
 //! ```json
-//! {"v": 1,
-//!  "exp": 1700000000,
-//!  "kdf": {"name": "argon2id", "salt": "<b64>", "opslimit": 3, "memlimit": 268435456},
+//! {"kdf": {"name": "argon2id", "salt": "<b64>", "opslimit": 3, "memlimit": 268435456},
 //!  "boxed": "<b64 of nonce || XSalsa20-Poly1305 tag || ciphertext>"}
 //! ```
 //!
-//! - key derivation: argon2id from a team passphrase (libsodium parameters)
-//! - encryption: XSalsa20-Poly1305 (authenticated) — a wrong passphrase or a
-//!   tampered envelope fails authentication
-//! - the envelope carries its own KDF parameters, so future releases can raise
-//!   the cost without invalidating old files
+//! - key derivation: argon2id from the passphrase (libsodium parameters)
+//! - encryption: XSalsa20-Poly1305 (authenticated)
+//! - the box carries its own KDF parameters, so a future release can raise the
+//!   cost without invalidating files sealed today
 //!
-//! The wire format matches PyNaCl's `SecretBox` (nonce || MAC || ciphertext)
-//! and libsodium's argon2id KDF, so envelopes are portable between
-//! implementations.
-//!
-//! Two ways an envelope becomes permanently undecryptable:
-//! - 時間切れ: the authoritative expiry is sealed inside the authenticated
-//!   payload (the clear copy is only a fast-fail convenience). After it passes,
-//!   unseal returns `Expired` — fail-closed, so envelopes without an expiry are
-//!   refused too.
-//! - 認証失敗: the gateway counts failed passphrase attempts per envelope
-//!   (keyed by `envelope_fingerprint`) and locks an envelope for good after the
-//!   configured limit. On top of that the gateway marks an envelope consumed
-//!   after a successful import (single use). These bound online guessing
-//!   through the gateway; offline guessing against a copied envelope is
-//!   mitigated by the argon2id cost, the passphrase strength, and the short
-//!   expiry window.
+//! The wire format matches PyNaCl's `SecretBox` (nonce || MAC || ciphertext) and
+//! libsodium's argon2id KDF. A copy of a sealed file is offline-attackable: the
+//! argon2id cost and the passphrase strength are what bound that, which is why
+//! the defaults are moderate-grade rather than cheap.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,23 +29,17 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use xsalsa20poly1305::aead::{AeadInPlace, KeyInit};
 use xsalsa20poly1305::{Nonce, Tag, XSalsa20Poly1305};
 
-pub const ENVELOPE_VERSION: u32 = 1;
 pub const KDF_SALT_BYTES: usize = 16;
 pub const NONCE_BYTES: usize = 24;
 pub const TAG_BYTES: usize = 16;
 pub const KEY_BYTES: usize = 32;
 
-/// Default envelope lifetime: 1 h. A handoff is a minutes-scale operation; if
-/// it expires, export again.
-pub const DEFAULT_TTL_SECONDS: i64 = 3600;
-
-/// argon2id cost. Moderate-grade (~256 MiB, ~0.3 s per seal/unseal). Handoffs
-/// are rare and re-export is cheap, so we spend real cost here: this is the
-/// only thing slowing offline passphrase guessing against a copied envelope.
+/// argon2id cost. Moderate-grade (~256 MiB, ~0.3 s per seal/open): sealing is
+/// rare and cheap to repeat, and this is the only thing slowing offline
+/// passphrase guessing against a copied file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfParams {
     pub opslimit: u32,
@@ -94,29 +74,18 @@ pub struct KdfDescriptor {
     pub memlimit: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Envelope {
-    pub v: u32,
-    pub exp: i64,
-    pub kdf: KdfDescriptor,
-    pub boxed: String,
-}
-
 #[derive(Debug)]
 pub enum UnsealError {
-    /// The envelope's sealed expiry has passed; decryption is refused.
-    Expired,
     /// Wrong passphrase or tampered ciphertext.
     Crypto,
-    /// Malformed envelope.
+    /// Malformed box.
     Malformed(String),
 }
 
 impl fmt::Display for UnsealError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnsealError::Expired => write!(f, "envelope expired"),
-            UnsealError::Crypto => write!(f, "wrong passphrase or corrupted envelope"),
+            UnsealError::Crypto => write!(f, "wrong passphrase or corrupted data"),
             UnsealError::Malformed(message) => write!(f, "{message}"),
         }
     }
@@ -127,7 +96,6 @@ impl std::error::Error for UnsealError {}
 #[derive(Debug)]
 pub enum SealError {
     EmptyPassphrase,
-    InvalidTtl,
     Crypto(String),
 }
 
@@ -135,7 +103,6 @@ impl fmt::Display for SealError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SealError::EmptyPassphrase => write!(f, "passphrase must not be empty"),
-            SealError::InvalidTtl => write!(f, "ttl_seconds must be a positive integer"),
             SealError::Crypto(message) => write!(f, "{message}"),
         }
     }
@@ -177,13 +144,7 @@ fn derive_key(
 }
 
 /// A sealed JSON object with no expiry attached: the cryptographic building
-/// block shared by the short-lived handoff envelope ([`seal`]) and the
-/// persistent vault (`crate::vault`).
-///
-/// The wire shape matches the envelope's `kdf` + `boxed` pair, so the same
-/// argon2id + XSalsa20-Poly1305 rules apply: a wrong passphrase or a tampered
-/// blob fails authentication, and the KDF parameters travel with the file so a
-/// future release can raise the cost without invalidating old ones.
+/// block shared by the vault's table and its sealed originals.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SealedBox {
     pub kdf: KdfDescriptor,
@@ -255,81 +216,75 @@ pub fn box_open(kdf: &KdfDescriptor, boxed: &str, passphrase: &str) -> Result<Va
     serde_json::from_slice(&buffer).map_err(|e| UnsealError::Malformed(format!("bad payload: {e}")))
 }
 
-/// Encrypt a JSON-serializable payload under a passphrase with default cost.
-pub fn seal(payload: &Value, passphrase: &str, ttl_seconds: i64) -> Result<Envelope, SealError> {
-    seal_with(payload, passphrase, ttl_seconds, KdfParams::MODERATE)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-/// Encrypt a JSON payload under a passphrase with explicit KDF cost.
-///
-/// The expiry (`exp`, unix time) is sealed into the authenticated payload; a
-/// clear copy on the envelope lets recipients see when it dies.
-pub fn seal_with(
-    payload: &Value,
-    passphrase: &str,
-    ttl_seconds: i64,
-    params: KdfParams,
-) -> Result<Envelope, SealError> {
-    if passphrase.is_empty() {
-        return Err(SealError::EmptyPassphrase);
+    fn payload() -> Map<String, Value> {
+        let mut object = Map::new();
+        object.insert("v".to_string(), json!(1));
+        object.insert("token".to_string(), json!("⟦人名7⟧"));
+        object.insert("value".to_string(), json!("山田太郎"));
+        object
     }
-    if ttl_seconds <= 0 {
-        return Err(SealError::InvalidTtl);
-    }
-    let exp = now_unix() + ttl_seconds;
 
-    let mut object: Map<String, Value> = match payload {
-        Value::Object(map) => map.clone(),
-        other => {
-            let mut map = Map::new();
-            if !other.is_null() {
-                map.insert("payload".to_string(), other.clone());
-            }
-            map
-        }
-    };
-    object.insert("exp".to_string(), Value::from(exp));
-    let sealed = box_seal(&object, passphrase, params)?;
+    const PASS: &str = "correct horse battery staple";
 
-    Ok(Envelope {
-        v: ENVELOPE_VERSION,
-        exp,
-        kdf: sealed.kdf,
-        boxed: sealed.boxed,
-    })
-}
+    #[test]
+    fn seal_open_roundtrip() {
+        let object = payload();
+        let sealed = box_seal(&object, PASS, KdfParams::TESTING).expect("seals");
+        let opened = box_open(&sealed.kdf, &sealed.boxed, PASS).expect("opens");
+        assert_eq!(opened, Value::Object(object));
+        // The KDF cost travels with the box, so a box sealed cheaply still
+        // opens on a host configured for the moderate cost.
+        assert_eq!(sealed.kdf.opslimit, KdfParams::TESTING.opslimit);
+        assert_eq!(sealed.kdf.memlimit, KdfParams::TESTING.memlimit);
+    }
 
-/// Decrypt an envelope back to its payload.
-///
-/// Returns `Expired` once the sealed expiry has passed (checked against the
-/// clear copy first for a fast fail, then against the authoritative copy inside
-/// the ciphertext). Returns `Crypto` on a wrong passphrase or tampered
-/// ciphertext, `Malformed` on a malformed envelope.
-pub fn unseal(envelope: &Envelope, passphrase: &str) -> Result<Value, UnsealError> {
-    if envelope.v != ENVELOPE_VERSION {
-        return Err(UnsealError::Malformed(
-            "unsupported envelope version".into(),
-        ));
+    #[test]
+    fn wrong_passphrase_is_a_crypto_error() {
+        let sealed = box_seal(&payload(), PASS, KdfParams::TESTING).expect("seals");
+        let error = box_open(&sealed.kdf, &sealed.boxed, "wrong").expect_err("refuses");
+        assert!(matches!(error, UnsealError::Crypto), "{error:?}");
     }
-    if now_unix() > envelope.exp {
-        return Err(UnsealError::Expired);
-    }
-    let payload = box_open(&envelope.kdf, &envelope.boxed, passphrase)?;
-    let exp = payload.get("exp").and_then(Value::as_i64);
-    match exp {
-        // authoritative, tamper-evident check; missing exp fails closed
-        Some(exp) if now_unix() <= exp => Ok(payload),
-        _ => Err(UnsealError::Expired),
-    }
-}
 
-/// Stable identity of a decryptable envelope (salt + ciphertext).
-///
-/// Used to key the failed-attempt lockout: a copied envelope has the same
-/// fingerprint, and a mutated one can never decrypt, so guessing through the
-/// gateway cannot be reset by re-copying or tweaking bytes.
-pub fn envelope_fingerprint(envelope: &Envelope) -> String {
-    let material = format!("{}|{}", envelope.kdf.salt, envelope.boxed);
-    let digest = Sha256::digest(material.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    #[test]
+    fn tampered_ciphertext_is_a_crypto_error() {
+        let sealed = box_seal(&payload(), PASS, KdfParams::TESTING).expect("seals");
+        let mut bytes = B64.decode(&sealed.boxed).expect("b64");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        let error = box_open(&sealed.kdf, &B64.encode(&bytes), PASS).expect_err("refuses");
+        assert!(matches!(error, UnsealError::Crypto), "{error:?}");
+    }
+
+    #[test]
+    fn an_empty_passphrase_is_refused() {
+        let error = box_seal(&payload(), "", KdfParams::TESTING).expect_err("refuses");
+        assert!(matches!(error, SealError::EmptyPassphrase), "{error:?}");
+    }
+
+    #[test]
+    fn an_unknown_kdf_is_refused() {
+        let mut sealed = box_seal(&payload(), PASS, KdfParams::TESTING).expect("seals");
+        sealed.kdf.name = "pbkdf2".to_string();
+        let error = box_open(&sealed.kdf, &sealed.boxed, PASS).expect_err("refuses");
+        assert!(matches!(error, UnsealError::Malformed(_)), "{error:?}");
+    }
+
+    #[test]
+    fn two_seals_of_the_same_object_differ() {
+        let first = box_seal(&payload(), PASS, KdfParams::TESTING).expect("seals");
+        let second = box_seal(&payload(), PASS, KdfParams::TESTING).expect("seals");
+        assert_ne!(first.kdf.salt, second.kdf.salt);
+        assert_ne!(first.boxed, second.boxed);
+    }
+
+    #[test]
+    fn the_default_cost_is_moderate() {
+        assert_eq!(KdfParams::default(), KdfParams::MODERATE);
+        assert_eq!(KdfParams::MODERATE.memlimit, 256 * 1024 * 1024);
+    }
 }

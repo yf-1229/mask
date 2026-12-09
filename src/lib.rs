@@ -1,18 +1,34 @@
-//! mask — a PII pseudonymization gateway for LLM APIs.
+//! mask — turn sensitive data into data you can use, without the real values.
 //!
-//! Real names never reach the model, and mask guarantees the way back.
-//! This crate contains the whole tool: the detection/replacement/restore
-//! pipeline, the OpenAI- and Anthropic-compatible gateway, and the error-free
-//! shell entrance used by the `mask` binary.
+//! Real names never leave the machine, and mask keeps the way back. This crate
+//! is the whole tool: the detection/judging/replacement/restore pipeline, the
+//! vault that makes a masked working copy restorable, and the error-free shell
+//! entrance used by the `mask` binary.
+//!
+//! Three layers, and nothing else:
+//!
+//! 1. **Detection** — rules, a user dictionary and a lexicon ([`detect`]),
+//!    followed by a local correctness judge and a human's confirmation
+//!    ([`judge`]).
+//! 2. **Pseudonymization and restore** — an in-process mapping table
+//!    ([`replace`]) plus the sealed vault ([`vault`], [`sealed`]).
+//! 3. **The CLI** ([`cli`]) — quick mask, check, audit, export and restore.
+//!
+//! There is no server and no proxy: mask 2.0 produces masked data and gets out
+//! of the way.
 
 pub mod cli;
+pub mod config;
 pub mod detect;
 pub mod export;
-pub mod gateway;
+pub mod gate;
+pub mod guard;
 pub mod images;
+pub mod judge;
 pub mod normalize;
 pub mod replace;
 pub mod restore;
+pub mod sealed;
 pub mod session;
 pub mod types;
 pub mod vault;
@@ -22,8 +38,8 @@ pub use types::{DetectionResult, Entity, EntityType, Source};
 
 /// Install the process-wide rustls crypto provider exactly once.
 ///
-/// The gateway builds its own TLS stack (ring) so the binary stays
-/// self-contained on Windows/macOS/Linux with no OpenSSL or cmake dependency.
+/// The update check and the local judge talk HTTPS without OpenSSL or cmake, so
+/// the binary stays self-contained on Windows/macOS/Linux.
 pub fn install_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();

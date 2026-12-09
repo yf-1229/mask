@@ -279,7 +279,11 @@ fn reports_a_likely_miss_by_line_without_naming_the_value() {
 }
 
 fn binary() -> std::process::Command {
-    std::process::Command::new(env!("CARGO_BIN_EXE_mask"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mask"));
+    // An empty config: the machine's own file is never what a test reads.
+    let config = common::temp_file("export-isolated.toml", "");
+    command.env("MASK_CONFIG", config);
+    command
 }
 
 #[test]
@@ -326,8 +330,11 @@ fn the_cli_refuses_export_without_a_vault() {
         .current_dir(&root)
         .env("HOME", &root)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("MASK_ALLOW_AGENT_HOST", "1")
-        .args([src.to_str().unwrap(), root.join("work").to_str().unwrap()])
+        .args([
+            "--allow-agent-host",
+            src.to_str().unwrap(),
+            root.join("work").to_str().unwrap(),
+        ])
         .output()
         .expect("runs");
     assert!(!output.status.success());

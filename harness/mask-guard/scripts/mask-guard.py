@@ -8,8 +8,8 @@ Two protections, one policy (`on_violation`):
   the discipline of masking first.
 - command guard (pre_tool): `mask` in a shell command is refused, always.
   Only `mask check` and `mask audit` are allowed: they are offline and print
-  counts, never values. `mask restore`, `mask setup`, `mask serve` and friends
-  belong to a human's terminal.
+  counts, never values. `mask restore`, `mask setup` and an export
+  (`mask RAW/ WORK/`) belong to a human's terminal.
 
   "Always" is read from the command's shape, not from its first word: variable
   assignments and wrapper prefixes (`sudo`, `env`, `nice`, `timeout`, `xargs`,
@@ -698,7 +698,7 @@ DEEP_NESTING = "bash -c '" * (MAX_NESTING + 2) + "mask restore" + "'" * (MAX_NES
 REFUSED_COMMANDS = [
     "mask restore notes.md",
     "mask setup --vault",
-    "mask serve",
+    "mask restore -o out.txt",
     "mask",
     "mask dict list",
     "/usr/bin/mask dict list",
@@ -710,7 +710,7 @@ REFUSED_COMMANDS = [
     "timeout 30s mask restore",
     "timeout -s KILL 30 mask restore",
     "env -i mask dict list",
-    "env -u VIBE_SESSION mask serve",
+    "env -u VIBE_SESSION mask setup --vault",
     "env FOO=1 mask dict list",
     "nice -n 5 mask dict list",
     "sudo -u root mask restore",
@@ -724,9 +724,9 @@ REFUSED_COMMANDS = [
     "exec mask restore",
     # Stacked prefixes, and a nested shell running a command string.
     "sudo env -i mask restore",
-    "timeout 30 nice -n 5 mask chat hi",
+    "timeout 30 nice -n 5 mask restore notes.md",
     "bash -c 'mask dict list'",
-    "sh -lc \"mask serve\"",
+    "sh -lc \"mask restore notes.md\"",
     "bash -c 'cd /tmp && mask restore notes.md'",
     "sudo bash -c 'mask dict list'",
     # A command string carried by a wrapper option, not by a value.

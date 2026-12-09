@@ -27,6 +27,10 @@ Only the latest release is supported; fixes land on `main` and ship in the next
 tag. Prebuilt binaries for Windows, macOS and Linux are built from that same tag
 in CI, so what you run is what was tested.
 
+2.0 removed the relay: there is no server, no proxy entrance and no admin
+channel. 1.x is not maintained — if you need the proxy, stay on 1.1.x and read
+that version's document.
+
 ## Verifying a download
 
 The release pipeline publishes one `SHA256SUMS` covering every asset it uploads,
@@ -51,166 +55,155 @@ changed.
 
 For a value the session has **detected**:
 
-- it does not leave the machine through any field, path or header of a
-  forwarded request — the pre-flight leak gate discards the request instead
-  (fail-closed). Matching is whole-word: a value inside a longer word is not a
-  re-mention (`田中` in `田中町`), and a two-character value is judged in
-  request body text only, never in keys, headers or metadata fields (the
-  precision trade from issue #15; false blocks are counted manually as
-  `leak_false_positives`)
-- it is not written to logs (field paths and sha256 digests only)
-- it is not present in the mapping table's transport: handoff envelopes are
-  ciphertext (argon2id + XSalsa20-Poly1305), expire, lock after repeated wrong
-  passphrases, and are single-use
-- the mapping table does not leave the process **as a table** unless the
-  operator at the gateway's own terminal asks for it: `/admin/export`,
-  `/admin/import` and `/admin/dictionary/reload` require `x-mask-admin`, a token
-  minted at startup and printed
-  only to the controlling terminal (never to stdout, a log, or `/status`).
-  Without a terminal there is no token, so the admin channel is closed rather
-  than open. (A client of the proxy can still resolve *individual* pseudonyms by
-  sending them back — that is what restoration is for; what the gate protects is
-  the bulk table, which is the difference between one value and every value).
-  `POST /admin/leak/false-positive` uses the same admin gate: it increments the
-  `leak_false_positives` counter after a human judged a block wrong, so the
-  gate's precision is measurable instead of argued about
+- it is not written into any output: a quick-masked file, a file of an exported
+  working copy, or the text a command prints. The **output gate** re-reads every
+  byte mask is about to write, NFKC-normalized and whole-word, against every
+  value the session has bound. A hit means the masking layer left a real value
+  somewhere, so the output is not written and the command exits 1 — reported as
+  a line number and a value hash, never as the value. Matching is whole-word: a
+  value inside a longer word is not a re-mention (`田中` in `田中町`)
+- it is not written to logs or reports: counts, offsets, line numbers and sha256
+  prefixes only. The two exceptions are the operator's own opt-ins —
+  `mask check --explain` (raw values on stderr, local only) and the interactive
+  confirmation prompt, which prints the value it is asking about because a human
+  is about to decide it
+- the mapping table does not leave the process as plaintext. A quick mask's table
+  dies with the process. An exported working copy's table exists on disk only as
+  XSalsa20-Poly1305 ciphertext under an argon2id key (256 MiB per attempt), in
+  the vault
+- in the vault: a wrong passphrase or a tampered blob fails authentication rather
+  than half-opening; ten failed passphrases lock the vault, and removing
+  `attempts.json` by hand is the only reset; the passphrase has no flag,
+  environment variable or file form, so an agent's script cannot supply one; it
+  is held only for a short unlock window (60 s) and then zeroized
 
 These are enforced structurally and covered by tests, including a canary suite
-that asserts no known PII appears in any byte a mock upstream received.
+that asserts known PII is masked across the corpus, and the output-gate tests
+that pin "a value that survived masking is not written".
 
-For the **vault** — the copy of the mapping table that outlives the process —
-the same discipline holds:
-
-- the mapping table, and any originals sealed in with `mask setup --vault
-  --import`, exist on disk only as XSalsa20-Poly1305 ciphertext under an
-  argon2id key (256 MiB per attempt). A wrong passphrase or a tampered vault
-  fails authentication rather than half-opening
-- `mask restore`, `mask setup --vault` and `mask <src> <dst>` run the same
-  agent host guard as `serve`, and the passphrase has no flag, environment
-  variable or file form — an agent's script cannot supply one
-- ten failed passphrases lock the vault, and removing `attempts.json` by hand
-  is the only reset: a deliberate act on the filesystem, not a CLI command
-- the passphrase is held only for a short unlock window (60 s) inside the
-  process and then zeroized; after it closes the vault refuses until the
-  passphrase is typed again, so a shell left open does not carry a usable
-  unlock. Nothing about the window is stored on disk
+**The trust boundary moved.** In 1.x the interesting boundary was the upstream
+API: the leak gate refused a request that still carried a detected value. In 2.0
+there is no request. The boundary is now the **artefact** — whatever mask writes
+and you hand to a model, an agent or a colleague — and the **judge**, the local
+AI that gets a second opinion on ambiguous candidates.
 
 ## What mask does not guarantee
 
 - **Undetected values.** A value the detection layer never recognised is not
   protected. This is the known-unknowns boundary; the canary corpus is the
-  regression gate, not a proof of completeness
-- **Images under `gateway.images = "ocr"`.** OCR widens the detector's reach
-  into images, it is not a proof that a picture is clean: low-resolution or
-  handwritten values can be misread, and a photo with no readable text cannot
-  be vouched for, so it is dropped rather than passed. Under the default
-  `"drop"` (and for an unreadable image under `"ocr"`) the pixels never leave
-  at all. `"pass"` forwards unexamined and is the operator's recorded opt-out
-- **A compromised host.** mask runs in the same trust domain as the client. If
-  the machine is compromised, the mapping table, the upstream API key and the
+  regression gate, not a proof of completeness. The local judge and the human
+  confirmation raise recall on the shapes that are ambiguous; they do not find
+  what nothing proposed
+- **Values in variant spellings.** The output gate compares NFKC-normalized
+  whole words against values the session *detected*. A name written in a way the
+  detector never matched is not in the table, so it is not compared either
+- **The judge's answer.** A local AI saying "reject" is a second opinion, not a
+  proof: the candidate is left unmasked because a judge that is wrong in that
+  direction costs a value. If that trade is wrong for your data, leave the judge
+  unset — then every ambiguous candidate is masked
+- **Judge candidates leave the process.** They go to the endpoint or command you
+  configured, carrying the real value and `context_chars` of surrounding text.
+  The endpoint is refused at config-load time unless it is on this machine
+  (127.0.0.1, ::1, localhost), so `judge.allow_remote = true` is a recorded human
+  decision to send those candidates elsewhere. A judge is a local model or a
+  local CLI; it is not a cloud API
+- **Images.** An image is an opaque channel a text detector cannot read. In an
+  export the pixels are never copied. With the `ocr` feature and its model files
+  the text inside is read, masked and written as a `.txt` next to it; without
+  them the image is excluded and counted. OCR widens the detector's reach, it is
+  not a proof that a picture is clean
+- **Files the export cannot vouch for.** `mask <src> <dst>` excludes unreadable
+  images, non-UTF-8 files and symlinks and says so per file; `--copy-unknown`
+  copies a binary verbatim, which is a recorded human choice, not an examination
+- **Over-masking.** The conservative layer masks what the detectors could not
+  vouch for: a run of kanji before an honorific, a key-shaped string. That can
+  mask a word that was never a secret. It is the failure direction this project
+  chooses — a needless pseudonym appears in the report and in `mask restore`'s
+  output, while a missed value appears nowhere — but it is a real cost to
+  readability, and the reported line numbers are how you see it happening
+- **A compromised host.** mask runs in the same trust domain as the caller. If
+  the machine is compromised, the dictionary, the vault passphrase and the
   plaintext are all reachable
-- **The vault on disk.** A copied vault is offline-attackable: the argon2id
-  cost, the passphrase strength and the failed-attempt lockout are what bound
-  it. A lost passphrase loses the vault by design — there is no recovery code,
-  because a recovery path is a second key. Unsealing the vault once also means
-  the plaintext existed in that process's memory
-- **Files the export cannot vouch for.** `mask <src> <dst>` excludes images
-  (unless the `ocr` feature reads their text), non-UTF-8 files and symlinks and
-  says so per file; `--copy-unknown` copies a binary verbatim, which is a
-  recorded human choice, not an examination
-- **Over-masking.** The conservative layer on the CLI entrances can mask a word
-  that was never a secret: `担当者様` reads as a name-shaped run, and a long
-  identifier reads as a key. That is the failure direction this project chooses
-  — a needless pseudonym appears in the report and in `mask restore`'s output,
-  while a missed value appears nowhere — but it is a real cost to readability,
-  and the line numbers in the report are the way to see it happening
-- **The guard plugin's decisions.** `mask-guard` halts a message that carries
-  raw PII (default) or sends its masked text instead. Both rest on the same
-  detector as every other entrance, so a paste the detector misses passes as it
-  would anywhere else
-- **Offline attacks on a stolen envelope.** Lockout, expiry and single-use close
-  decryption *through the gateway*. Someone holding a copy of the envelope and
-  the passphrase can still attack it offline with their own software; argon2id's
-  cost (256 MiB per attempt), passphrase strength and short TTLs are what bound
-  that
-- **The upstream provider.** Once a request is sent, the provider's handling of
-  the pseudonymized payload is outside mask's control
-- **Allowlisted paths.** Paths added to `gateway.passthrough_allowlist` are
-  forwarded unmasked (the leak gate still applies). Adding a schema that can
-  carry PII (embeddings, …) weakens the guarantee
-- **An operator who switches the guards off.** `admin_require_human = false`,
-  `--allow-agent-host`, or an agent that runs inside the operator's terminal
-  session becomes indistinguishable from the operator. The guards stop the
-  defaults, not a human's deliberate choice
+- **The vault on disk.** A copied vault is offline-attackable: the argon2id cost,
+  the passphrase strength and the failed-attempt lockout are what bound it. A
+  lost passphrase loses the vault by design — there is no recovery code, because
+  a recovery path is a second key. Unsealing it once also means the plaintext
+  existed in that process's memory
+- **The recipient.** Once you hand the masked text to a model, an agent or a
+  person, their handling of it is outside mask's control
+- **The guard plugin's decisions.** `mask-guard` halts a message that carries raw
+  PII (default) or sends its masked text instead. Both rest on the same detector
+  as every other entrance, so a paste the detector misses passes as it would
+  anywhere else
+- **An operator who switches the guards off.** `--allow-agent-host`,
+  `judge.allow_remote = true` and `--copy-unknown` are recorded human decisions;
+  an agent that runs inside the operator's own terminal session becomes
+  indistinguishable from the operator. The guards stop the defaults, not a
+  human's deliberate choice
 - **An agent told to do operator work, or one that re-parents itself.** Nothing
   here distinguishes "the human asked for the table" from "the agent decided
   to", and the process-ancestry check can be stepped around by a double fork or
   a service manager. `AGENTS.md` and `scripts/agent-guard.sh` make the boundary
   explicit for coding agents working in this repository; they are a contract
   plus a hook, not a sandbox
-- **Anything running as your user.** The config holds the upstream key, and a
-  process with your uid can read it, or start its own gateway pointing the
-  upstream at a listener that keeps the `Authorization` header. Keeping the
-  config out of the checkout (`~/.config/mask`, mode 600) raises the cost and
-  closes the accidental paths; it is not an isolation boundary. If you need one,
-  run the gateway as a different user
+- **Anything running as your user.** A process with your uid can read your
+  dictionary and your vault file if it decides to. Keeping the config out of the
+  checkout (`~/.config/mask`, mode 600) raises the cost and closes the accidental
+  paths; it is not an isolation boundary
 
-## AI agents work on the code, not on the running instance
+## AI agents work on the code, not on the vault
 
 `mask` exists to be used *by* agents, so the boundary is drawn around the
-operator's seat rather than around the API: a harness may talk to a gateway a
-human started, and a coding agent may edit, build and test this repository. It
-may not start the process, read `mask.toml`, call `/admin/*`, or loosen a
-guarantee. That contract lives in `AGENTS.md` (read by Vibe, Claude Code, Codex
-and others) and is enforced before the command runs by `scripts/agent-guard.sh`
-through Vibe hooks and `.claude/settings.json` — which load only in a folder the
-human has marked trusted, so treat them as the visible half, not the fence.
+operator's seat rather than around the tool: a coding agent may edit, build and
+test this repository, and may run `mask check` / `mask audit` on its own text. It
+may not open the vault (that is the only way back to the real values), read the
+operator's dictionary or config, or loosen a guarantee. That contract lives in
+`AGENTS.md` (read by Vibe, Claude Code, Codex and others) and is enforced before
+the command runs by `scripts/agent-guard.sh` through Vibe hooks and
+`.claude/settings.json` — which load only in a folder the human has marked
+trusted, so treat them as the visible half, not the fence.
 
-The server-side half: the operator token and the loopback `Host` check do not
-depend on any cooperation at all, and the agent host guard inspects the
+The guard in the binary does not depend on any cooperation at all: `mask setup`,
+`mask setup --vault`, `mask <src> <dst>` and `mask restore` inspect the
 environment *and* the parent process chain (`/proc` on Linux), so clearing a
-marker variable does not get around it. All three are still fences around the
+marker variable does not get around them. It is still a fence around the
 defaults, not a sandbox against a same-uid process that means it: the ancestry
-walk can be defeated by a double fork, and anything running as your user can
-read your config if it decides to.
+walk can be defeated by a double fork, and anything running as your user can read
+your vault if it decides to.
 
 ## Threat model in one line
 
-mask defends against **accidental disclosure of PII to an LLM provider** — the
-common case of pasting real names, phone numbers and addresses into a chat or an
-agent loop. It is not a defence against a hostile local user, a compromised
-machine, or a provider that misuses what it receives.
+mask defends against **accidental disclosure of PII to a model, an agent or a
+colleague** — the common case of pasting real names, phone numbers and addresses
+into a chat, handing a repository to a coding agent, or sending a document for
+review. It is not a defence against a hostile local user, a compromised machine,
+or a recipient that misuses what it receives.
 
 ## Hardening checklist
 
-- Set `gateway.token` whenever the gateway listens on anything other than
-  loopback; comparison is constant-time
-- Keep `leak_gate = "block"` (the default). `"warn"` logs and sends
-- Keep `gateway.images = "drop"` (the default) unless you deliberately opt in.
-  Images are the one channel the text detector cannot read: `"ocr"` examines
-  them before forwarding (and drops the pixels when it finds or cannot read
-  text), `"pass"` forwards them unexamined. The active mode is a posture fact
-  in `/status`; URL-sourced images are never fetched (SSRF)
-- Keep `admin_allow_remote = false` unless you genuinely need remote handoff
-- Keep `status_public = false` unless you want a dashboard or script to read
-  `/status`; the snapshot contains numbers only, but it is still posture
-  information
-- Keep `handoff_ttl_seconds` short and share passphrases over a different channel
-- Never commit `mask.toml`, `dictionary.tsv` or `*.maskbox` — they are ignored by
-  `.gitignore` for this reason
-- Leave `handoff_kdf_opslimit` / `handoff_kdf_memlimit` at their defaults unless
-  the host genuinely cannot afford 256 MiB per attempt: every step down makes
-  offline guessing against a copied envelope cheaper
-- Keep `admin_require_human = true` and start `mask serve` from an interactive
-  terminal; a service manager gives it no terminal, which closes `/admin/*`
-- Keep `agent_host_guard = true`; reach for `--allow-agent-host` only when the
-  gateway really is agent-hosted, and say so in the config rather than in a
-  shell history
-- Keep the real config in `~/.config/mask/mask.toml` with mode `600`, not in a
-  checkout: an agent working in the repository then has to cross a directory
+- Keep the output gate as it is. There is no `warn` mode and no flag to add one:
+  a value that survived masking is a bug you want to see, not a setting
+- Keep the judge on this machine. `judge.allow_remote = true` sends candidates —
+  real values and their context — off the machine; treat it as a deployment
+  decision, not a convenience
+- Leave `judge.timeout_seconds` short. A timeout is "ambiguous", which masks, so
+  a slow judge costs time and not safety
+- Keep the real config and the dictionary in `~/.config/mask`, mode `600`, not in
+  a checkout: an agent working in the repository then has to cross a directory
   boundary that agent harnesses refuse by default
+- Never commit `mask.toml` or `dictionary.tsv`, and never copy the vault
+  directory into a checkout — they are ignored by `.gitignore` for this reason
+- Create the vault with a passphrase you can type and cannot recover: there is no
+  reset, and a lost passphrase loses every mapping in it
+- Keep `session.capacity` at its default unless a run genuinely binds more
+  entities; going over fails the command instead of reusing an id, which is the
+  safe direction
+- Register the names your own documents use (`mask dict add`): the dictionary is
+  the exact layer, and the only one that needs no guessing
+- Use `mask check --strict` (or `mask audit --strict`) in CI for documents that
+  must not leak: a likely miss becomes a failing exit code
 - If you let coding agents work in this repository, keep `AGENTS.md`,
   `scripts/agent-guard.sh`, `.vibe/` and `.claude/` in the tree and review any
   change to them — they are the before-the-fact half of this list
-- Read `/status` after a session: `posture.admin_channel` should read `human`
-  while you are serving, and `admin_gate_refusals` should stay at zero
+- Run `mask setup --check` after any change: it demonstrates masking on a
+  synthetic sample and probes the judge once, both without touching your data

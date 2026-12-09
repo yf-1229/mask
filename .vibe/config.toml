@@ -1,19 +1,19 @@
 # Project-local Vibe configuration for the mask repository.
 #
-# Purpose: keep an agent working on this checkout away from the operator's
-# running gateway. The hard stop is the `operator-guard` hook in
-# .vibe/hooks.toml (scripts/agent-guard.sh); these settings close the quiet
+# Purpose: keep an agent working on this checkout away from the operator's vault
+# — the sealed table and originals that are the only way back to the real
+# values — and from their dictionary. The hard stop is the `operator-guard` hook
+# in .vibe/hooks.toml (scripts/agent-guard.sh); these settings close the quiet
 # paths that would otherwise reach the same files. The contract itself is
 # AGENTS.md.
 
 [tools.bash]
-# Command prefixes refused before the allowlist is consulted: starting the
-# gateway is a human action (it holds the upstream key and the live table).
+# Command prefixes refused before the allowlist is consulted: the vault commands
+# are a human's seat (they set or use the passphrase), and the dictionary is the
+# operator's own term list.
 denylist = [
-  "mask serve",
-  "mask server",
-  "mask chat",
-  "mask status",
+  "mask restore",
+  "mask setup --vault",
   "mask dict",
   "pkill -f mask",
   "killall mask",

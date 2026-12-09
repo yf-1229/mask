@@ -62,7 +62,7 @@ pub fn resolve_model_dir(configured: Option<&Path>) -> Option<PathBuf> {
             }
         }
     }
-    let dir = crate::gateway::config::user_config_dir().join("ocr-models");
+    let dir = crate::config::user_config_dir().join("ocr-models");
     dir.is_dir().then_some(dir)
 }
 
