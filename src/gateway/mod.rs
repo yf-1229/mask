@@ -67,7 +67,11 @@ use crate::session::Session;
 /// Request headers never forwarded upstream: the client's Authorization is a
 /// dummy by design (the real key lives only in the gateway config). The
 /// Anthropic-style slots (x-api-key / anthropic-* headers) are entry-protocol
-/// headers: the gateway token rides in them, so they terminate here too.
+/// headers: the gateway token rides in them, so they terminate here too, and so
+/// does the operator slot, which is minted for `/admin/*` and belongs to this
+/// process. Anyone who reaches a proxy entrance can set any header, so a name
+/// missing here is a header the third-party provider receives; the operator
+/// token must not be one of them by misconfiguration.
 const HOP_BY_HOP: &[&str] = &[
     "host",
     "authorization",
@@ -79,6 +83,11 @@ const HOP_BY_HOP: &[&str] = &[
     "x-api-key",
     "anthropic-version",
     "anthropic-beta",
+    // Referenced through the constant that defines it, so renaming the
+    // operator header cannot silently reopen this path. The same list filters
+    // upstream *response* headers, so a compromised upstream cannot echo a
+    // spoofed operator header back to the client either.
+    guard::ADMIN_TOKEN_HEADER,
 ];
 
 /// Entry protocols served by the gateway; shown in the `X-Mask-In` header and
@@ -743,12 +752,55 @@ fn mask_content(
                             }
                         }
                     }
-                    other => other.clone(),
+                    // Deny by default, mirroring the Anthropic entrance
+                    // (`agent.rs` drops blocks it does not understand): a part
+                    // the detector cannot read never leaves. `input_audio`, a
+                    // `file` part, or any shape a provider schema gains later
+                    // carries bytes with no text to mask and base64 the leak
+                    // gate cannot match, so the request is forwarded without
+                    // it instead of with it unexamined. Logged by coarse JSON
+                    // kind only — the part's own `type` string is client data
+                    // and may itself carry the value we are keeping local.
+                    other => {
+                        tracing::warn!(
+                            part = value_shape(other),
+                            "dropped unsupported content part: the detector cannot read it, \
+                             so it is not sent"
+                        );
+                        continue;
+                    }
                 });
             }
             Ok(Value::Array(out))
         }
-        other => Ok(other.clone()),
+        // `null` is the shape of an assistant message that only carries tool
+        // calls; nothing is read from it and nothing is sent in it. Anything
+        // else here is content the detector cannot read, so it is dropped
+        // rather than forwarded verbatim.
+        Value::Null => Ok(Value::Null),
+        other => {
+            tracing::warn!(
+                content = value_shape(other),
+                "dropped unsupported message content: the detector cannot read it, so it is not sent"
+            );
+            Ok(Value::Null)
+        }
+    }
+}
+
+/// Coarse JSON kind of a client-supplied value, for a redacted log line.
+///
+/// Deliberately neither the value itself nor a field of it (an unrecognised
+/// part's `type` string is client data too), because the log is exactly the
+/// artefact a later reader must not learn the value from.
+fn value_shape(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -1024,15 +1076,20 @@ fn gate(
 
 // --- handlers ----------------------------------------------------------------
 
-async fn healthz(State(state): State<AppState>) -> Response {
-    json_response(
-        StatusCode::OK,
-        json!({
-            "status": "ok",
-            "upstream": state.config.upstream_base_url,
-            "session_scope": state.config.session_scope.as_str(),
-        }),
-    )
+/// Liveness. Answerable without credentials, because "is the process up" is
+/// the question a probe asks and a probe that needs the gateway token is not a
+/// probe. It carries liveness only: the upstream endpoint and the session
+/// scope are configuration, and they are gated exactly like `/status` — the
+/// gateway token when one is set, or the explicit `gateway.status_public`
+/// opt-in. Nothing about the process's configuration reaches an unauthenticated
+/// caller in a deployment that set a token.
+async fn healthz(State(state): State<AppState>, request: Request) -> Response {
+    let mut body = json!({ "status": "ok" });
+    if state.config.status_public || authorize(&state, &request).is_none() {
+        body["upstream"] = json!(state.config.upstream_base_url);
+        body["session_scope"] = json!(state.config.session_scope.as_str());
+    }
+    json_response(StatusCode::OK, body)
 }
 
 /// Reliability indicators: posture + live counters.

@@ -218,6 +218,67 @@ fn mask_commands_are_refused_and_check_is_allowed() {
 }
 
 #[test]
+fn a_wrapper_prefix_does_not_get_a_mask_command_past_the_guard() {
+    if !python_available() {
+        eprintln!("skipping: python3 not available");
+        return;
+    }
+    let data = common::temp_dir("guard-commands-wrapped");
+    let tool = |command: &str| {
+        json!({
+            "hook_event_name": "pre_tool",
+            "session_id": "s-cmd-wrapped",
+            "tool_name": "file_system.bash",
+            "tool_input": { "command": command },
+        })
+    };
+
+    // The wrapped forms from the audit record. A wrapper is skipped together
+    // with its own options and duration, so the token the parser compares with
+    // "mask" is never `30`, `-i`, `-n`, `root`, `-oL`, `-p`, `-f` or `-c`.
+    let wrapped = [
+        "timeout 30 mask dict list",
+        "env -i mask dict list",
+        "nice -n 5 mask dict list",
+        "sudo -u root mask restore",
+        "stdbuf -oL mask export out",
+        "command -p mask setup",
+        "xargs mask dict list",
+        "setsid -f mask restore",
+        "time -p mask dict list",
+        "bash -c 'mask dict list'",
+    ];
+    for command in wrapped {
+        let output = run(tool(command), &data, None);
+        assert!(output.status.success(), "{command}: {:?}", output.status);
+        let decision = decision(&output);
+        assert_eq!(decision["decision"], "deny", "{command}: {decision}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("090-1234-5678"));
+    }
+
+    // The unwrapped controls still deny, so the cases above are not passing for
+    // the wrong reason...
+    for command in ["mask dict list", "mask restore notes.md"] {
+        let output = run(tool(command), &data, None);
+        assert!(output.status.success(), "{command}: {:?}", output.status);
+        assert_eq!(
+            decision(&output)["decision"],
+            "deny",
+            "{command}: the unwrapped control must stay refused"
+        );
+    }
+
+    // ...and the allowlisted, offline command still passes.
+    let output = run(tool("mask check \"090-1234-5678\""), &data, None);
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).trim().is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
 fn a_resumed_transcript_is_rescanned_without_naming_values() {
     if !python_available() {
         eprintln!("skipping: python3 not available");

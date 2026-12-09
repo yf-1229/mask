@@ -195,6 +195,65 @@ fn refuses_a_destination_inside_the_source_spelled_through_a_symlink() {
     assert!(!real.join("work").exists(), "nothing was written");
 }
 
+/// `--force` authorises a merge into a non-empty destination and nothing more.
+/// A symlinked subdirectory inside that destination must fail the export closed:
+/// writing through it would create files outside the tree the operator named,
+/// which `--force` never authorised. (Commit 9cc1434 resolved the destination
+/// root; this is the rest of the path.)
+#[cfg(unix)]
+#[test]
+fn refuses_a_symlinked_subdirectory_inside_the_destination() {
+    let root = tree("export-dst-symlink-dir");
+    let src = root.join("raw");
+    let dst = root.join("work");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/list.txt"), "山田太郎\n").unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dst.join("sub")).unwrap();
+
+    let mut session = session();
+    let options = ExportOptions {
+        force: true,
+        ..ExportOptions::default()
+    };
+    let error = export_tree(&mut session, &src, &dst, &options)
+        .expect_err("a symlinked subdirectory is refused");
+    let message = format!("{error:#}");
+    assert!(message.contains("symlink"), "{message}");
+    assert!(
+        !outside.join("list.txt").exists(),
+        "nothing may be written through the link: {:?}",
+        std::fs::read_dir(&outside).map(|entries| entries.count())
+    );
+}
+
+/// The same rule for the file's own name: a symlink planted where the masked
+/// file would go is refused, not followed and not replaced.
+#[cfg(unix)]
+#[test]
+fn refuses_a_symlink_at_the_output_name() {
+    let root = tree("export-dst-symlink-file");
+    let src = root.join("raw");
+    let dst = root.join("work");
+    let victim = root.join("victim.txt");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), "山田太郎\n").unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(&victim, "untouched\n").unwrap();
+    std::os::unix::fs::symlink(&victim, dst.join("a.txt")).unwrap();
+
+    let mut session = session();
+    let options = ExportOptions {
+        force: true,
+        ..ExportOptions::default()
+    };
+    let error = export_tree(&mut session, &src, &dst, &options).expect_err("refused");
+    assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
+}
+
 #[test]
 fn reports_a_likely_miss_by_line_without_naming_the_value() {
     let root = tree("export-suspicion");

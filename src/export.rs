@@ -22,7 +22,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
+use crate::replace::ImportStatus;
 use crate::session::Session;
+use crate::vault::{VaultRecord, VaultTable};
 
 /// What a run may do beyond the fail-closed defaults.
 #[derive(Default)]
@@ -83,6 +85,15 @@ pub fn export_tree(
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", src.display()))?;
     validate_destination(&src_canon, dst, options.force)?;
+    // Create and resolve the destination root exactly once. Everything written
+    // below it is then walked one component at a time, because
+    // `validate_destination` can only vouch for the root: with `--force` into a
+    // tree another principal can write, a symlinked subdirectory would otherwise
+    // carry the export's files outside the destination.
+    std::fs::create_dir_all(dst).with_context(|| format!("cannot create {}", dst.display()))?;
+    let dst_root = dst
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", dst.display()))?;
 
     let mut report = ExportReport::default();
     let mut images = image_support(options.ocr_models);
@@ -136,7 +147,7 @@ pub fn export_tree(
                             label: suspicion.kind.label(),
                         });
                     }
-                    write_private(&dst.join(&rel_path), masked.as_bytes())?;
+                    write_private(&dst_root, &rel_path, masked.as_bytes())?;
                     report.masked.push(label);
                 }
                 Err(_) => match images.extract(&label, &bytes, session)? {
@@ -144,8 +155,8 @@ pub fn export_tree(
                     ImageOutcome::Text(masked) => {
                         // Pixels are never copied: the masked text is the only
                         // artifact, next to where the image was.
-                        let target = dst.join(format!("{label}.txt"));
-                        write_private(&target, masked.as_bytes())?;
+                        let target = PathBuf::from(format!("{label}.txt"));
+                        write_private(&dst_root, &target, masked.as_bytes())?;
                         report.masked.push(format!("{label}.txt"));
                         report.excluded.push(ExcludedFile {
                             path: label,
@@ -155,7 +166,7 @@ pub fn export_tree(
                     }
                     ImageOutcome::NotAnImage(reason) => {
                         if options.copy_unknown {
-                            write_private(&dst.join(&rel_path), &bytes)?;
+                            write_private(&dst_root, &rel_path, &bytes)?;
                             report.copied_unknown.push(label);
                         } else {
                             report.excluded.push(ExcludedFile {
@@ -169,6 +180,109 @@ pub fn export_tree(
         }
     }
     Ok(report)
+}
+
+/// A pseudonym token the vault already binds to one value while the session
+/// bound it to another. Carries the token only — never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenClash {
+    pub token: String,
+}
+
+impl std::fmt::Display for TokenClash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the token {} is already bound to a different value in the vault, so a working copy \
+             carrying it would not restore to its own value",
+            self.token
+        )
+    }
+}
+
+impl std::error::Error for TokenClash {}
+
+/// Allocate this export's ids against the vault, before a single file is masked.
+///
+/// The id pool is a per-session shuffle, so a fresh export can draw an id the
+/// vault already owns; the working copy would then carry that token for a
+/// different person, and the merge into the vault keeps the older value while
+/// `mask restore` rebuilds its map from the vault. The result is the one failure
+/// this workflow exists to prevent: a restore that emits another person's real
+/// value, with exit 0 and no unresolved token to warn anyone.
+///
+/// Importing every stored binding first removes each bound id from the pool (and
+/// keeps a value's token stable across exports, which is what makes the working
+/// copies mutually consistent). A vault that has bound as many entities as the
+/// session has room for now fails the export with
+/// [`crate::replace::SessionFull`] instead of reusing an id — strictness over
+/// availability, because the available alternative is a copy that restores
+/// wrong.
+///
+/// [`TokenClash`] means the stored table itself binds one token to two values (a
+/// corrupted or hand-edited vault). No merge rule can restore such a table, so
+/// the export refuses instead of writing a copy on top of it.
+pub fn bind_against_vault(session: &mut Session, table: &VaultTable) -> Result<(), TokenClash> {
+    for record in &table.records {
+        match session
+            .pseudonyms
+            .import_record(&record.token, &record.value, record.occurrences)
+        {
+            ImportStatus::Imported | ImportStatus::Already => {}
+            ImportStatus::Conflict => {
+                return Err(TokenClash {
+                    token: record.token.clone(),
+                })
+            }
+            // A token this build cannot parse never occupied an id in the pool,
+            // so it cannot collide. The record stays untouched in the vault and
+            // `mask restore` counts it as an unusable record.
+            ImportStatus::Invalid => {}
+        }
+    }
+    Ok(())
+}
+
+/// Merge a finished export's bindings into the vault table; returns how many are
+/// new.
+///
+/// A token the table already binds to a different value is [`TokenClash`] and
+/// fatal for the export — never "keep the older value": the working copy on disk
+/// was written minutes ago with the new meaning, so preferring the old value is
+/// exactly what makes a later restore substitute the wrong person. With
+/// [`bind_against_vault`] run first this cannot happen; this is the check that
+/// keeps it that way.
+///
+/// The session must have been seeded from `table` ([`bind_against_vault`]): for
+/// an imported binding the session's occurrence count already contains the
+/// imported base, so it replaces the table's count instead of being added to it.
+pub fn merge_into_vault(table: &mut VaultTable, session: &Session) -> Result<usize, TokenClash> {
+    let mut added = 0usize;
+    for record in session.pseudonyms.export_records() {
+        match table
+            .records
+            .iter_mut()
+            .find(|existing| existing.token == record.token)
+        {
+            Some(existing) if existing.value == record.value => {
+                existing.occurrences = record.occurrences;
+            }
+            Some(_) => {
+                return Err(TokenClash {
+                    token: record.token,
+                })
+            }
+            None => {
+                table.records.push(VaultRecord {
+                    token: record.token,
+                    value: record.value,
+                    occurrences: record.occurrences,
+                });
+                added += 1;
+            }
+        }
+    }
+    Ok(added)
 }
 
 /// Why a binary file was not turned into text.
@@ -365,29 +479,152 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
 }
 
 /// Atomic, mode-600 write into the working copy.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+///
+/// Everything below the destination root is checked with `lstat` first: a
+/// symlinked subdirectory (or a symlink sitting on the file's own name) is
+/// refused rather than followed, so `--force` into a directory another
+/// principal can write can never create or replace a file outside the
+/// destination. Symlinks are never followed on the source side either; the same
+/// rule is owed to the destination. `--force` authorises a merge into a
+/// non-empty tree and nothing more.
+///
+/// The check is per component with `lstat` (no `openat`/`O_NOFOLLOW` here, to
+/// stay on std), so a principal that can swap a directory for a symlink between
+/// the check and the open still wins that race; the window is one `create` wide
+/// and the content is pseudonyms only, which is why the stricter fix (a
+/// descriptor-relative walk) is not owed by this path.
+///
+/// The temp file is created exclusively under a random name for the same reason
+/// `restore -o` does it: a pre-planted entry must not be reused as the carrier
+/// of the rename.
+fn write_private(dst_root: &Path, rel_path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
+    let path = dst_root.join(rel_path);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+        create_dir_all_below_root(dst_root, parent)?;
     }
-    let tmp = path.with_extension("masktmp");
-    {
-        let mut file = std::fs::File::create(&tmp)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
+    refuse_symlink(&path)?;
+    let mut collided = 0u32;
+    let (tmp, mut file) = loop {
+        let candidate = parent_or_dot(&path).join(format!(
+            ".{}.{}.masktmp",
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            crate::replace::random_hex(8)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && collided < 16 => {
+                collided += 1;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot write {}", candidate.display()))
+            }
+        }
+    };
+    let written = (|| -> Result<()> {
         file.write_all(bytes)
             .with_context(|| format!("cannot write {}", tmp.display()))?;
         file.sync_all()
             .with_context(|| format!("cannot write {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Set on the handle, and re-read: the working copy holds pseudonyms,
+            // but it is written next to an operator's own tree and mode 600 is
+            // the stated contract.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("cannot set permissions on {}", tmp.display()))?;
+            let actual = file.metadata()?.permissions().mode() & 0o777;
+            if actual != 0o600 {
+                anyhow::bail!("refusing to commit a file with mode {actual:o} instead of 600");
+            }
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("cannot write {}", path.display()));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("cannot set permissions on {}", tmp.display()))?;
+    if let Err(error) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("cannot write {}", path.display()));
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
+}
+
+fn parent_or_dot(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+/// `create_dir_all` that refuses to walk through anything that is not a real
+/// directory below `root`.
+fn create_dir_all_below_root(root: &Path, dir: &Path) -> Result<()> {
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let mut current = if dir.starts_with(root) {
+        root.to_path_buf()
+    } else {
+        PathBuf::new()
+    };
+    for component in rel.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                // `rel` comes from a directory entry name, so this cannot occur;
+                // if it ever does, the path left the destination.
+                bail!("refusing to write through {}", dir.display());
+            }
+            other => current.push(other),
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => bail!(
+                "refusing to write through the symlink {} — symlinks below the destination are \
+                 never followed (nothing was written outside {})",
+                current.display(),
+                root.display()
+            ),
+            Ok(meta) if !meta.is_dir() => bail!(
+                "{} exists and is not a directory (refusing to merge the export there)",
+                current.display()
+            ),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .with_context(|| format!("cannot create {}", current.display()))?;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot stat {}", current.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an existing symlink on the path we are about to replace.
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => bail!(
+            "refusing to write {} — it is a symlink and symlinks below the destination are never \
+             followed",
+            path.display()
+        ),
+        Ok(meta) if !meta.is_file() => bail!(
+            "{} exists and is not a regular file (refusing to replace it)",
+            path.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot stat {}", path.display())),
+    }
 }
 
 /// Group suspicions by path for the CLI report.

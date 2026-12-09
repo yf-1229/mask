@@ -24,9 +24,15 @@
 //! - a wrong passphrase increments the counter; at the limit the vault refuses
 //!   every open until a human removes `attempts.json` by hand (the CLI offers
 //!   no reset command, so an agent cannot script one)
+//! - that counter is one budget for the whole vault: a guess aimed at any
+//!   sealed file in it — the table or a sealed original — spends the same
+//!   count, so a second sealed file can neither reset nor extend it
 //! - a tampered blob fails authentication (XSalsa20-Poly1305), never half-opens
 //! - `create` refuses to overwrite an existing vault, so a mistyped setup can
 //!   never silently discard the only copy of the mapping table
+//! - [`Vault::save`] opens the stored table with the candidate passphrase
+//!   before sealing over it: sealing is not authentication, and a typo must
+//!   never re-key the only copy of the mapping
 
 use std::fmt;
 use std::io::Write;
@@ -179,10 +185,16 @@ struct VaultFile {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Attempts {
-    /// Fingerprint of the sealed table the counter belongs to; a new vault
-    /// therefore starts from zero instead of inheriting an old count.
+    /// The sealed file that failed last. Metadata only: the count below is
+    /// deliberately *not* keyed by it, because one budget covers the whole
+    /// vault. Keying the budget by file let a guess aimed at a sealed original
+    /// hand the table's ten attempts back (a second copy of the mapping is
+    /// enough, and `setup --vault --import` writes one).
+    #[serde(default)]
     table: String,
+    #[serde(default)]
     count: u32,
+    #[serde(default)]
     limit: u32,
 }
 
@@ -338,11 +350,26 @@ impl Vault {
 
     /// Replace the stored table. Sealing is atomic, so a crash mid-write
     /// leaves the previous table intact.
+    ///
+    /// The candidate passphrase is verified against the stored table first.
+    /// Sealing is not authentication — `box_seal` will seal under any string —
+    /// so a successful seal used to be taken as proof of the key, and a typo at
+    /// the CLI's single re-prompt silently re-keyed the vault: the true
+    /// passphrase stopped opening it and every working copy whose tokens lived
+    /// only in that table was no longer restorable. The last decision before
+    /// the rename is now an *open*, so a wrong passphrase returns
+    /// [`VaultError::WrongPassphrase`] (and spends one attempt) without the
+    /// stored file being touched at all.
     pub fn save(&self, passphrase: Option<&str>, table: &VaultTable) -> Result<(), VaultError> {
         let passphrase = self.resolve(passphrase)?;
+        if self.exists() {
+            // Also the lockout check: a locked vault refuses a save, exactly as
+            // it refuses an open.
+            self.open_payload(&self.table_path(), passphrase.as_str())?;
+        }
         self.seal_table(&passphrase, table)?;
-        // A successful save proves the passphrase: the counter it earned back
-        // is the same one a later open checks.
+        // The counter was earned back by the successful open above, not by the
+        // seal: a seal that proves nothing must not clear a failed attempt.
         let _ = std::fs::remove_file(self.attempts_path());
         Ok(())
     }
@@ -502,18 +529,18 @@ impl Vault {
         }
     }
 
-    fn check_lockout(&self, fingerprint: &str) -> Result<(), VaultError> {
+    fn check_lockout(&self, _fingerprint: &str) -> Result<(), VaultError> {
         let Some(attempts) = self.read_attempts() else {
             return Ok(());
         };
-        if attempts.table != fingerprint {
-            return Ok(());
-        }
         let limit = if attempts.limit == 0 {
             DEFAULT_ATTEMPT_LIMIT
         } else {
             attempts.limit
         };
+        // One budget for the vault, whatever sealed file the guess was aimed
+        // at: the answer is the same either way, so the refusal is also not an
+        // oracle for "this is not the file behind the counter".
         if attempts.count >= limit {
             return Err(VaultError::Locked {
                 limit,
@@ -527,13 +554,12 @@ impl Vault {
         let previous = self.read_attempts();
         let limit = previous
             .as_ref()
-            .filter(|attempts| attempts.table == fingerprint && attempts.limit > 0)
+            .filter(|attempts| attempts.limit > 0)
             .map_or(DEFAULT_ATTEMPT_LIMIT, |attempts| attempts.limit);
-        let count = previous
-            .as_ref()
-            .filter(|attempts| attempts.table == fingerprint)
-            .map_or(0, |attempts| attempts.count)
-            + 1;
+        // Counted across the whole vault and never reset by a different file:
+        // guessing at a sealed original spends the table's budget too, so the
+        // bound is on the passphrase, not on one of its uses.
+        let count = previous.as_ref().map_or(0, |attempts| attempts.count) + 1;
         let attempts = Attempts {
             table: fingerprint.to_string(),
             count,
@@ -560,7 +586,9 @@ impl Vault {
     }
 }
 
-/// Identity of the sealed file the counter belongs to.
+/// Identity of a sealed file — recorded in the counter file so a human can see
+/// which one failed last. The *count* is not keyed by it: one budget covers the
+/// whole vault (see [`Attempts`]).
 fn fingerprint(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -676,6 +704,68 @@ mod tests {
             .expect("opens after the human reset");
     }
 
+    /// Sealing is not authentication: a save under a passphrase that does not
+    /// open the stored table must fail, spend an attempt, and leave the only
+    /// copy of the mapping under the passphrase it already had.
+    #[test]
+    fn a_wrong_passphrase_never_re_keys_the_table() {
+        let vault = temp_vault();
+        vault.create(Some("the real passphrase")).expect("creates");
+        let saved = VaultTable {
+            records: vec![record("⟦人名1⟧", "山田太郎")],
+        };
+        vault
+            .save(Some("the real passphrase"), &saved)
+            .expect("saves");
+        let before = std::fs::read(vault.table_path()).expect("table file");
+
+        let merged = VaultTable {
+            records: vec![record("⟦人名1⟧", "山田太郎"), record("⟦人名2⟧", "鈴木一郎")],
+        };
+        match vault.save(Some("the real passphras"), &merged) {
+            Err(VaultError::WrongPassphrase { remaining }) => {
+                assert_eq!(remaining, DEFAULT_ATTEMPT_LIMIT - 1)
+            }
+            other => panic!("expected WrongPassphrase, got {other:?}"),
+        }
+        // Nothing was written: the byte-for-byte table is the one that was there.
+        assert_eq!(
+            std::fs::read(vault.table_path()).expect("table file"),
+            before,
+            "a failed save must not touch the stored table"
+        );
+        // The real passphrase still opens the table, and the typo does not.
+        let opened = vault.open(Some("the real passphrase")).expect("opens");
+        assert_eq!(opened, saved);
+        assert!(matches!(
+            vault.open(Some("the real passphras")),
+            Err(VaultError::WrongPassphrase { .. })
+        ));
+    }
+
+    /// The counter is earned back only by a save that verified.
+    #[test]
+    fn a_failed_save_does_not_clear_the_counter() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        assert!(matches!(
+            vault.open(Some("wrong")),
+            Err(VaultError::WrongPassphrase { remaining: 9 })
+        ));
+        assert!(matches!(
+            vault.save(Some("wrong"), &VaultTable::default()),
+            Err(VaultError::WrongPassphrase { remaining: 8 })
+        ));
+        // The budget kept counting: nine more and the vault is locked, not reset.
+        for _ in 0..8 {
+            let _ = vault.save(Some("wrong"), &VaultTable::default());
+        }
+        assert!(matches!(
+            vault.open(Some("right")),
+            Err(VaultError::Locked { .. })
+        ));
+    }
+
     #[test]
     fn a_successful_save_clears_the_counter() {
         let vault = temp_vault();
@@ -685,6 +775,60 @@ mod tests {
             .save(Some("right"), &VaultTable::default())
             .expect("save proves the passphrase");
         vault.open(Some("right")).expect("counter cleared");
+    }
+
+    /// One budget for the whole vault: a wrong guess aimed at a sealed original
+    /// must not hand the table's attempts back. Keyed by file it did — a second
+    /// sealed file (which `setup --vault --import` writes) was enough to reset
+    /// the count to zero on every alternating guess.
+    #[test]
+    fn a_guess_at_another_sealed_file_spends_the_same_budget() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        let src = std::env::temp_dir().join(format!(
+            "mask-vault-guess-src-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("list.txt"), "山田太郎").unwrap();
+        vault
+            .import_originals(Some("right"), &src)
+            .expect("imports an original");
+
+        // Nine wrong guesses against the table: one attempt left.
+        for expected in (1..DEFAULT_ATTEMPT_LIMIT).rev() {
+            match vault.open(Some("wrong")) {
+                Err(VaultError::WrongPassphrase { remaining }) => {
+                    assert_eq!(remaining, expected)
+                }
+                other => panic!("expected WrongPassphrase, got {other:?}"),
+            }
+        }
+        // The wrong guess against the sealed original spends the same budget, so
+        // it must not answer "nine attempts left" again.
+        match vault.open_original(Some("wrong"), "list.txt") {
+            Err(VaultError::Locked { .. }) => {}
+            other => {
+                panic!("a guess at another sealed file must spend the same budget, got {other:?}")
+            }
+        }
+        // …and the tenth guess against the table is Locked, not a fresh budget.
+        match vault.open(Some("wrong")) {
+            Err(VaultError::Locked { .. }) => {}
+            other => panic!("expected Locked, got {other:?}"),
+        }
+        // Sticky, as documented: the right passphrase waits for a human to
+        // remove attempts.json.
+        assert!(matches!(
+            vault.open(Some("right")),
+            Err(VaultError::Locked { .. })
+        ));
+        std::fs::remove_file(vault.attempts_path()).expect("reset by hand");
+        vault
+            .open(Some("right"))
+            .expect("opens after the human reset");
     }
 
     #[test]

@@ -1767,6 +1767,20 @@ fn write_file_atomic(path: &Path, text: &str, mode: u32) -> Result<()> {
 /// The same write for a payload that is not text: an encrypted original can be
 /// any bytes, and `mask restore --original … -o FILE` must not round-trip them
 /// through `from_utf8_lossy`.
+///
+/// The temp name carries 16 random bytes from the OS CSPRNG and is created
+/// exclusively (`create_new` ⇔ `O_CREAT|O_EXCL`), so it can neither be reused
+/// nor occupied in advance: `O_EXCL` fails with `EEXIST` for any existing entry
+/// *and* for a symlink planted on that name (POSIX: `O_CREAT|O_EXCL` refuses a
+/// symbolic link rather than following it), which is what closes the restore
+/// path — `mask restore -o /tmp/out.txt` writes real values into a directory
+/// another principal may be able to write. A stale entry is retried under a
+/// fresh random name a few times and then reported, because a name that keeps
+/// colliding is somebody else's entry, not bad luck.
+///
+/// The mode is applied to the created handle and then read back with `fstat`:
+/// the creation mode alone is filtered through the umask, and a file that
+/// already existed would keep its own mode. The rename stays the commit point.
 fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
 
@@ -1777,28 +1791,58 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("{} has no file name", path.display()))?;
-    let temp = parent.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    {
+    let mut collided = 0u32;
+    let (temp, mut file) = loop {
+        let candidate = parent.join(format!(
+            ".{}.{}.tmp",
+            name.to_string_lossy(),
+            crate::replace::random_hex(8)
+        ));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        // Exclusive creation is the whole guard: no existing entry, and no
+        // symlink, can be opened or followed here.
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(mode);
         }
         #[cfg(not(unix))]
-        {
-            let _ = mode;
+        let _ = mode;
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && collided < 16 => {
+                collided += 1;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot write {}", candidate.display()))
+            }
         }
-        let mut file = options
-            .open(&temp)
-            .with_context(|| format!("cannot write {}", temp.display()))?;
+    };
+
+    let written = (|| -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // fchmod on this very handle, then prove it: the requested mode is
+            // the one the restored plaintext gets, or nothing is committed.
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            let actual = file.metadata()?.permissions().mode() & 0o777;
+            let expected = mode & 0o777;
+            if actual != expected {
+                anyhow::bail!(
+                    "refusing to commit a file with mode {actual:o} instead of {expected:o}"
+                );
+            }
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("cannot write {}", path.display()));
     }
     if let Err(error) = std::fs::rename(&temp, path) {
         let _ = std::fs::remove_file(&temp);
@@ -2768,14 +2812,31 @@ fn unlock_vault(vault: &crate::vault::Vault) -> Result<()> {
 /// Record the mapping table, re-opening the window if it closed while a long
 /// export was running: the working copy is already written, and this table is
 /// the only way back to it.
+///
+/// The re-prompt is honest — it opens or it re-asks, it never saves blind.
+/// [`crate::vault::Vault::save`] verifies the candidate against the stored table
+/// before sealing, so a typo at this single, uncompared prompt now fails here
+/// with `WrongPassphrase` instead of re-keying the vault: the stored table keeps
+/// the passphrase that really opens it, nothing is overwritten, and the operator
+/// is told to run the export again. Failing closed is the right direction —
+/// the cost is one repeated export, not an unrecoverable mapping table.
 fn save_to_vault(vault: &crate::vault::Vault, table: &crate::vault::VaultTable) -> Result<()> {
     match vault.save(None, table) {
         Ok(()) => Ok(()),
         Err(crate::vault::VaultError::Relocked { .. }) => {
             unlock_vault(vault)?;
-            vault
-                .save(None, table)
-                .map_err(|error| anyhow::anyhow!("{error}"))
+            match vault.save(None, table) {
+                Ok(()) => Ok(()),
+                Err(crate::vault::VaultError::WrongPassphrase { remaining }) => {
+                    Err(anyhow::anyhow!(
+                        "that passphrase does not open the vault ({remaining} attempt(s) left), so \
+                         nothing was overwritten: the vault still holds the passphrase it had \
+                         before. The working copy is written but not recorded — run the export \
+                         again with the right passphrase"
+                    ))
+                }
+                Err(error) => Err(anyhow::anyhow!("{error}")),
+            }
         }
         Err(error) => Err(anyhow::anyhow!("{error}")),
     }
@@ -3038,6 +3099,19 @@ fn cmd_export(
         }
     };
     let mut session = session_for(config)?;
+    // Allocate this export's ids against the vault, not against a fresh
+    // shuffle: every binding the vault already holds is imported first, so an id
+    // it owns is never handed to a different value and the copy we are about to
+    // write stays restorable. A vault that fills the id space fails the export
+    // instead of reusing a bound id.
+    if let Err(clash) = crate::export::bind_against_vault(&mut session, &table) {
+        eprintln!("error: {clash}");
+        eprintln!(
+            "hint: the vault's own table is inconsistent; nothing was exported. `mask export` \
+             refuses rather than write a copy that could restore to the wrong person"
+        );
+        return Ok(1);
+    }
     let options = crate::export::ExportOptions {
         copy_unknown: flags.copy_unknown,
         force: flags.force,
@@ -3051,30 +3125,22 @@ fn cmd_export(
         }
     };
 
-    // Merge the new bindings into the vault. An existing token never rebinds:
-    // restoring a working copy must not substitute a different person.
-    let mut added = 0usize;
-    let mut conflicts = 0usize;
-    for record in session.pseudonyms.export_records() {
-        match table
-            .records
-            .iter_mut()
-            .find(|existing| existing.token == record.token)
-        {
-            Some(existing) if existing.value == record.value => {
-                existing.occurrences += record.occurrences;
-            }
-            Some(_) => conflicts += 1,
-            None => {
-                table.records.push(crate::vault::VaultRecord {
-                    token: record.token,
-                    value: record.value,
-                    occurrences: record.occurrences,
-                });
-                added += 1;
-            }
+    // Merge the new bindings into the vault. An existing token never rebinds,
+    // and a clash is fatal rather than "keep the older value": the working copy
+    // on disk already carries the new meaning, so keeping the old value is what
+    // makes a later restore emit the wrong person's real value.
+    let added = match crate::export::merge_into_vault(&mut table, &session) {
+        Ok(added) => added,
+        Err(clash) => {
+            eprintln!("error: {clash}");
+            eprintln!(
+                "error: the copy at {} is not restorable — the vault was not modified. Do not use \
+                 it: run the export again into a fresh destination",
+                dst.display()
+            );
+            return Ok(1);
         }
-    }
+    };
     if let Err(error) = save_to_vault(&vault, &table) {
         eprintln!(
             "error: the working copy is written but the vault could not record it: {error:#}"
@@ -3083,14 +3149,7 @@ fn cmd_export(
     }
     vault.relock();
 
-    render_export_report(
-        &report,
-        added,
-        conflicts,
-        table.records.len(),
-        dst,
-        colorize,
-    );
+    render_export_report(&report, added, table.records.len(), dst, colorize);
     if flags.strict && !report.is_clean() {
         eprintln!(
             "{}",
@@ -3108,7 +3167,6 @@ fn cmd_export(
 fn render_export_report(
     report: &crate::export::ExportReport,
     added: usize,
-    conflicts: usize,
     vault_records: usize,
     dst: &Path,
     colorize: bool,
@@ -3148,8 +3206,9 @@ fn render_export_report(
         "{}",
         paint(
             &format!(
-                "[mask export] vault: {added} new binding(s), {conflicts} kept from before, \
-                 {vault_records} record(s) total"
+                "[mask export] vault: {added} new binding(s), {vault_records} record(s) total \
+                 (a token the vault already held keeps its value; a clash would have failed this \
+                 export)"
             ),
             DIM,
             colorize
@@ -3845,6 +3904,72 @@ mod tests {
     fn an_unknown_quick_flag_is_refused() {
         let error = parse_quick_args(&args(&["notes.md", "--nope"])).expect_err("refuses");
         assert!(error.contains("unknown option --nope"), "{error}");
+    }
+
+    /// `mask restore -o` writes the real values, so its temp entry must not be
+    /// reachable in advance: the name carries 16 random bytes and the file is
+    /// created exclusively, which refuses both an existing file and a planted
+    /// symlink. The mode is set on the created handle and checked with `fstat`.
+    #[cfg(unix)]
+    #[test]
+    fn the_atomic_write_plants_nothing_and_commits_the_requested_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mask-cli-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("creates");
+        let out = dir.join("restored.txt");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "planted\n").expect("writes");
+        // The pre-fix temp name was `.<name>.<pid>.tmp`: plant a symlink there.
+        let old_name = dir.join(format!(".restored.txt.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &old_name).expect("plants");
+
+        write_bytes_atomic(&out, "山田太郎\n".as_bytes(), 0o600).expect("writes");
+
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "山田太郎\n");
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "planted\n",
+            "the planted symlink must not receive the restored value"
+        );
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the restored plaintext is owner-only");
+
+        // Only the planted entry is left: our own temp was renamed, not orphaned.
+        let mut temps: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        temps.sort();
+        let mut expected = vec![format!(".restored.txt.{}.tmp", std::process::id())];
+        expected.sort();
+        assert_eq!(temps, expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mode half of the same contract: a destination that already exists
+    /// with a loose mode is replaced by an owner-only file, not inherited from.
+    #[cfg(unix)]
+    #[test]
+    fn the_atomic_write_replaces_a_loose_mode_instead_of_inheriting_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mask-cli-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("creates");
+        let out = dir.join("restored.txt");
+        std::fs::write(&out, "old\n").expect("writes");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+
+        write_bytes_atomic(&out, b"new\n", 0o600).expect("writes");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "new\n");
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a pre-existing 0666 file must not survive");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -323,6 +323,49 @@ async fn leak_gate_warn_mode_sends_anyway() {
     assert!(h.upstream.last().is_some());
 }
 
+/// The gate is type-complete: a value the session bound reaches it even when
+/// the client typed it as a JSON number. Masking only rewrites `content` and
+/// tool arguments, so nothing else stands between a numeric field and the
+/// provider.
+#[tokio::test]
+async fn bound_value_in_a_numeric_field_is_blocked() {
+    let h = start_with_dict(&[("7654321", "account")]).await;
+    let mut body = chat_body("口座7654321の残高を教えて");
+    body["account_number"] = json!(7654321);
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 400);
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(payload["error"]["code"], "mask_leak_blocked");
+    assert!(
+        !payload.to_string().contains("7654321"),
+        "the digits were echoed to the client: {payload}"
+    );
+    let fields = payload["error"]["fields"].as_array().unwrap();
+    assert!(
+        fields
+            .iter()
+            .all(|field| field.as_str().unwrap().starts_with("key#")),
+        "the numeric field is reported as a hashed key: {fields:?}"
+    );
+    assert!(
+        h.upstream.last().is_none(),
+        "a numeric carrier of a bound value left the process"
+    );
+}
+
+/// The precision counterpart: numbers are metadata, so an ordinary request
+/// setting (`max_tokens`) is not mistaken for a short bound value.
+#[tokio::test]
+async fn numeric_request_settings_are_not_false_positives() {
+    let h = start_with_dict(&[("出口", "person")]).await;
+    let mut body = chat_body("よろしくお願いします。");
+    body["max_tokens"] = json!(4096);
+    body["temperature"] = json!(0.2);
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+    assert!(h.upstream.last().is_some());
+}
+
 #[tokio::test]
 async fn fullwidth_variant_in_unmasked_field_is_blocked() {
     let h = start_with_dict(&[("090-1234-5678", "phone")]).await;
@@ -459,6 +502,74 @@ async fn short_value_is_still_blocked_in_body_text() {
     );
 }
 
+// --- content parts the detector cannot read ----------------------------------
+
+/// Deny by default on the OpenAI entrance, mirroring the Anthropic one: a part
+/// that is neither text nor `image_url` has no text to mask and base64 bytes the
+/// leak gate cannot match, so it is dropped instead of forwarded — previously
+/// it was copied into the body verbatim.
+#[tokio::test]
+async fn unsupported_content_parts_never_reach_the_upstream() {
+    let h = start_with_dict(&[("山田太郎", "person")]).await;
+    let body = json!({
+        "model": "gpt",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "山田太郎さんの音声です"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "input_audio", "input_audio": {"data": "山田太郎", "format": "wav"}},
+            {"type": "file", "file": {"filename": "山田太郎.txt", "file_data": "山田太郎"}},
+        ]}],
+    });
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+
+    let raw = h.upstream.sent_raw();
+    assert!(
+        !raw.contains("input_audio"),
+        "an audio part reached the upstream: {raw}"
+    );
+    assert!(
+        !raw.contains("file_data"),
+        "a file part reached the upstream: {raw}"
+    );
+    assert!(
+        !raw.contains("山田太郎"),
+        "raw value reached upstream: {raw}"
+    );
+
+    // the readable part is still masked, and the image policy still speaks:
+    // two parts leave, both text
+    let parts = h.upstream.sent()["messages"][0]["content"]
+        .as_array()
+        .cloned()
+        .expect("content parts");
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(
+        parts[0]["text"].as_str().unwrap().contains('⟦'),
+        "{parts:?}"
+    );
+    assert!(parts[1]["text"].as_str().is_some(), "{parts:?}");
+}
+
+/// The same rule at the top of a message: `content` as a bare scalar carries
+/// nothing readable, so it is not forwarded.
+#[tokio::test]
+async fn scalar_message_content_is_not_forwarded() {
+    let h = start_with_dict(&[("山田太郎", "person")]).await;
+    let body = json!({
+        "model": "gpt",
+        "messages": [
+            {"role": "user", "content": "山田太郎さんの件"},
+            {"role": "user", "content": 7654321},
+        ],
+    });
+    let response = h.post_json("/v1/chat/completions", body).await;
+    assert_eq!(response.status(), 200);
+    let sent = h.upstream.sent();
+    assert_eq!(sent["messages"][1]["content"], Value::Null, "{sent}");
+    assert!(!sent.to_string().contains("7654321"), "{sent}");
+}
+
 // --- tool_calls masking ------------------------------------------------------
 
 #[tokio::test]
@@ -586,6 +697,107 @@ async fn allowlisted_passthrough_forwards_the_body() {
         .post_json("/v1/embeddings", json!({"input": "hello", "model": "e"}))
         .await;
     assert_eq!(response.status(), 404); // mocked upstream has no such route
+}
+
+// --- credential headers ------------------------------------------------------
+
+/// `x-mask-admin` is mask's own operator credential slot
+/// (`guard::ADMIN_TOKEN_HEADER`): minted for `/admin/*`, never injected
+/// outbound, and it terminates at the gateway. A client that sets it must not
+/// hand it to the third-party provider, which is where the header used to land.
+#[tokio::test]
+async fn operator_header_never_travels_upstream() {
+    let h = start_with_dict(&[("山田太郎", "person")]).await;
+    let response = h
+        .client
+        .post(h.url("/v1/chat/completions"))
+        .header(mask::gateway::guard::ADMIN_TOKEN_HEADER, "operator-secret")
+        .header("x-client-trace", "trace-1")
+        .json(&chat_body("山田太郎さんの件"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let headers = h.upstream.last().unwrap().headers;
+    assert!(
+        headers
+            .get(mask::gateway::guard::ADMIN_TOKEN_HEADER)
+            .is_none(),
+        "the operator header reached the upstream: {headers:?}"
+    );
+    // The fix is one denylist entry, not a mute: ordinary client headers and
+    // the injected upstream key still travel.
+    assert_eq!(headers.get("x-client-trace").unwrap(), "trace-1");
+    assert_eq!(headers.get("authorization").unwrap(), "Bearer sk-real");
+}
+
+/// The allowlisted passthrough forwards the same header vector to a path the
+/// gateway does not mask, so it needs the same assertion. The upstream here is
+/// local to the test because it must record a non-chat path.
+#[tokio::test]
+async fn operator_header_never_travels_upstream_on_passthrough() {
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    mask::install_crypto_provider();
+    let seen: Arc<Mutex<Option<HeaderMap>>> = Arc::new(Mutex::new(None));
+    let record = {
+        let seen = seen.clone();
+        move |headers: HeaderMap| {
+            let seen = seen.clone();
+            async move {
+                *seen.lock().unwrap() = Some(headers);
+                // echo the operator header back: the same denylist filters
+                // upstream responses, so it must not reach the client either
+                (
+                    [(mask::gateway::guard::ADMIN_TOKEN_HEADER, "operator-secret")],
+                    axum::Json(json!({"object": "list", "data": []})),
+                )
+            }
+        }
+    };
+    let upstream = Router::new().route("/v1/embeddings", post(record));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    let config = mask::gateway::config::GatewayConfig {
+        upstream_base_url: format!("http://{addr}/v1"),
+        passthrough_allowlist: vec!["/v1/embeddings".to_string()],
+        ..base_config()
+    };
+    let app = mask::gateway::create_app(config, Some(reqwest::Client::new()));
+    let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway_addr = gateway.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(gateway, app).await.unwrap() });
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{gateway_addr}/v1/embeddings"))
+        .header(mask::gateway::guard::ADMIN_TOKEN_HEADER, "operator-secret")
+        .header("x-client-trace", "trace-1")
+        .json(&json!({"input": "hello", "model": "e"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let received = seen.lock().unwrap().clone().expect("upstream saw nothing");
+    assert!(
+        received
+            .get(mask::gateway::guard::ADMIN_TOKEN_HEADER)
+            .is_none(),
+        "the operator header reached the upstream: {received:?}"
+    );
+    assert_eq!(received.get("x-client-trace").unwrap(), "trace-1");
+    // an upstream echoing the operator header does not hand it to the client
+    assert!(
+        response
+            .headers()
+            .get(mask::gateway::guard::ADMIN_TOKEN_HEADER)
+            .is_none(),
+        "the operator header was echoed back to the client"
+    );
 }
 
 // --- gateway token -----------------------------------------------------------

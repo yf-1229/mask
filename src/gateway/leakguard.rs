@@ -2,11 +2,19 @@
 //!
 //! Masking covers the request shapes the gateway knows about; the gate is a
 //! positive control behind it. Every payload about to leave the gateway is
-//! walked as a JSON structure and every string in it — object keys included —
+//! walked as a JSON structure and every scalar in it — object keys included —
 //! is checked (NFKC-normalized, whole-word) against the raw entity values the
 //! session has ever detected. A hit means a field the masking layer does not
 //! cover carries real PII, so the request is refused before it reaches the
 //! network (fail closed).
+//!
+//! A scalar is a string, a number or a boolean: `"account_number": 7654321`
+//! puts the same characters on the wire as the text that was masked, and the
+//! masking layer rewrites only the fields it knows (content, tool arguments),
+//! so the gate has to read every JSON type. Numbers and booleans are judged as
+//! metadata: a two-character value in `max_tokens` or `temperature` is
+//! ordinary data, and a value inside a longer digit run already fails the
+//! whole-word rule.
 //!
 //! "Whole word" is where precision lives (issue #15). ASCII values must not
 //! touch another ASCII word character (`taro@example.com` is not inside
@@ -277,6 +285,20 @@ pub fn find_leaks(payload: &Value, values: &[String]) -> Vec<Leak> {
     ) {
         match node {
             Value::String(text) => check(text, path, candidates, body_text, leaks),
+            // A number or a boolean carries the characters a client could have
+            // put in a string field, and the masking layer never rewrites one,
+            // so it is judged like any other scalar. Both are metadata
+            // (`body_text = false`): that is where a two-character value meets
+            // `max_tokens`/`temperature`, and a value that is part of a longer
+            // digit run already fails the whole-word rule below.
+            Value::Number(number) => check(&number.to_string(), path, candidates, false, leaks),
+            Value::Bool(flag) => check(
+                if *flag { "true" } else { "false" },
+                path,
+                candidates,
+                false,
+                leaks,
+            ),
             Value::Object(map) => {
                 for (key, child) in map {
                     // Keys are metadata: a short value in a key is not a leak.
@@ -297,7 +319,10 @@ pub fn find_leaks(payload: &Value, values: &[String]) -> Vec<Leak> {
                     path.pop();
                 }
             }
-            _ => {}
+            // `null` carries no characters: nothing to compare. Every other
+            // JSON type is handled above, so a new variant cannot slip through
+            // as a silent `_`.
+            Value::Null => {}
         }
     }
 
@@ -469,5 +494,54 @@ mod tests {
         let with_history = find_leaks(&payload, &["田中".to_string()]);
         assert_eq!(fresh, with_history);
         assert!(with_history.is_empty());
+    }
+
+    /// A number carrier is the same value as the text that was masked: the
+    /// masking layer rewrites only the fields it knows, so the gate has to
+    /// read numbers too or the digits leave untouched.
+    #[test]
+    fn numeric_scalars_are_compared_against_bound_values() {
+        let values = vec!["7654321".to_string()];
+        let numeric = json!({"account_number": 7654321});
+        let leaks = find_leaks(&numeric, &values);
+        assert_eq!(leaks.len(), 1, "{leaks:?}");
+        assert_eq!(
+            leaks[0].value_sha256_prefix,
+            hash_prefix(b"7654321"),
+            "the number is compared as its decimal text"
+        );
+        // A float and a nested position work the same way.
+        assert_eq!(find_leaks(&json!({"row": 7654321.5}), &values).len(), 1);
+        assert_eq!(
+            find_leaks(&json!({"rows": [{"id": 7654321}]}), &values).len(),
+            1
+        );
+        // The same digits inside a longer number are not a whole word.
+        assert!(find_leaks(&json!({"id": 97654321}), &values).is_empty());
+        assert!(find_leaks(&json!({"id": 76543210}), &values).is_empty());
+    }
+
+    /// Booleans are scalars too: a bound value spelled `true` must not pass
+    /// just because the client typed it as a JSON boolean.
+    #[test]
+    fn boolean_scalars_are_compared_against_bound_values() {
+        let values = vec!["true".to_string()];
+        assert_eq!(find_leaks(&json!({"flag": true}), &values).len(), 1);
+        assert!(find_leaks(&json!({"flag": false}), &values).is_empty());
+    }
+
+    /// Numbers and booleans are metadata, not body text: the two-character
+    /// precision rule keeps `max_tokens`/`temperature` from becoming false
+    /// positives, and `null` carries nothing to compare.
+    #[test]
+    fn numbers_are_metadata_so_short_values_do_not_false_positive() {
+        let values = vec!["出口".to_string()];
+        let payload = json!({
+            "max_tokens": 4000,
+            "temperature": 0.2,
+            "metadata": {"count": 12, "flag": true},
+            "null_field": Value::Null,
+        });
+        assert!(find_leaks(&payload, &values).is_empty());
     }
 }

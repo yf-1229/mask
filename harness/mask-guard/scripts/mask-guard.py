@@ -11,6 +11,13 @@ Two protections, one policy (`on_violation`):
   counts, never values. `mask restore`, `mask setup`, `mask serve` and friends
   belong to a human's terminal.
 
+  "Always" is read from the command's shape, not from its first word: variable
+  assignments and wrapper prefixes (`sudo`, `env`, `nice`, `timeout`, `xargs`,
+  `stdbuf`, `command`, `time`, `setsid`, `exec`, `nohup`) are skipped together
+  with their own options and durations, and a command string a wrapper or a shell
+  carries (`bash -c '…'`, `env -S '…'`) is judged as the command it will run.
+  A prefix is a prefix, not a way past the allowlist.
+
 `on_violation = "halt"` (the default) refuses the item and asks for a human;
 `"deny"` refuses it and lets the turn continue, replacing a violating prompt
 with its masked text so the work can go on without the raw value.
@@ -68,15 +75,89 @@ STATS_COUNTERS = (
 )
 
 GUARD_WRAPPERS = {
-    "sudo",
-    "env",
-    "nohup",
     "command",
-    "time",
+    "env",
+    "exec",
     "nice",
-    "stdbuf",
+    "nohup",
     "setsid",
+    "stdbuf",
+    "sudo",
+    "time",
+    "timeout",
+    "xargs",
 }
+
+# Shells that can run the rest of the segment as a command string (`-c`), so
+# that `bash -c 'mask restore x'` is judged as the command it is.
+GUARD_SHELLS = {"ash", "bash", "dash", "ksh", "sh", "zsh"}
+
+# A shell option that takes the command string: `-c`, `-lc`, `--command`.
+SHELL_COMMAND_OPT = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$|^--command$")
+
+# Options that consume the *next* token as their value (`sudo -u root`,
+# `nice -n 5`, `timeout -s KILL 30`). Per wrapper, because the letters collide:
+# `sudo -p` takes a prompt while `command -p` is a flag, and a wrong entry here
+# is a fail-open — it would swallow the `mask` token instead of judging it. An
+# option spelled with its value attached (`-n5`, `-oL`, `--user=root`) is one
+# token and needs no entry.
+WRAPPER_OPTS_WITH_VALUE = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "sudo": {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-p",
+        "--prompt",
+        "-C",
+        "--close-from",
+        "-h",
+        "--host",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-U",
+        "--other-user",
+        "-T",
+        "--command-timeout",
+        "-R",
+        "--chroot",
+        "-D",
+        "--chdir",
+    },
+    "time": {"-o", "--output", "-f", "--format"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": {
+        "-a",
+        "--arg-file",
+        "-d",
+        "--delimiter",
+        "-E",
+        "-I",
+        "--replace",
+        "-L",
+        "--max-lines",
+        "-n",
+        "--max-args",
+        "-P",
+        "--max-procs",
+        "-s",
+        "--max-chars",
+        "--process-slot-var",
+    },
+}
+
+# A `timeout` duration is a positional, not the executable: `timeout 30s mask …`.
+DURATION = re.compile(r"\d+(\.\d+)?[smhd]?")
+
+# How deep a `-c`/`-S` command string may nest. Past it the payload is refused
+# rather than left unread: a depth limit must not become the way past the guard.
+MAX_NESTING = 4
 
 # Shell positions that start a new simple command.
 SEPARATORS = re.compile(r"(?:&&|\|\||[;|&\n()]|\$\(|`)")
@@ -397,33 +478,110 @@ def command_of(tool_name, tool_input):
     return None
 
 
-def mask_invocations(command):
+def skip_prefix(words):
+    """Where the executable is, plus any command string a wrapper will run.
+
+    Returns `(index, payloads)`: `index` is the token that would be executed
+    after the assignments and wrapper arguments, and `payloads` holds the command
+    strings a wrapper carries (`env -S "mask …"`), which are judged separately.
+
+    A wrapper is skipped *together with its own arguments*: the token after
+    `timeout` is a duration, the token after `nice -n` is the niceness, the token
+    after `env -u` is the variable to drop. Treating that token as the executable
+    is how `timeout 30 mask restore` and `sudo -u root mask restore` slipped past
+    this guard: the option was compared with "mask", found different and dropped.
+    """
+    payloads = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
+            index += 1
+            continue
+        base = os.path.basename(word)
+        if base not in GUARD_WRAPPERS:
+            break
+        index += 1
+        values = WRAPPER_OPTS_WITH_VALUE.get(base, ())
+        while index < len(words):
+            option = words[index]
+            if base == "timeout" and DURATION.fullmatch(option):
+                index += 1
+                continue
+            if option == "--":
+                index += 1
+                break  # everything after `--` is the command
+            if not option.startswith("-") or option == "-":
+                break
+            index += 1
+            if option in values and index < len(words):
+                if base == "env" and option in ("-S", "--split-string"):
+                    # `env -S "mask dict list"` is a command string, not a value
+                    # to drop: the rest of the segment is that string.
+                    payloads.append(" ".join(words[index:]))
+                    index = len(words)
+                else:
+                    index += 1  # the option's value, not the executable
+    return index, payloads
+
+
+def unquote(word):
+    """Drop the shell quoting around a token: `'mask`, `mask\\"` -> `mask`."""
+    return re.sub(r"[\"'\\]", "", word)
+
+
+def shell_payload(words):
+    """The command string a shell wrapper was given (`sh -c 'mask …'`)."""
+    for position, word in enumerate(words):
+        if SHELL_COMMAND_OPT.match(word) and position + 1 < len(words):
+            return " ".join(words[position + 1 :])
+    return ""
+
+
+def nested_invocations(payload, depth):
+    """Judge a command string a wrapper or a shell would run itself."""
+    if not payload.strip():
+        return
+    if depth >= MAX_NESTING:
+        # Refused rather than left unread: nesting past the bound is not a pass.
+        yield "(nested command)"
+        return
+    yield from mask_invocations(payload, depth + 1)
+
+
+def mask_invocations(command, depth=0):
     """Yield the subcommand word of every `mask` at a command position."""
     for segment in SEPARATORS.split(command):
         words = segment.split()
-        # Drop `VAR=value` prefixes and wrappers (`sudo`, `env`, `nohup`, …).
-        index = 0
-        while index < len(words):
-            word = words[index]
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word):
-                index += 1
-                continue
-            if os.path.basename(word) in GUARD_WRAPPERS:
-                index += 1
-                # `timeout 30 mask …` and `env FOO=1 mask …` keep the shape
-                if os.path.basename(words[index - 1]) == "timeout" and index < len(words):
-                    if re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[index]):
-                        index += 1
-                continue
-            break
+        index, payloads = skip_prefix(words)
+        for payload in payloads:
+            yield from nested_invocations(payload, depth)
         if index >= len(words):
             continue
-        executable = os.path.basename(words[index].strip("'\""))
+        executable = os.path.basename(unquote(words[index]))
+        if executable in GUARD_SHELLS:
+            # `bash -c 'mask dict list'`: the shell runs a command string, so it
+            # is judged as one instead of being read as a script name.
+            yield from nested_invocations(shell_payload(words[index + 1 :]), depth)
+            continue
         if executable != "mask":
             continue
-        rest = [word.strip("'\"") for word in words[index + 1 :]]
+        rest = [unquote(word) for word in words[index + 1 :]]
         subcommand = rest[0] if rest else ""
         yield subcommand
+
+
+def refuse_command(command):
+    """The refused subcommand of `command`, or None when nothing is refused.
+
+    Pure on purpose: the parser is the decision, so the self-test can pin the
+    wrapped payloads without a `mask` binary, a policy file or a session.
+    """
+    for subcommand in mask_invocations(command):
+        if subcommand in ALLOWED_SUBCOMMANDS:
+            continue
+        return subcommand or "(no subcommand)"
+    return None
 
 
 def handle_pre_tool(payload):
@@ -435,12 +593,7 @@ def handle_pre_tool(payload):
     if not command:
         return
     session_id = payload.get("session_id")
-    violation = None
-    for subcommand in mask_invocations(command):
-        if subcommand in ALLOWED_SUBCOMMANDS:
-            continue
-        violation = subcommand or "(no subcommand)"
-        break
+    violation = refuse_command(command)
     if violation is None:
         return
     record(policy, denied_commands=1)
@@ -535,7 +688,90 @@ def handle_session_end(payload):
     prune_markers()
 
 
+# --- self-test ---------------------------------------------------------------
+
+#: A `-c` string nested deeper than the parser follows is refused, not skipped.
+DEEP_NESTING = "bash -c '" * (MAX_NESTING + 2) + "mask restore" + "'" * (MAX_NESTING + 2)
+
+#: The allowlist is the contract: anything here that resolves to `mask` must be
+#: refused whatever prefix it carries.
+REFUSED_COMMANDS = [
+    "mask restore notes.md",
+    "mask setup --vault",
+    "mask serve",
+    "mask",
+    "mask dict list",
+    "/usr/bin/mask dict list",
+    "./mask dict list",
+    "cd /tmp && mask restore notes.md",
+    "VAR=1 mask restore notes.md",
+    # A wrapper's own arguments must not become the executable.
+    "timeout 30 mask dict list",
+    "timeout 30s mask restore",
+    "timeout -s KILL 30 mask restore",
+    "env -i mask dict list",
+    "env -u VIBE_SESSION mask serve",
+    "env FOO=1 mask dict list",
+    "nice -n 5 mask dict list",
+    "sudo -u root mask restore",
+    "sudo -p 'pw' mask restore",
+    "stdbuf -oL mask export out",
+    "command -p mask setup",
+    "xargs mask dict list",
+    "xargs -n 1 mask dict list",
+    "setsid -f mask restore",
+    "time -p mask dict list",
+    "exec mask restore",
+    # Stacked prefixes, and a nested shell running a command string.
+    "sudo env -i mask restore",
+    "timeout 30 nice -n 5 mask chat hi",
+    "bash -c 'mask dict list'",
+    "sh -lc \"mask serve\"",
+    "bash -c 'cd /tmp && mask restore notes.md'",
+    "sudo bash -c 'mask dict list'",
+    # A command string carried by a wrapper option, not by a value.
+    "env -S 'mask dict list'",
+    "bash -c 'sh -c \"mask restore\"'",
+    "bash -c 'bash -c \"bash -c \\\"bash -c \\\\\\\"mask restore\\\\\\\"\\\"\"'",
+    # Nesting past the depth the parser follows is refused, never waved through.
+    DEEP_NESTING,
+]
+
+ALLOWED_COMMANDS = [
+    "mask check '090-1234-5678'",
+    "mask audit docs/",
+    "ls -l",
+    "git status",
+    "cargo test --offline",
+    "echo mask-guard",
+    "xargs -n 1 echo mask",
+    "sudo -u root ls",
+    "sudo -u root -- ls",
+    "timeout 30 cargo test",
+    "bash -c 'cargo test'",
+    "env -S 'cargo test --offline'",
+]
+
+
+def self_test():
+    failures = 0
+    for command in ALLOWED_COMMANDS:
+        violation = refuse_command(command)
+        if violation is not None:
+            failures += 1
+            print(f"FAIL (should allow) {command!r}: refused as {violation!r}")
+    for command in REFUSED_COMMANDS:
+        if refuse_command(command) is None:
+            failures += 1
+            print(f"FAIL (should refuse) {command!r}")
+    total = len(ALLOWED_COMMANDS) + len(REFUSED_COMMANDS)
+    print(f"{total - failures}/{total} cases behave")
+    return 0 if failures == 0 else 1
+
+
 def main():
+    if sys.argv[1:2] == ["--self-test"]:
+        return self_test()
     try:
         payload = json.load(sys.stdin)
     except (ValueError, OSError):
@@ -555,6 +791,12 @@ def main():
             handle_session_end(payload)
     except GuardError as error:
         sys.stderr.write(f"mask-guard: {error}\n")
+        return 2
+    except Exception as error:  # noqa: BLE001 - a crash must deny, not pass
+        # Anything unforeseen (a payload shape this script did not expect) still
+        # has to be an explicit denial: `strict = true` would escalate an
+        # uncaught traceback, but that is the harness's fallback, not a decision.
+        sys.stderr.write(f"mask-guard: internal error {type(error).__name__}: {error}\n")
         return 2
     return 0
 

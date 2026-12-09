@@ -178,6 +178,77 @@ The design's remaining open items, finished before this release.
   alarm fatigue is measurable rather than suspected. `metrics = false` in
   `policy.toml` turns the recording off
 
+### Security — every finding of the first audit, closed fail-closed
+
+A full source audit (run `run-1`, profile `standard`, at the commit this release
+was cut from) produced 14 confirmed findings: one high, eight medium, five low.
+All fourteen are closed here, each with a regression test. Every fix refuses
+rather than forwards; where a choice was between availability and strictness,
+this release picks strictness.
+
+- **The agent guard reads the paths it is given.** The pre-tool hook chose which
+  payload keys to inspect from the tool *name*, so a read tool was judged on
+  nothing and the operator-file rule never fired for a read. The keys now come
+  from the payload, and camel-case and stdin spellings are covered; an
+  unreadable payload is a refusal, not a pass
+- **The review exemption covers only the operator-file rule.** A line that merely
+  mentioned a repository path — an output redirect did — switched off the
+  gateway, dictionary, admin, guard-switch and process-memory rules. Those now
+  fire regardless of what else the line names
+- **`mask-guard` parses wrapper prefixes.** `timeout 30 mask …`, `env -i mask …`
+  and eight other wrapped forms were allowed because the wrapper's own option was
+  taken for the executable. Wrappers (now including `timeout`, `xargs`, `exec`),
+  their options and values, `bash -c` / `sh -lc` command strings and a nesting
+  bound are handled; the duration branch that could never run is gone
+- **Content the detector cannot read is not sent.** An `input_audio`, `file` or
+  later part type on the OpenAI entrance reached the provider unmasked and
+  outside the image policy. It is dropped now, and logged by JSON kind only, so
+  neither the bytes nor the client's own type string reaches the log
+- **The leak gate reads every scalar.** A bound value carried as a JSON number or
+  boolean (`"account_number": 7654321`) left untouched, because the gate walked
+  strings only and the masking layer rewrites only the fields it knows. Numbers
+  and booleans are compared as metadata, so `max_tokens` and `temperature` do not
+  become false positives
+- **Restore logs carry no values.** The re-mention warning printed the raw value
+  into the gateway log, bypassing the operator-token gate that guards the same
+  values elsewhere. It names the token, the entity kind, the occurrence delta and
+  the leak gate's hash prefix; the value stays in the restored output
+- **`/healthz` is liveness only.** It answered the upstream endpoint and the
+  session scope to an unauthenticated caller. Those fields now need the gateway
+  token or `gateway.status_public`, exactly like `/status`
+- **The operator header terminates at the gateway.** It was missing from the
+  outbound header denylist, so a client-supplied value crossed to the provider on
+  all three entrances. It is in the list now, by constant reference, which also
+  strips a spoofed copy out of upstream responses
+- **A wrong passphrase never re-keys the vault.** The re-prompt path sealed the
+  merged table under a passphrase it never verified, silently replacing the only
+  copy and losing every working copy that depended on it. `Vault::save` opens the
+  stored table with the candidate first and leaves it untouched on failure.
+  Consequence: a typo at a long export's re-prompt fails that export, with the
+  vault unchanged, instead of overwriting it
+- **The lockout is one budget per vault.** A wrong guess against a sealed
+  original reset the table's counter, so the ten-attempt bound never held. Every
+  failed open now spends the same budget, and the counter no longer reveals which
+  file was tried
+- **The image budget holds before the allocation.** The 25 MP cap ran after the
+  frame was allocated and inflated — 288 MB touched from a 1.4 MB PNG. Both
+  decoders read the header first, and the JPEG decoder's limits come from the
+  same budget
+- **`restore -o` plants nothing.** The restored plaintext was written through a
+  predictable temp name, so a planted symlink redirected it and a planted `0666`
+  file voided the requested mode. The temp file is created exclusively under an
+  unguessable suffix, the mode is applied and verified on that handle, and the
+  rename is still the commit point
+- **Exports allocate ids against the vault.** A second export could hand a bound
+  token to a different person, and `restore` then emitted the wrong person's real
+  value with success reported. Existing bindings are imported before masking, and
+  a remaining clash fails the run instead of keeping the older value. Consequence:
+  an export that exhausts the id space now fails and says so, rather than
+  mis-binding silently
+- **`--force` does not follow a symlink below the destination.** A symlinked
+  subdirectory inside an existing destination let the export create and replace
+  files outside it. Any symlink below the destination root is refused
+
 ## 1.0.1 — 2026-12-05
 
 The crate is on crates.io: `cargo install mask-gateway` installs a `mask`

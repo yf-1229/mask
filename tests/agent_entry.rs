@@ -285,6 +285,59 @@ async fn messages_gateway_token_via_x_api_key() {
     assert_eq!(headers.get("authorization").unwrap(), "Bearer sk-real");
 }
 
+/// Same guarantee as the OpenAI entrance: the operator credential slot
+/// (`guard::ADMIN_TOKEN_HEADER`) terminates here. Whatever a client puts in it
+/// must not be handed to the provider, while the headers a client legitimately
+/// sends keep travelling.
+#[tokio::test]
+async fn operator_header_never_travels_upstream() {
+    let h = start_with(common::base_config(), MockKind::Echo).await;
+    let response = h
+        .client
+        .post(h.url("/v1/messages"))
+        .header(mask::gateway::guard::ADMIN_TOKEN_HEADER, "operator-secret")
+        .header("anthropic-version", "2023-06-01")
+        .header("x-client-trace", "trace-1")
+        .json(&messages_body("こんにちは"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let headers = h.upstream.last().unwrap().headers;
+    assert!(
+        headers
+            .get(mask::gateway::guard::ADMIN_TOKEN_HEADER)
+            .is_none(),
+        "the operator header reached the upstream: {headers:?}"
+    );
+    assert_eq!(headers.get("x-client-trace").unwrap(), "trace-1");
+}
+
+/// A block the gateway does not understand is dropped on this entrance too: the
+/// Anthropic sibling of the OpenAI content-part rule, and the shape a client
+/// uses for audio or file payloads the detector cannot read.
+#[tokio::test]
+async fn unknown_anthropic_blocks_never_reach_the_upstream() {
+    let h = start_with(common::base_config(), MockKind::Echo).await;
+    let body = json!({
+        "model": "claude-x",
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "音声を送ります"},
+            {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}},
+            {"type": "file", "file": {"file_data": "QUJD"}},
+        ]}],
+    });
+    let response = h.post_json("/v1/messages", body).await;
+    assert_eq!(response.status(), 200);
+    let raw = h.upstream.sent_raw();
+    assert!(!raw.contains("input_audio"), "{raw}");
+    assert!(
+        !raw.contains("QUJD"),
+        "opaque bytes reached upstream: {raw}"
+    );
+}
+
 #[tokio::test]
 async fn messages_upstream_error_is_an_anthropic_api_error() {
     let h = start_with(common::base_config(), MockKind::Echo).await;

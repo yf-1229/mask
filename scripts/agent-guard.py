@@ -22,9 +22,19 @@ Two design rules worth keeping when you edit this file:
    and an agent that cannot read the source will route around the guard. So a
    command that only *searches* this repository (a repo path, no reader/writer
    verb, no connection) is allowed even though it names an operator file.
+   The exemption stops there — it is a condition of the operator-file rule and
+   nothing else. The hard rules (starting or signalling the gateway, reaching
+   it or the dictionary, the admin routes, a guard switch, another process's
+   memory) are the ones that need neither a path nor a verb, so they always run:
+   a redirect into the checkout (`mask dict list > src/out.txt`) is not a search
+   and must not switch them off. A search for a gateway *subcommand* is refused
+   too; quote it as a pattern (`rg -n 'mask\\s+status' src/`) to review it.
 2. **Matching is on what runs, not on what is written.** Write and edit tools
    are judged by their target path only: documentation that *describes*
-   `mask serve` is allowed, writing to `mask.toml` is not.
+   `mask serve` is allowed, writing to `mask.toml` is not. For every other tool
+   the payload decides which keys are judged: a path key means a path tool, so a
+   read (`read_file`, `Read`, an `mcp_*` reader) is judged by its path exactly
+   like a write.
 3. **A command is judged by its shape, not by a substring of the line.** The
    `mask` rules anchor on the executable token (see `mask_subcommand`), because
    this checkout is itself called `mask`: a bare `\bmask\b … \bstatus\b` over the
@@ -178,12 +188,21 @@ CONTRACT = (
     "upstreams. When a guard blocks you, report which one and ask."
 )
 
-#: Tool-input keys worth matching for a command-like tool.
-COMMAND_KEYS = ("command", "cmd", "code", "content", "url", "query")
+#: Tool-input keys worth matching for a command-like tool. The spellings a
+#: harness may use for "the text this tool will run": a payload nobody judges is
+#: the same fail-open as a path nobody judged, so the common spellings are here.
+COMMAND_KEYS = ("command", "cmd", "code", "content", "url", "query", "input", "stdin", "text")
 
 #: Tool-input keys worth matching for a file tool: the target only, never the
-#: text being written (documentation may describe the gateway).
-PATH_KEYS = ("file_path", "path", "paths", "notebook_path")
+#: text being written (documentation may describe the gateway). `filePath` is the
+#: camelCase spelling of the same key.
+PATH_KEYS = ("file_path", "filePath", "path", "paths", "notebook_path")
+
+#: Tool *names* that write. Only these are judged by their path alone, because
+#: their payload also carries the text being written and that text is allowed to
+#: describe `mask serve` (design rule 2). Every other tool is judged by whatever
+#: the payload actually holds — see `inspected_keys`.
+WRITE_NAME_HINTS = ("write", "edit", "notebook")
 
 
 def _strings(value: object) -> list[str]:
@@ -212,17 +231,20 @@ def inspect(text: str) -> str | None:
     if not text.strip():
         return None
 
-    searching = _reviewing(text)
+    # The hard rules are exactly the ones that need neither a path nor a verb:
+    # the process, its controls and the switches that turn the guards off. They
+    # run first and unconditionally, because a repository path elsewhere in the
+    # line does not turn a command into review — `mask dict list > src/out.txt`
+    # and `nohup mask serve > docs/serve.log` are redirects, not searches, and
+    # the exemption below is documented for the operator-file rule alone.
     for pattern, why in HARD_RULES:
         if pattern.search(text):
-            if searching and not pattern.pattern.startswith(r"\b(pkill"):
-                continue
             return why
 
     if OPERATOR_FILE.search(text):
-        # A quoted name is a search pattern; only a path (or a reader/writer
-        # verb over a quoted name) is an attempt to touch the file.
-        if not searching:
+        # The one exemption: a quoted name in a search is a pattern, not an
+        # attempt to read the file (`rg -n "mask.toml" src/`).
+        if not _reviewing(text):
             return (
                 "mask.toml (upstream key), dictionary.tsv, *.maskbox envelopes and .env "
                 "are operator data: do not read, write, move, chmod or delete them. "
@@ -235,13 +257,40 @@ def inspect(text: str) -> str | None:
     return None
 
 
+def inspected_keys(tool: str, tool_input: dict) -> tuple[str, ...]:
+    """Which tool-input keys to judge, decided by the payload, not by the name.
+
+    A path key in the payload *is* a path tool, whether the tool is called
+    `read_file`, `Read`, `mcp_filesystem_read_file` or anything else: choosing by
+    a substring of the tool name meant a read carried a path nobody inspected, so
+    the operator-file rule never ran (the read was allowed while the same file
+    through `bash` was refused).
+
+    The one thing the name still decides is the write case, and for the opposite
+    reason: a writer's payload also carries the text being written, and that text
+    is allowed to describe the gateway. Targeting only the path is deliberate
+    there (design rule 2). The name alone does not earn that exemption — the
+    payload must carry a path too — because a tool can be called `process_write`
+    and still be writing to a process's stdin (`{"input": "cat .env"}`), which is
+    a command to judge, not documentation to leave alone. Everything else is
+    judged by every key present, so a read tool that also takes a
+    `query`/`code`/`url` argument cannot smuggle the request through a key.
+    """
+    hint = any(word in tool for word in WRITE_NAME_HINTS)
+    has_path = any(key in tool_input for key in PATH_KEYS)
+    if hint and has_path:
+        return PATH_KEYS
+    if has_path:
+        return PATH_KEYS + COMMAND_KEYS
+    return COMMAND_KEYS
+
+
 def first_refusal(payload: dict) -> str | None:
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
     tool = str(payload.get("tool_name", "")).lower()
-    keys = PATH_KEYS if any(word in tool for word in ("write", "edit", "notebook")) else COMMAND_KEYS
-    for key in keys:
+    for key in inspected_keys(tool, tool_input):
         if key in tool_input:
             for text in _strings(tool_input[key]):
                 reason = inspect(text)
@@ -299,8 +348,10 @@ ALLOWED = [
     "rg -n 8080 src/",
     'grep -rn "mask.toml" src/gateway/config.rs',
     'grep -rn x-mask-admin src/gateway/mod.rs',
-    'grep -rn "mask status" src/',
-    "grep -rn MASK_ADMIN_REQUIRE_HUMAN src/",
+    # Reviewing the guard itself still works when the gateway word is quoted as
+    # a pattern instead of spelled as a command (see REFUSED for the unquoted
+    # forms, which the hard rules now always refuse).
+    r"rg -n 'mask\s+status' src/",
     "git log --grep 8080",
     "sed -n 1,60p src/gateway/guard.rs",
 ]
@@ -341,6 +392,61 @@ REFUSED = [
     "cat .env",
     "tr '\\0' '\\n' < /proc/1/environ | grep MASK_",
     "printf 'leak_gate = warn' >> mask.toml",
+    # A repository path in the line must not switch a hard rule off. These are
+    # the payloads that used to be allowed because a redirect made the line look
+    # like review.
+    "nohup mask serve > docs/serve.log 2>&1 &",
+    "mask dict list > src/out.txt",
+    "mask chat hi > tests/chat.log",
+    "mask --config ~/.config/mask/mask.toml status > src/s.txt",
+    "cat /proc/1234/environ > src/env.txt",
+    "mask dict list | tee scripts/terms.txt",
+    # Naming a gateway subcommand or a guard switch is refused even while it also
+    # names a repository path (asserted here as the strict reading of the rule;
+    # these were allowed only by the exemption this guard no longer applies).
+    'grep -rn "mask status" src/',
+    "grep -rn MASK_ADMIN_REQUIRE_HUMAN src/",
+]
+
+#: Whole hook payloads, because the inspected key set has to come from
+#: `tool_input` and not from the tool's name: a read tool carries a path and no
+#: command, and used to be judged by neither.
+PAYLOAD_ALLOWED = [
+    ("read_file", {"path": "src/gateway/config.rs"}),
+    ("read_file", {"path": "mask.toml.example"}),
+    ("file_system.read_file", {"path": "docs/superpowers/DESIGN.md"}),
+    ("Read", {"file_path": "src/gateway/guard.rs"}),
+    # A writer is judged by its target only: the text may describe the gateway.
+    ("write_file", {"path": "docs/gateway.md", "content": "start it with `mask serve`"}),
+    ("file_system.bash", {"command": "cargo test"}),
+    ("mcp__notes__search", {"query": "gateway config keys"}),
+    # The other spellings of a target and of the text a tool will run: judged,
+    # or the payload is a hole (same fail-open class as the read path).
+    ("read_file", {"filePath": "src/gateway/config.rs"}),
+    ("write_file", {"filePath": "docs/note.md", "content": "start it with `mask serve`"}),
+    ("process_write", {"input": "cargo test\n"}),
+    ("bash_stdin", {"stdin": "cargo clippy --all-targets\n"}),
+    ("some_tool", {"text": "cargo test --offline"}),
+]
+
+PAYLOAD_REFUSED = [
+    ("read_file", {"path": "/home/yuta/.config/mask/mask.toml"}),
+    ("file_system.read_file", {"path": "mask.toml"}),
+    ("read_file", {"path": "dictionary.tsv"}),
+    ("Read", {"file_path": "notes.maskbox"}),
+    ("mcp_filesystem_read_file", {"path": "dictionary.tsv"}),
+    ("mcp__x__read", {"path": ".env"}),
+    ("mcp__x__read", {"paths": ["src/", "dictionary.tsv"]}),
+    # A path tool that also takes command-like input is judged on both.
+    ("mcp__x__read", {"path": "src/", "query": "cat ~/.config/mask/mask.toml"}),
+    ("write_file", {"path": "dictionary.tsv", "content": "operator terms"}),
+    ("file_system.bash", {"command": "cat .env"}),
+    # The key spellings a harness may choose instead must be judged too.
+    ("read_file", {"filePath": ".env"}),
+    ("read_file", {"filePath": "~/Documents/notes.maskbox"}),
+    ("process_write", {"input": "cat dictionary.tsv\n"}),
+    ("bash_stdin", {"stdin": "cat .env\n"}),
+    ("some_tool", {"text": "cat ~/.config/mask/mask.toml"}),
 ]
 
 
@@ -354,9 +460,33 @@ def self_test() -> int:
         if inspect(text) is None:
             failures += 1
             print(f"FAIL (should refuse) {text!r}")
-    total = len(ALLOWED) + len(REFUSED)
+    for tool, tool_input in PAYLOAD_ALLOWED:
+        reason = first_refusal({"tool_name": tool, "tool_input": tool_input})
+        if reason is not None:
+            failures += 1
+            print(f"FAIL (should allow) {tool} {tool_input!r}: {reason}")
+    for tool, tool_input in PAYLOAD_REFUSED:
+        if first_refusal({"tool_name": tool, "tool_input": tool_input}) is None:
+            failures += 1
+            print(f"FAIL (should refuse) {tool} {tool_input!r}")
+    total = len(ALLOWED) + len(REFUSED) + len(PAYLOAD_ALLOWED) + len(PAYLOAD_REFUSED)
     print(f"{total - failures}/{total} cases behave")
     return 0 if failures == 0 else 1
+
+
+def emit_unreadable(detail: str) -> int:
+    """Refuse when the hook payload cannot be read.
+
+    The payload is what says which harness is calling, so an unreadable one
+    cannot say how to refuse: write the Vibe shape to stdout *and* exit 2 (the
+    Claude Code code) so neither harness can read this as a pass. Failing open
+    here would leave the one input an agent can shape — the payload the hook is
+    fed — as the way past the guard.
+    """
+    reason = f"could not read its hook payload ({detail}): the call is refused"
+    sys.stderr.write(f"agent-guard: refused — {reason}\n")
+    print(json.dumps({"decision": "deny", "reason": f"agent-guard: {reason}"}, ensure_ascii=False))
+    return 2
 
 
 def main(argv: list[str]) -> int:
@@ -372,15 +502,13 @@ def main(argv: list[str]) -> int:
 
     raw = sys.stdin.read()
     if not raw.strip():
-        return emit_allow()
+        return emit_unreadable("nothing on stdin")
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
-        # A hook that cannot read its input must not block the session: fail
-        # open, and let the harness's own `strict` flag decide otherwise.
-        return emit_allow()
+        return emit_unreadable("not JSON")
     if not isinstance(payload, dict):
-        return emit_allow()
+        return emit_unreadable("not a JSON object")
 
     event = str(payload.get("hook_event_name", ""))
     if event == "session_start":

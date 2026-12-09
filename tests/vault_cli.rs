@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use mask::detect::dictionary::UserDictionary;
 use mask::export::{export_tree, ExportOptions};
 use mask::replace::{ImportStatus, PseudonymMap};
@@ -78,6 +80,204 @@ fn the_round_trip_restores_through_the_vault() {
 
     // And the vault is sealed: the passphrase is the only way in.
     assert!(vault.open(Some("not the passphrase")).is_err());
+}
+
+/// The operator's own term list: which name a tree contains is the only
+/// difference between two exports here.
+fn dictionary() -> UserDictionary {
+    UserDictionary::from_terms(vec![
+        ("山田太郎".to_string(), EntityType::Person),
+        ("鈴木一郎".to_string(), EntityType::Person),
+        ("佐藤次郎".to_string(), EntityType::Person),
+    ])
+}
+
+/// The sequence `mask export` runs — seed a session from the vault's table, mask
+/// the tree, merge the result back — in the library, where a test can drive it
+/// without a terminal. The table is the vault's table: what `mask restore`
+/// rebuilds its map from.
+fn export_against(
+    table: &mut mask::vault::VaultTable,
+    src: &Path,
+    dst: &Path,
+) -> mask::export::ExportReport {
+    let mut session = Session::new(dictionary(), false);
+    // The fix under test: the id pool is the vault's, not a fresh shuffle.
+    mask::export::bind_against_vault(&mut session, table).expect("the vault's ids are imported");
+    let report = export_tree(&mut session, src, dst, &ExportOptions::default()).expect("exports");
+    mask::export::merge_into_vault(table, &session).expect("a token clash would fail the export");
+    report
+}
+
+/// Resolve masked text the way `mask restore` does: rebuild the map from the
+/// vault's records only.
+fn restore_against(table: &mask::vault::VaultTable, masked: &str) -> String {
+    let mut map = PseudonymMap::with_capacity(table.records.len().max(1) as u32);
+    for record in &table.records {
+        assert_ne!(
+            map.import_record(&record.token, &record.value, record.occurrences),
+            ImportStatus::Invalid
+        );
+    }
+    let restored = mask::restore::restore(masked, &map);
+    assert!(
+        restored.unresolved_tokens.is_empty(),
+        "every token must be in the vault: {:?}",
+        restored.unresolved_tokens
+    );
+    restored.text
+}
+
+fn write_tree(root: &Path, name: &str, text: &str) -> std::path::PathBuf {
+    let src = root.join(name);
+    std::fs::create_dir_all(&src).expect("mkdir");
+    std::fs::write(src.join("notes.txt"), text).expect("write");
+    src
+}
+
+/// Two exports over one vault's table: each working copy restores to *its own*
+/// value.
+///
+/// Before ids were allocated against the vault, the second export drew from a
+/// fresh shuffle, so it could hand an already-bound id to a different person;
+/// the merge then kept the older value while the copy on disk carried the new
+/// one. A restore emitted the other person's real value, exit 0, no unresolved
+/// token — the one failure the vault workflow exists to prevent.
+#[test]
+fn two_exports_over_one_vault_each_restore_to_their_own_value() {
+    let root = common::temp_dir("vault-two-people");
+    let mut table = mask::vault::VaultTable::default();
+
+    let first_src = write_tree(&root, "raw-first", "顧客: 山田太郎\n");
+    export_against(&mut table, &first_src, &root.join("work-first"));
+    let second_src = write_tree(&root, "raw-second", "顧客: 鈴木一郎\n");
+    export_against(&mut table, &second_src, &root.join("work-second"));
+
+    let first_masked = std::fs::read_to_string(root.join("work-first/notes.txt")).unwrap();
+    let second_masked = std::fs::read_to_string(root.join("work-second/notes.txt")).unwrap();
+    assert!(!first_masked.contains("山田太郎"), "{first_masked}");
+    assert!(!second_masked.contains("鈴木一郎"), "{second_masked}");
+    // Two people, two tokens: the second export never reuses the first's id.
+    assert_ne!(
+        first_masked, second_masked,
+        "{first_masked} / {second_masked}"
+    );
+
+    // Each working copy resolves to its own subject — not to the other's.
+    assert_eq!(restore_against(&table, &first_masked), "顧客: 山田太郎\n");
+    assert_eq!(restore_against(&table, &second_masked), "顧客: 鈴木一郎\n");
+}
+
+/// The pool the export draws from is the vault's: with every id but one bound,
+/// the next value takes the *free* id, and the value after that fails the export
+/// instead of reusing a bound one.
+#[test]
+fn an_export_takes_its_ids_from_the_vault_and_refuses_when_they_run_out() {
+    let root = common::temp_dir("vault-id-pool");
+    // 255 of the default 256 ids are bound, to values this run will not see.
+    let mut table = mask::vault::VaultTable::default();
+    for id in 1..mask::replace::DEFAULT_SESSION_CAPACITY {
+        table.records.push(VaultRecord {
+            token: format!("⟦人名{id}⟧"),
+            value: format!("前例{id}"),
+            occurrences: 1,
+        });
+    }
+
+    let mut session = Session::new(dictionary(), false);
+    mask::export::bind_against_vault(&mut session, &table).expect("imports 255 bindings");
+    let src = write_tree(&root, "raw", "山田太郎\n");
+    export_tree(
+        &mut session,
+        &src,
+        &root.join("work"),
+        &ExportOptions::default(),
+    )
+    .expect("exports");
+    let masked = std::fs::read_to_string(root.join("work/notes.txt")).unwrap();
+    let expected = format!("⟦人名{}⟧", mask::replace::DEFAULT_SESSION_CAPACITY);
+    assert!(
+        masked.contains(&expected),
+        "the only free id must be the one handed out: {masked}"
+    );
+    for record in &table.records {
+        assert!(
+            !masked.contains(&record.token),
+            "a bound id was handed to a different value: {} in {masked}",
+            record.token
+        );
+    }
+
+    // One more entity, no id left: the export fails closed, it does not reuse.
+    let full_src = write_tree(&root, "raw-more", "佐藤次郎\n");
+    let error = export_tree(
+        &mut session,
+        &full_src,
+        &root.join("work-full"),
+        &ExportOptions::default(),
+    )
+    .expect_err("the id space is exhausted");
+    assert!(format!("{error:#}").contains("full"), "{error:#}");
+}
+
+/// A token clash is fatal for the export, never "keep the older value": the
+/// working copy was already written with the new meaning, so keeping the old
+/// value is exactly what would make a restore emit the wrong person.
+#[test]
+fn a_token_clash_fails_the_export_instead_of_keeping_the_old_value() {
+    let root = common::temp_dir("vault-clash");
+    let src = write_tree(&root, "raw", "顧客: 山田太郎\n");
+
+    // A session that was *not* seeded from the vault — the pre-fix shape.
+    let mut session = Session::new(dictionary(), false);
+    export_tree(
+        &mut session,
+        &src,
+        &root.join("work"),
+        &ExportOptions::default(),
+    )
+    .expect("exports");
+    let token = session.pseudonyms.tokens().remove(0);
+
+    // The vault already binds that token to somebody else.
+    let mut table = mask::vault::VaultTable {
+        records: vec![VaultRecord {
+            token: token.clone(),
+            value: "別人".to_string(),
+            occurrences: 1,
+        }],
+    };
+    let clash =
+        mask::export::merge_into_vault(&mut table, &session).expect_err("a clash must be fatal");
+    assert_eq!(clash.token, token);
+    // Fatal means the table is untouched: nothing was overwritten, nothing was
+    // added, and the token still restores to the value the vault recorded.
+    assert_eq!(table.records.len(), 1);
+    assert_eq!(table.records[0].value, "別人");
+}
+
+/// A table that binds one token to two values cannot be restored correctly by
+/// any merge rule, so the export refuses before masking anything.
+#[test]
+fn a_vault_that_binds_one_token_to_two_values_is_refused() {
+    let mut session = Session::new(UserDictionary::new(), false);
+    let table = mask::vault::VaultTable {
+        records: vec![
+            VaultRecord {
+                token: "⟦人名7⟧".to_string(),
+                value: "山田太郎".to_string(),
+                occurrences: 1,
+            },
+            VaultRecord {
+                token: "⟦人名7⟧".to_string(),
+                value: "鈴木一郎".to_string(),
+                occurrences: 1,
+            },
+        ],
+    };
+    let clash = mask::export::bind_against_vault(&mut session, &table)
+        .expect_err("an inconsistent vault is refused");
+    assert_eq!(clash.token, "⟦人名7⟧");
 }
 
 #[test]

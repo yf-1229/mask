@@ -288,8 +288,60 @@ async fn leak_blocked_response_is_marked() {
     );
 }
 
+/// Changed guarantee: `/healthz` used to answer with the upstream base URL and
+/// the session scope to anyone who could reach the port. It is a liveness probe
+/// now — `{"status":"ok"}` with no credentials — and the configuration-shaped
+/// fields follow `/status`: only a caller holding `gateway.token` (or a
+/// deployment that opted into `gateway.status_public`) sees them.
 #[tokio::test]
-async fn healthz_reports_upstream_and_scope() {
+async fn healthz_is_liveness_only_without_the_gateway_token() {
+    let config = GatewayConfig {
+        gateway_token: "team-secret".to_string(),
+        ..base_config()
+    };
+    let h = start_with(config, MockKind::Echo).await;
+
+    let response = h.get("/healthz").await;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"status": "ok"}),
+        "liveness answered, configuration withheld"
+    );
+
+    let body: Value = h
+        .get_auth("/healthz", "team-secret")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["session_scope"], "global");
+    assert!(body["upstream"].as_str().unwrap().contains("127.0.0.1"));
+}
+
+/// The existing `gateway.status_public` opt-in covers the health payload too:
+/// a deployment that publishes its indicator snapshot may publish these two
+/// configuration fields with it.
+#[tokio::test]
+async fn public_status_publishes_the_healthz_configuration_fields() {
+    let config = GatewayConfig {
+        gateway_token: "team-secret".to_string(),
+        status_public: true,
+        ..base_config()
+    };
+    let h = start_with(config, MockKind::Echo).await;
+    let body: Value = h.get("/healthz").await.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["session_scope"], "global");
+    assert!(body["upstream"].as_str().unwrap().contains("127.0.0.1"));
+}
+
+/// With no token configured there is nothing to gate on — the same posture as
+/// `/status`, and the same as the proxy entrances themselves.
+#[tokio::test]
+async fn healthz_reports_upstream_and_scope_without_a_token() {
     let h = start(MockKind::Echo).await;
     let body: Value = h.get("/healthz").await.json().await.unwrap();
     assert_eq!(body["status"], "ok");

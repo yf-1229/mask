@@ -802,6 +802,47 @@ mod quick {
         assert!(masked.contains('⟦'), "{masked}");
     }
 
+    /// The masked file is committed through the same atomic helper
+    /// `mask restore -o` uses (exclusive random temp, mode on the handle, rename
+    /// as the commit point): a file left at that name with a loose mode must be
+    /// replaced owner-only, not inherited from.
+    #[cfg(unix)]
+    #[test]
+    fn a_masked_file_is_committed_owner_only_over_a_loose_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::common::temp_dir("quick-mode");
+        std::fs::write(dir.join("notes.md"), "電話090-1234-5678\n").expect("write");
+        let target = dir.join("notes_masked.md");
+        std::fs::write(&target, "stale\n").expect("write");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+
+        let output = run(&dir, &["--no-color", "notes.md", "--force"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mode = std::fs::metadata(&target)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the masked file is owner-only");
+        // Committed by rename, so no temp entry survives next to it.
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp file left behind: {leftovers:?}"
+        );
+    }
+
     #[test]
     fn quick_mask_prints_the_masked_text_with_stdout() {
         let dir = crate::common::temp_dir("quick-stdout");
