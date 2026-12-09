@@ -999,8 +999,18 @@ mod setup {
         assert!(text.contains("token = \""), "{text}");
         assert!(text.contains("leak_gate = \"block\""), "{text}");
         assert!(text.contains("agent_host_guard = true"), "{text}");
-        assert!(
-            text.contains(&dir.join("cfg").join("dictionary.tsv").display().to_string()),
+        // Compare the parsed value, not the file text: the written file escapes
+        // the separator, so a substring match against `display()` only holds
+        // where the separator is not escaped.
+        let parsed: toml::Value = toml::from_str(&text).expect("the config is TOML");
+        let dictionary = parsed
+            .get("mask")
+            .and_then(|mask| mask.get("dictionary"))
+            .and_then(|value| value.as_str())
+            .expect("mask.dictionary");
+        assert_eq!(
+            Path::new(dictionary),
+            dir.join("cfg").join("dictionary.tsv").as_path(),
             "{text}"
         );
         // The dictionary next to it is created.
