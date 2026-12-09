@@ -2271,24 +2271,23 @@ fn prompt_secret(_prompt: &str) -> Result<Option<String>> {
 }
 
 /// Turns terminal echo off for as long as it lives.
+///
+/// Unix only: where there is no `/dev/tty` to configure the read happens with
+/// echo on and says so, so there is no guard to own on those platforms.
+#[cfg(unix)]
 struct EchoOff;
 
+#[cfg(unix)]
 impl EchoOff {
-    #[cfg(unix)]
     fn disable() -> Result<Self> {
         stty(&["-echo"])?;
         Ok(EchoOff)
     }
-
-    #[cfg(not(unix))]
-    fn disable() -> Result<Self> {
-        bail!("cannot hide terminal input on this platform")
-    }
 }
 
+#[cfg(unix)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
-        #[cfg(unix)]
         let _ = stty(&["echo"]);
     }
 }
@@ -2849,65 +2848,71 @@ fn save_to_vault(vault: &crate::vault::Vault, table: &crate::vault::VaultTable) 
 /// from an agent's script, and this is the one secret that keeps the mapping
 /// table a human's alone. A non-terminal therefore fails instead of falling
 /// back to stdin.
+#[cfg(unix)]
 fn prompt_passphrase(label: &str) -> Result<String> {
     use std::io::{BufRead, Write};
-    #[cfg(not(unix))]
-    {
-        // No `/dev/tty` to open: the terminal check is stdin's, and echo stays
-        // on. Both stated in the README; every other property (no flag,
-        // environment variable or file form) holds.
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
-            bail!(
-                "the passphrase is typed on a terminal only (no flag, environment variable \
-                 or file form)"
-            );
-        }
-        let mut out = std::io::stderr();
-        write!(out, "{label}: ")?;
-        out.flush()?;
-        let mut line = String::new();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut line)
-            .context("cannot read the passphrase")?;
-        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context(
+            "the passphrase is typed on a terminal only (no flag, environment variable or file form)",
+        )?;
+    let mut out = tty
+        .try_clone()
+        .context("cannot open the terminal for the passphrase")?;
+    let mut reader = std::io::BufReader::new(tty);
+    write!(out, "{label}: ")?;
+    out.flush()?;
+    let guard = EchoGuard::disable(out.try_clone()?);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line);
+    drop(guard);
+    writeln!(out)?;
+    out.flush()?;
+    read.context("cannot read the passphrase")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The same prompt where there is no `/dev/tty` to open.
+///
+/// The terminal check is stdin's and echo stays on — both stated in the README.
+/// Every other property (no flag, environment variable or file form) holds.
+#[cfg(not(unix))]
+fn prompt_passphrase(label: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "the passphrase is typed on a terminal only (no flag, environment variable \
+             or file form)"
+        );
     }
-    #[cfg(unix)]
-    {
-        let tty = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .context(
-                "the passphrase is typed on a terminal only (no flag, environment variable or file form)",
-            )?;
-        let mut out = tty
-            .try_clone()
-            .context("cannot open the terminal for the passphrase")?;
-        let mut reader = std::io::BufReader::new(tty);
-        write!(out, "{label}: ")?;
-        out.flush()?;
-        let guard = EchoGuard::disable(out.try_clone()?);
-        let mut line = String::new();
-        let read = reader.read_line(&mut line);
-        drop(guard);
-        writeln!(out)?;
-        out.flush()?;
-        read.context("cannot read the passphrase")?;
-        Ok(line.trim_end_matches(['\r', '\n']).to_string())
-    }
+    let mut out = std::io::stderr();
+    write!(out, "{label}: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("cannot read the passphrase")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Turn terminal echo off while a passphrase is typed, and back on however
 /// this scope ends (including a read error).
+///
+/// Unix only, like the terminal it configures: the platform without `/dev/tty`
+/// reads with echo on and needs no guard.
+#[cfg(unix)]
 struct EchoGuard {
     tty: std::fs::File,
     disabled: bool,
 }
 
+#[cfg(unix)]
 impl EchoGuard {
-    #[cfg(unix)]
     fn disable(tty: std::fs::File) -> Self {
         let disabled = std::process::Command::new("stty")
             .arg("-echo")
@@ -2924,18 +2929,9 @@ impl EchoGuard {
             .is_ok_and(|status| status.success());
         EchoGuard { tty, disabled }
     }
-
-    #[cfg(not(unix))]
-    fn disable(tty: std::fs::File) -> Self {
-        // Windows has no `stty`; the passphrase is read with echo on and the
-        // manual says so. Every other property (TTY only, no flag) holds.
-        EchoGuard {
-            tty,
-            disabled: false,
-        }
-    }
 }
 
+#[cfg(unix)]
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         if !self.disabled {

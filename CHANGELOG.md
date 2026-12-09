@@ -178,6 +178,14 @@ The design's remaining open items, finished before this release.
   alarm fatigue is measurable rather than suspected. `metrics = false` in
   `policy.toml` turns the recording off
 
+### Portability
+
+- **The Windows build is warning-free again.** The terminal-echo guards exist
+  only where `/dev/tty` and `stty` do, so they are `cfg(unix)` types instead of
+  dead code elsewhere, and the passphrase prompt has one definition per platform
+  rather than a `return` inside a `cfg` block. Behaviour on Windows is unchanged:
+  the passphrase is read from stdin, echo on, and the README says so
+
 ### Security — every finding of the first audit, closed fail-closed
 
 A full source audit (run `run-1`, profile `standard`, at the commit this release
