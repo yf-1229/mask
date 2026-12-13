@@ -1,0 +1,493 @@
+//! Structure mode: mask every noun and keep the predicate frame.
+//!
+//! Design: `docs/superpowers/specs/2026-12-13-structure-all-noun-mask-design.md`.
+//!
+//! The ordinary pipeline detects *likely PII* — an open set, so recall can
+//! never be proven. This mode inverts the question: mask every **noun** and
+//! keep everything else. "Is this a noun?" is a closed morphological task a
+//! deterministic segmenter can answer, so the safety-critical judgement moves
+//! from semantics to part-of-speech, where it can be re-checked by machine.
+//!
+//! What is masked (the built-in type table, [`label_for`]):
+//!
+//! - proper nouns: 人名 / 組織 / 場所 / その他名詞
+//! - common nouns: その他名詞
+//! - numbers: 数 (dates and amounts are masked by default; keeping them is a
+//!   deliberate configuration, never the default)
+//!
+//! What is kept, on purpose:
+//!
+//! - predicates and their noun stems (`名詞-サ変接続`, `名詞-形容動詞語幹`) —
+//!   `退院` `解雇` `確認` carry the sentence's meaning, and masking the
+//!   predicate frame as well would leave a text nothing can be done with
+//! - demonstratives (`名詞-代名詞`) — `それ` `これ` are the text's own
+//!   co-reference; masking them would break the chain the reader follows
+//! - suffixes and non-independent nouns (`さん` `様` `こと` `ため`)
+//! - adverbs-as-nouns (`今日` `すべて`)
+//!
+//! Invariants this module enforces before it hands anything back:
+//!
+//! 1. **The value gate.** No raw value this run bound survives in the masked
+//!    text (the same positive control the rest of the tool uses).
+//! 2. **The noun gate.** Re-segmenting the output finds no maskable noun
+//!    outside a `⟦…⟧` token. A miss by the masker cannot stay silent: it is
+//!    a refusal with a line number, never a warning.
+//!
+//! The table is process-local and one-way: like a quick mask, nothing can
+//! restore this output, because the mapping is not written down anywhere.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::{anyhow, bail, Result};
+use lindera::dictionary::load_dictionary;
+use lindera::mode::Mode;
+use lindera::segmenter::Segmenter;
+
+use crate::gate;
+use crate::normalize::normalize_key;
+
+const TOKEN_OPEN: char = '⟦';
+const TOKEN_CLOSE: char = '⟧';
+
+/// Labels the built-in table can produce, in report order.
+pub const BUILT_IN_LABELS: &[&str] = &["人名", "組織", "場所", "数", "その他名詞"];
+
+/// The built-in type table: IPADIC part-of-speech details → structure label.
+///
+/// `None` means "keep it". The categories kept are listed in the module
+/// documentation; every one of them is a deliberate part of the frame, not an
+/// oversight. Anything maskable that is not recognized here falls to
+/// `その他名詞` — the fail-closed direction is "mask as a plain noun", never
+/// "leave it".
+pub fn label_for(details: &[&str]) -> Option<&'static str> {
+    if details.first().copied() != Some("名詞") {
+        return None;
+    }
+    match details.get(1).copied().unwrap_or("*") {
+        "固有名詞" => Some(match details.get(2).copied().unwrap_or("*") {
+            "人名" => "人名",
+            "地域" => "場所",
+            "組織" => "組織",
+            _ => "その他名詞",
+        }),
+        "一般" => Some("その他名詞"),
+        "数" => Some("数"),
+        // 代名詞 / サ変接続 / 形容動詞語幹 / 接尾 / 非自立 / 副詞可能: kept.
+        _ => None,
+    }
+}
+
+/// One merged noun span and the label it is masked as.
+///
+/// Adjacent maskable tokens merge into one span (`山田` + `太郎` →
+/// `⟦人名yd27he3⟧`); when neighbours carry different labels the first one names the
+/// span, because the head of a compound is the useful hint for a reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NounSpan {
+    pub label: &'static str,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The result of one structure-masking run.
+pub struct MaskedText {
+    /// Masked text (stdout material).
+    pub text: String,
+    /// How many spans each label covered (report material; never values).
+    pub counts: BTreeMap<&'static str, usize>,
+    /// NFKC-normalized raw values this run bound, for the value gate.
+    pub values: Vec<String>,
+}
+
+/// A maskable noun the masker failed to cover, located by line.
+///
+/// The label is a type name, never the value: this is a numbers-only report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NounLeak {
+    pub line: usize,
+    pub label: &'static str,
+}
+
+/// Everything one run produced, gates included.
+pub struct Outcome {
+    pub masked: MaskedText,
+    /// Values that survived masking (the existing output gate).
+    pub value_hits: Vec<gate::GateHit>,
+    /// Maskable nouns found outside a token on re-parse.
+    pub noun_leaks: Vec<NounLeak>,
+}
+
+impl Outcome {
+    /// Nothing was written: the caller must refuse and exit 1.
+    pub fn refused(&self) -> bool {
+        !self.value_hits.is_empty() || !self.noun_leaks.is_empty()
+    }
+}
+
+/// The deterministic segmenter plus the one-way pseudonym table.
+pub struct StructureMasker {
+    segmenter: Segmenter,
+    capacity: u32,
+}
+
+impl StructureMasker {
+    /// Load the embedded IPADIC dictionary.
+    ///
+    /// Fails closed: no dictionary means no output, never a pass-through.
+    pub fn new(capacity: u32) -> Result<Self> {
+        let dictionary = load_dictionary("embedded://ipadic")
+            .map_err(|e| anyhow!("structure mode: cannot load the embedded dictionary: {e}"))?;
+        let segmenter = Segmenter::new(Mode::Normal, dictionary, None);
+        Ok(StructureMasker {
+            segmenter,
+            capacity: capacity.max(1),
+        })
+    }
+
+    /// Every maskable noun span, merged where neighbours touch.
+    pub fn noun_spans(&self, text: &str) -> Result<Vec<NounSpan>> {
+        let mut tokens = self
+            .segmenter
+            .segment(Cow::Borrowed(text))
+            .map_err(|e| anyhow!("structure mode: segmentation failed: {e}"))?;
+        let mut spans: Vec<NounSpan> = Vec::new();
+        for token in tokens.iter_mut() {
+            let Some(label) = label_for(&token.details()) else {
+                continue;
+            };
+            let (start, end) = (token.byte_start, token.byte_end);
+            if let Some(last) = spans.last_mut() {
+                if last.end == start {
+                    last.end = end;
+                    continue;
+                }
+            }
+            spans.push(NounSpan { label, start, end });
+        }
+        Ok(spans)
+    }
+
+    /// Mask every noun span with a per-label pseudonym token.
+    pub fn mask(&self, text: &str) -> Result<MaskedText> {
+        let spans = self.noun_spans(text)?;
+        let mut pseudonyms = NounPseudonyms::new(self.capacity);
+        let mut out = String::with_capacity(text.len());
+        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut values: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        for span in &spans {
+            out.push_str(&text[cursor..span.start]);
+            let raw = &text[span.start..span.end];
+            let token = pseudonyms.assign(span.label, raw)?;
+            out.push_str(&token);
+            *counts.entry(span.label).or_insert(0) += 1;
+            values.push(normalize_key(raw));
+            cursor = span.end;
+        }
+        out.push_str(&text[cursor..]);
+        Ok(MaskedText {
+            text: out,
+            counts,
+            values,
+        })
+    }
+
+    /// Re-segment an output and report every maskable noun outside a token.
+    ///
+    /// This is the mode's own positive control: the tokenizer that did the
+    /// masking re-reads the result, so a span the masker skipped appears here
+    /// as a refusal instead of a silent miss.
+    pub fn noun_leaks(&self, masked_text: &str) -> Result<Vec<NounLeak>> {
+        let regions = token_regions(masked_text);
+        let mut tokens = self
+            .segmenter
+            .segment(Cow::Borrowed(masked_text))
+            .map_err(|e| anyhow!("structure mode: re-segmentation failed: {e}"))?;
+        let mut leaks: Vec<NounLeak> = Vec::new();
+        for token in tokens.iter_mut() {
+            let Some(label) = label_for(&token.details()) else {
+                continue;
+            };
+            let inside = regions
+                .iter()
+                .any(|(start, end)| token.byte_start >= *start && token.byte_end <= *end);
+            if inside {
+                continue;
+            }
+            leaks.push(NounLeak {
+                line: line_of(masked_text, token.byte_start),
+                label,
+            });
+        }
+        Ok(leaks)
+    }
+}
+
+/// Mask `text` and run both gates. The caller writes nothing when
+/// [`Outcome::refused`] is true.
+pub fn run(text: &str, capacity: u32) -> Result<Outcome> {
+    let masker = StructureMasker::new(capacity)?;
+    let masked = masker.mask(text)?;
+    let value_hits = gate::scan("structure", &masked.text, &masked.values);
+    let noun_leaks = if value_hits.is_empty() {
+        masker.noun_leaks(&masked.text)?
+    } else {
+        // A surviving value already refuses the output; re-parsing would only
+        // add noise to the report.
+        Vec::new()
+    };
+    Ok(Outcome {
+        masked,
+        value_hits,
+        noun_leaks,
+    })
+}
+
+// --- pseudonyms --------------------------------------------------------------
+
+/// One-way pseudonym assignment: `(label, value)` → `⟦label<suffix>⟧`.
+///
+/// The suffix is a **random handle**, not a hash of the value. A value hash
+/// would be deterministic across runs, but the domains are far too small for
+/// that to be safe: 10^4 four-digit numbers, ~10^5 Japanese surnames, a few
+/// thousand dates — an unsalted hash of those is reversed by enumerating the
+/// candidates. A random handle has the same strength as the main table's
+/// shuffled id pool (`crate::replace`) without looking like a count, and it
+/// carries no positional meaning: `⟦人名yd27he3⟧` is not "the first person".
+struct NounPseudonyms {
+    capacity: u32,
+    /// Distinct values bound per label, so the session limit still applies.
+    used: HashMap<&'static str, HashSet<String>>,
+    bound: HashMap<(String, String), String>,
+}
+
+/// Length of a token suffix: 31^8 ≈ 8.6e11 handles, short enough for a model
+/// to echo verbatim and long enough that guessing another entity's handle is
+/// not a reachable strategy.
+const SUFFIX_LEN: usize = 8;
+
+/// Lowercase alphanumerics minus look-alikes (`0`/`o`, `1`/`l`/`i`), so a
+/// human reading a report and a model echoing a token never confuse two
+/// handles.
+const SUFFIX_ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+
+impl NounPseudonyms {
+    fn new(capacity: u32) -> Self {
+        NounPseudonyms {
+            capacity,
+            used: HashMap::new(),
+            bound: HashMap::new(),
+        }
+    }
+
+    fn assign(&mut self, label: &'static str, value: &str) -> Result<String> {
+        let key = (label.to_string(), normalize_key(value));
+        if let Some(suffix) = self.bound.get(&key) {
+            return Ok(token(label, suffix));
+        }
+        let used = self.used.entry(label).or_default();
+        if used.len() as u32 >= self.capacity {
+            bail!(
+                "structure mode: the {label} table is full ({} distinct spans). Raise \
+                 `session.capacity` and run it again; nothing was written",
+                self.capacity
+            );
+        }
+        let suffix = loop {
+            let candidate = random_suffix();
+            if used.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        self.bound.insert(key, suffix.clone());
+        Ok(token(label, &suffix))
+    }
+}
+
+fn token(label: &str, suffix: &str) -> String {
+    format!("{TOKEN_OPEN}{label}{suffix}{TOKEN_CLOSE}")
+}
+
+/// A random handle from the OS CSPRNG (rejection sampling, no modulo bias).
+fn random_suffix() -> String {
+    let base = SUFFIX_ALPHABET.len();
+    // Bytes at or above this are redrawn: 256 is not a multiple of 31, and the
+    // first 8 symbols would otherwise be more likely than the rest.
+    let zone = (256 / base) * base;
+    let mut out = String::with_capacity(SUFFIX_LEN);
+    let mut buf = [0u8; SUFFIX_LEN];
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable");
+    for byte in buf {
+        let mut value = byte as usize;
+        while value >= zone {
+            let mut next = [0u8; 1];
+            getrandom::getrandom(&mut next).expect("OS CSPRNG unavailable");
+            value = next[0] as usize;
+        }
+        out.push(SUFFIX_ALPHABET[value % base] as char);
+    }
+    out
+}
+
+// --- helpers -----------------------------------------------------------------
+
+/// Byte ranges of `⟦…⟧` tokens (inclusive of the brackets).
+fn token_regions(text: &str) -> Vec<(usize, usize)> {
+    let mut regions = Vec::new();
+    let mut open: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch == TOKEN_OPEN {
+            open = Some(index);
+        } else if ch == TOKEN_CLOSE {
+            if let Some(start) = open.take() {
+                regions.push((start, index + ch.len_utf8()));
+            }
+        }
+    }
+    regions
+}
+
+/// 1-based line number of a byte offset.
+fn line_of(text: &str, index: usize) -> usize {
+    text[..index].bytes().filter(|b| *b == b'\n').count() + 1
+}
+
+/// Render the stderr report: counts and line numbers, never values.
+pub fn render_report(masked: &MaskedText, leaks: &[NounLeak]) -> String {
+    let mut lines = Vec::new();
+    let total: usize = masked.counts.values().sum();
+    let parts: Vec<String> = masked
+        .counts
+        .iter()
+        .map(|(label, count)| format!("{label} {count}"))
+        .collect();
+    lines.push(format!("  nouns          {total}  ({})", parts.join(", ")));
+    for leak in leaks {
+        lines.push(format!(
+            "  noun survived  line {}  ({})",
+            leak.line, leak.label
+        ));
+    }
+    lines.join("\n")
+}
+
+// --- tests -------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn masker() -> StructureMasker {
+        StructureMasker::new(64).expect("embedded dictionary")
+    }
+
+    #[test]
+    fn proper_nouns_are_masked_and_honorifics_kept() {
+        let masker = masker();
+        let masked = masker.mask("山田太郎さんに確認します。").unwrap();
+        assert!(masked.text.contains("⟦人名"));
+        assert!(masked.text.contains("さん"));
+        assert!(!masked.text.contains("山田太郎"));
+        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+    }
+
+    #[test]
+    fn predicates_and_demonstratives_survive() {
+        let masker = masker();
+        let masked = masker
+            .mask("山田さんが退院したので、その件を確認します。")
+            .unwrap();
+        for kept in ["退院", "した", "その", "確認", "します"] {
+            assert!(
+                masked.text.contains(kept),
+                "{kept} was masked: {}",
+                masked.text
+            );
+        }
+        assert!(!masked.text.contains("山田"));
+    }
+
+    #[test]
+    fn common_nouns_are_masked() {
+        let masker = masker();
+        let masked = masker.mask("製品の価格を見直す。").unwrap();
+        assert!(masked.text.contains("⟦その他名詞"));
+        assert!(!masked.text.contains("製品"));
+        assert!(!masked.text.contains("価格"));
+        // 見直す is a verb: the frame the analysis needs stays.
+        assert!(masked.text.contains("見直す"));
+        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+    }
+
+    #[test]
+    fn numbers_are_masked() {
+        let masker = masker();
+        let masked = masker.mask("3件の注文があります。").unwrap();
+        assert!(masked.text.contains("⟦数"), "{}", masked.text);
+    }
+
+    #[test]
+    fn the_same_value_gets_one_token() {
+        let masker = masker();
+        let masked = masker.mask("製品と製品。").unwrap();
+        let toks: Vec<&str> = masked
+            .text
+            .match_indices("⟦")
+            .map(|(i, _)| &masked.text[i..])
+            .collect();
+        assert_eq!(toks.len(), 2);
+        let first_end = toks[0].find('⟧').unwrap() + '⟧'.len_utf8();
+        assert_eq!(&toks[0][..first_end], &toks[1][..first_end]);
+    }
+
+    #[test]
+    fn spans_are_deterministic() {
+        let masker = masker();
+        let text = "東京都新宿区の山田太郎様より連絡がありました。";
+        assert_eq!(
+            masker.noun_spans(text).unwrap(),
+            masker.noun_spans(text).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_skipped_noun_is_reported_not_ignored() {
+        let masker = masker();
+        // Hand-made output with the noun left bare: the re-parse must see it.
+        let leaks = masker.noun_leaks("顧客の要望です。").unwrap();
+        assert!(!leaks.is_empty());
+    }
+
+    #[test]
+    fn the_report_carries_no_values() {
+        let masker = masker();
+        let masked = masker.mask("山田太郎さん").unwrap();
+        let report = render_report(&masked, &[]);
+        assert!(!report.contains("山田"));
+        assert!(report.contains("人名 1"));
+    }
+
+    #[test]
+    fn handles_are_short_random_strings_not_counts() {
+        let masker = masker();
+        let masked = masker.mask("山田太郎と鈴木一郎。").unwrap();
+        let mut handles = Vec::new();
+        for segment in masked.text.split(TOKEN_OPEN).skip(1) {
+            let inner = segment.split(TOKEN_CLOSE).next().unwrap();
+            let suffix = inner.trim_start_matches("人名");
+            assert_eq!(suffix.chars().count(), SUFFIX_LEN, "{inner}");
+            assert!(
+                suffix.bytes().all(|b| SUFFIX_ALPHABET.contains(&b)),
+                "{inner}"
+            );
+            handles.push(suffix.to_string());
+        }
+        assert_eq!(handles.len(), 2);
+        assert_ne!(handles[0], handles[1]);
+        // No hash of the value: two runs over the same text disagree, so a
+        // token cannot be matched against a dictionary of candidate values.
+        let again = masker.mask("山田太郎と鈴木一郎。").unwrap();
+        assert_ne!(masked.text, again.text);
+    }
+}

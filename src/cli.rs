@@ -223,6 +223,11 @@ enum Command {
         #[arg(long, default_value_t = 5.0)]
         timeout: f64,
     },
+    /// mask every noun and keep the predicate frame (built with `--features structure`)
+    Structure {
+        /// text to structure (or pipe via stdin)
+        text: Vec<String>,
+    },
     /// restore pseudonyms to real values from the vault (a human's terminal)
     Restore {
         /// masked text file ('-' or none: stdin)
@@ -387,6 +392,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
                         cmd_dict_check(file.as_deref(), &config, colorize)
                     }
                 },
+                Command::Structure { text } => cmd_structure(&text, &config, colorize),
                 Command::Restore {
                     file,
                     original,
@@ -796,6 +802,56 @@ fn report_gate(hits: &[crate::gate::GateHit], colorize: bool) -> bool {
     );
     eprintln!("{}", crate::gate::render(hits, colorize));
     true
+}
+
+/// Structure mode: mask every noun, keep the predicate frame.
+///
+/// Both gates run before anything reaches stdout: a bound value that survived
+/// or a noun the masker skipped refuses the whole output (exit 1) — the mode
+/// is the strict end of the tool, not the convenient one.
+#[cfg(feature = "structure")]
+fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32> {
+    let Some(text) = read_prompt(args) else {
+        eprintln!("error: no text given (pass it as an argument or pipe via stdin)");
+        return Ok(1);
+    };
+    let outcome = crate::structure::run(&text, config.session_capacity)?;
+    if !outcome.value_hits.is_empty() {
+        eprintln!(
+            "{}",
+            paint("[output gate] refusing to write", RED, colorize)
+        );
+        eprintln!("{}", crate::gate::render(&outcome.value_hits, colorize));
+        return Ok(1);
+    }
+    if !outcome.noun_leaks.is_empty() {
+        eprintln!("{}", paint("[noun gate] refusing to write", RED, colorize));
+        eprintln!(
+            "{}",
+            crate::structure::render_report(&outcome.masked, &outcome.noun_leaks)
+        );
+        eprintln!("  next            register the term or report the span; nothing was written");
+        return Ok(1);
+    }
+    print!("{}", outcome.masked.text);
+    eprintln!(
+        "{} structure      {} chars",
+        light(true, colorize),
+        text.chars().count()
+    );
+    eprintln!("{}", crate::structure::render_report(&outcome.masked, &[]));
+    eprintln!(
+        "  one-way: this table lives in this process only — the masked text cannot be restored."
+    );
+    Ok(0)
+}
+
+#[cfg(not(feature = "structure"))]
+fn cmd_structure(_args: &[String], _config: &Config, _colorize: bool) -> Result<i32> {
+    eprintln!(
+        "error: this build has no structure mode — rebuild with `cargo build --features structure`"
+    );
+    Ok(1)
 }
 
 fn cmd_check(

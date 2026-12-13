@@ -30,6 +30,9 @@ pub mod replace;
 pub mod restore;
 pub mod sealed;
 pub mod session;
+/// Structure mode (feature `structure`): mask every noun, keep the frame.
+#[cfg(feature = "structure")]
+pub mod structure;
 pub mod terminal;
 pub mod types;
 pub mod vault;

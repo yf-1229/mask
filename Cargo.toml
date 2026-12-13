@@ -38,6 +38,11 @@ exclude = [
 # an image whose text the detector flags. Off by default: the default build's
 # dependency tree, binary size and behavior are unchanged.
 ocr = ["dep:tract-onnx", "dep:png", "dep:zune-jpeg"]
+# Structure mode (opt-in add-on): mask every noun and keep the predicate
+# frame, using a deterministic pure-Rust morphological segmenter (Lindera +
+# embedded IPADIC). Off by default: the default build's dependency tree,
+# binary size and behavior are unchanged.
+structure = ["dep:lindera"]
 
 [lib]
 name = "mask"
@@ -69,6 +74,10 @@ subtle = "2"
 tract-onnx = { version = "0.23", optional = true }
 png = { version = "0.17", optional = true }
 zune-jpeg = { version = "0.4", optional = true }
+# Optional: only pulled in by the `structure` feature. A pure-Rust
+# morphological segmenter with the dictionary embedded in the binary, so the
+# single-binary promise (no model download, no network) holds.
+lindera = { version = "6.2", optional = true, features = ["embed-ipadic"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = "0.8"
 unicode-normalization = "0.1"
