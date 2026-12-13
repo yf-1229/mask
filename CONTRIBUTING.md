@@ -9,7 +9,7 @@ rejected even when they are convenient.
 ```sh
 git clone https://github.com/yf-1229/mask.git && cd mask
 cargo build            # debug binary at target/debug/mask
-cargo test             # 245 tests
+cargo test             # 280 tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 
@@ -24,12 +24,13 @@ and no vault: it writes its own temporary directories and fake judges.
 
 ## Tests
 
-245 tests in all: 74 in the library, and the rest spread over fourteen integration
-binaries (`tests/pipeline.rs`, `tests/cli.rs`, `tests/dictionary.rs`,
-`tests/export.rs`, `tests/vault_cli.rs` and the others).
-There is one `#[ignore]`d test — the real PP-OCRv4 engine on a rendered page —
-which needs `--features ocr`, a model directory in `MASK_OCR_MODELS`, and
-`cargo test -- --ignored`.
+The default build runs 280 tests: 93 in the library, and the rest spread over
+sixteen integration binaries (`tests/pipeline.rs`, `tests/cli.rs`,
+`tests/dictionary.rs`, `tests/export.rs`, `tests/vault_cli.rs` and the others).
+`cargo test --features structure` adds the all-noun mode's own suite (313 in
+total), and `cargo test --features ocr` the image path. There is one `#[ignore]`d
+test — the real PP-OCRv4 engine on a rendered page — which needs `--features ocr`,
+a model directory in `MASK_OCR_MODELS`, and `cargo test -- --ignored`.
 
 What the suite covers: the detection rules and their boundary guards, the
 dictionary format and its priority over the built-in lexicon, the native name
