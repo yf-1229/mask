@@ -143,3 +143,120 @@ mod with_the_feature {
         assert!(!stderr.contains("山田太郎"), "{stderr}");
     }
 }
+
+/// The union layer, driven through the real CLI and a real child process.
+///
+/// The tokenizer is deterministic and therefore blind in a fixed way: a
+/// compound built only from kept classes (`契約書` = サ変接続 + 接尾) is
+/// invisible to it. `[structure] command` is the second opinion, and these
+/// cases pin what the union does with it — a masked span, a counted
+/// disagreement, and an answer that can add coverage but never remove it.
+#[cfg(all(feature = "structure", unix))]
+mod union_layer {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// A structurer that answers for a text it was actually given: it reads
+    /// stdin, so a run that does not pipe the text gets `[]` back rather than a
+    /// canned hit.
+    const ANSWERS_CONTRACT: &str = r#"#!/bin/sh
+text=$(cat)
+case "$text" in
+  *契約書*) printf '{"nouns":[{"surface":"契約書","label":"その他名詞"}]}\n' ;;
+  *) printf '{"nouns":[]}\n' ;;
+esac
+"#;
+
+    fn structurer(name: &str, body: &str) -> PathBuf {
+        let path = common::temp_dir("structure-union").join(name);
+        std::fs::write(&path, body).expect("cannot write the structurer");
+        path
+    }
+
+    fn config_for(script: &Path) -> PathBuf {
+        let dictionary = common::dict_file::<&str, &str>(&[]);
+        let command = format!(
+            "\n[structure]\ncommand = [\"sh\", {:?}]\n",
+            script.display().to_string()
+        );
+        common::config_file("structure-union.toml", &dictionary, &command)
+    }
+
+    fn run_with(script: &Path, text: &str) -> (std::process::Output, String, String) {
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(config_for(script))
+            .args(["structure", text])
+            .output()
+            .expect("cannot run mask");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        (output, stdout, stderr)
+    }
+
+    #[test]
+    fn the_union_masks_a_compound_the_tokenizer_kept() {
+        let script = structurer("contract.sh", ANSWERS_CONTRACT);
+        let (output, stdout, stderr) = run_with(&script, "契約書を確認した。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦その他名詞"), "{stdout}");
+        assert!(!stdout.contains("契約書"), "{stdout}");
+        // The frame the analysis needs is still there.
+        assert!(stdout.contains("確認"), "{stdout}");
+        // Counted, not hidden: one span the tokenizer missed, none it lost.
+        assert!(
+            stderr.contains("union          tokenizer 0, model 1, new 1, missed_by_model 0"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("契約書"), "{stderr}");
+    }
+
+    #[test]
+    fn the_structurer_is_given_the_text_on_stdin() {
+        // Same script, a text it does not answer for: a run that failed to pipe
+        // the text would still look identical here, so the negative direction
+        // is what proves the pipe.
+        let script = structurer("contract.sh", ANSWERS_CONTRACT);
+        let (output, stdout, stderr) = run_with(&script, "在庫を数えた。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(!stdout.contains('⟦'), "{stdout}");
+        assert!(
+            stderr.contains("union          tokenizer 0, model 0, new 0, missed_by_model 0"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_label_masks_as_a_plain_noun() {
+        // The label list is closed. A structurer that invents one can add
+        // coverage, never remove it — the answer lands on the fallback.
+        let script = structurer(
+            "invents-a-label.sh",
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"nouns\":[{\"surface\":\"契約書\",\"label\":\"謎分類\"}]}\\n'\n",
+        );
+        let (output, stdout, stderr) = run_with(&script, "契約書を確認した。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦その他名詞"), "{stdout}");
+        assert!(!stdout.contains("契約書"), "{stdout}");
+        assert!(!stdout.contains("謎分類"), "{stdout}");
+    }
+
+    #[test]
+    fn the_tokenizer_names_a_span_the_model_also_claims() {
+        // Overlapping spans merge into one hull, and the deterministic layer
+        // names it: the model may not relabel what the tokenizer settled.
+        let script = structurer(
+            "claims-a-surname.sh",
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"nouns\":[{\"surface\":\"山田\",\"label\":\"場所\"}]}\\n'\n",
+        );
+        let (output, stdout, stderr) = run_with(&script, "山田太郎さんに確認します。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("⟦場所"), "{stdout}");
+        assert!(!stdout.contains("山田"), "{stdout}");
+        assert!(
+            stderr.contains("union          tokenizer 1, model 1, new 0, missed_by_model 0"),
+            "{stderr}"
+        );
+    }
+}
