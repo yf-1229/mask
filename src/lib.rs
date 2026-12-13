@@ -48,6 +48,15 @@ pub fn install_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        // rustls 0.23.48 deprecated the *ring* provider with "no support for
+        // post-quantum algorithms": X25519MLKEM768 lives only in the aws-lc-rs
+        // provider, and aws-lc-sys needs cmake and, on Windows, NASM to build.
+        // A pure-Rust tree is the promise here — one `cargo install`, no
+        // OpenSSL, no cmake, the same on Windows, macOS and Linux — so TLS
+        // stays on *ring* and negotiates the classic X25519/P-256/P-384 groups.
+        // The cost is post-quantum key exchange, against a release feed and a
+        // judge endpoint that is loopback unless a human allowed otherwise.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
