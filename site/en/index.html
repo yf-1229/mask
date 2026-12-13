@@ -745,6 +745,14 @@ mask restore WORK/notes.md     <span class="c"># real values, on your terminal</
   entities        7  (person 3, phone 2, email 1, address 1)
 ● suspicious      1  (names before an honorific, key-shaped strings)</code></pre>
           </article>
+
+          <article class="card">
+            <span class="cap">08 · Every noun</span>
+            <h3>Stop assuming a miss is acceptable</h3>
+            <p>"Is this PII?" is an open question, so a detector's misses cannot be removed in principle. <code>mask structure</code> (a <code>--features structure</code> build) inverts it: mask <b>every noun</b> and keep the predicate frame. A name no surname lexicon ever saw is masked because it is a noun. The output is one-way — there is nothing to restore.</p>
+            <pre><code><span class="c">$</span> mask structure '山田太郎が契約書を確認した。'
+⟦人名812⟧が契約書を確認した。   <span class="c"># the predicate stays</span></code></pre>
+          </article>
         </div>
       </div>
     </section>
@@ -946,6 +954,7 @@ mask setup --check — ~/.config/mask/mask.toml
       </div>
       <div class="sec-body">
         <ul class="plain">
+          <li><b>Masking every noun still keeps the predicate.</b><span><code>mask structure</code> (a <code>--features structure</code> build) masks every noun, but <code>解雇された</code> <code>退院した</code> stay readable, and with department, role and date they narrow a small team down to one person. It trades semantic misses for part-of-speech misses — a large step, not anonymisation. A compound built only from kept classes (<code>契約書</code>) needs <code>[structure] command</code>.</span></li>
           <li><b>A value never detected cannot be stopped.</b><span>Finding it is the detection layer's job, and name detection is a lexicon, not a statistical model — it does not know an unfamiliar name. Register the ones your documents use (<code>mask dict add 山田太郎 --type person</code>) and let <code>mask audit</code> point at the likely misses by line number.</span></li>
           <li><b>There is no relay any more.</b><span>A harness you cannot repoint, or a process that must relay traffic through one host, is out of scope: stay on 1.x (1.1.x) for that. There is no compatibility flag and no plan to add one — a relay is a different threat model, not a feature of this one.</span></li>
           <li><b>Images need the <code>ocr</code> build.</b><span>Without <code>--features ocr</code> and a model directory, an image is excluded and counted — the pixels are never copied either way. With them, the text inside is read and masked. Neither is a proof that a picture is clean.</span></li>

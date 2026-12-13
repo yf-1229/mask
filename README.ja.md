@@ -30,6 +30,10 @@ notes.md / RAW/ / 貼る前のテキスト        ⟦人名7⟧ ⟦電話12⟧
 - 報告は**数値と行番号だけ**。実値も、対応表の中身も、ログやレポートに出ない
 - **判定 AI は任意で、ローカルのみ。** ルールで決まらない候補だけを、このマシン上の
   モデルかコマンドに尋ねる。無くても正しく動く
+- **取りこぼしが許されない文書には、別の問いを。** `mask structure`
+  （`--features structure` のビルド）は**名詞を全部**伏せ、述語の骨格だけを残します。
+  辞書が見たことのない名前も「名詞だから」伏せられます — 検出器が認識したからでは
+  ありません。詳しくは[構造化モード](#構造化モード--名詞を全部マスクする)
 
 **branchead** シリーズの一員です — シリーズの認証ポリシー: **https://github.com/yf-1229/branchead/blob/main/series/AUTH.md**
 
@@ -46,6 +50,7 @@ mask 2.0 が提供するのは 6 つのコマンドと、サブコマンドを�
 | `mask check` | テキストをドライラン。何が疑似名化されるかを出す。ネットワーク不要 |
 | `mask audit` | ファイル（または stdin）をまとめて点検し、取りこぼし候補を行番号で指す |
 | `mask dict` | 用語の登録 (`add`)、一覧 (`list`)、辞書ファイルの検証 (`check`) |
+| `mask structure` | 名詞を全部マスクし、述語の骨格を残す（`--features structure` のビルド）。テキストを入れるとマスク済みテキストが出る。片道 — 戻せない |
 | `mask setup` | 初回の設定を書く。`--check` は現状の点検、`--vault` は vault の作成 |
 | `mask update` | このバイナリが最新か、`PATH` 上のどの `mask` が勝つか |
 | `mask restore` | 疑似名を実値に戻す（vault のパスフレーズ、人間の端末） |
@@ -195,6 +200,61 @@ mask が**書き出す**バイトは、書く直前に必ず読み直されま�
 - `mask setup --check` は、設定された判定 AI に合成の候補を 1 回だけ投げて疎通を
   確かめます（あなたのデータは使いません）
 
+### 構造化モード — 名詞を全部マスクする
+
+検出器は「これは PII か」を答えます。開いた集合なので、再現率は原理的に完成しません。
+`mask structure` は問いを反転します: **名詞を全部**伏せ、残りはそのまま残す。
+「これは名詞か」は決定論的な形態素解析で解ける閉じた問いなので、判断は意味論から
+品詞へ移り、出力は機械が読み直して検証できます。
+
+```sh
+mask structure '山田太郎が契約書を確認した。'    # 引数でテキストを渡す
+mask structure < notes.md                      # …または stdin
+```
+
+```
+● structure      18 chars
+  nouns          1  (人名 1)
+  one-way: this table lives in this process only — the masked text cannot be restored.
+⟦人名jwf6dmbh⟧が契約書を確認した。
+```
+
+- **フラグではなくビルドのフィーチャです。** `--features structure` で、純 Rust の
+  形態素解析器（Lindera + 埋め込み IPADIC 辞書）が入ります。モデルのダウンロードも
+  実行時依存も無く、単一バイナリの約束は保たれます。フィーチャ無しのビルドは
+  `error: this build has no structure mode` を出して exit 1 — 黙ってマスクを減らす
+  ことはしません
+- **残すもの（意図的）**: 述語とその名詞語幹（`退院` `解雇` `確認`）、指示詞（`それ`
+  `その`）、接尾辞と非自立名詞（`さん` `こと` `ため`）、副詞的名詞（`来週` `今日`）。
+  地名の接尾辞は名前側に畳むので、`東京都港区` は `⟦場所…⟧都⟦場所…⟧区` ではなく
+  1 トークンになります
+- **伏せるもの**: 固有名詞（`人名` `組織` `場所` `その他名詞`）、一般名詞
+  （`その他名詞`）、数（`数`）。型表に無いラベルは `その他名詞` に落ちるので、
+  構造化器が混乱しても被覆は増えるだけで、減ることはありません
+- **ゲートは 2 つ、どちらも fail-closed。** 既存の出力ゲートと、**名詞ゲート**:
+  出力を再分割し、`⟦…⟧` の外にマスク対象の名詞が残っていれば、行番号とラベルだけを
+  示して exit 1。マスク側の取りこぼしは黙って残れません。マスクは隣接トークンの品詞を
+  変えうる（`⟦数…⟧件` で `件` が普通名詞になる）ため、ゲートは最大 4 パスの不動点まで
+  再マスクし、収束しないテキストは拒否します
+- **片道です（クイックマスクと同じ）。** 対応表はそのプロセスにしか存在せず、
+  プロセスと一緒に消えます。vault にも何も書かず、戻すものもありません。出力は
+  モデルに読ませるためのもので、翌週に同僚が戻すためのものではありません
+- **任意の構造化器**（`[structure] command`）は、tokenizer の固定された盲点
+  （保持クラスだけで出来た複合語。`契約書` = サ変接続 + 接尾）に対する第二の意見です。
+  テキストは **stdin** へ、返るのは **stdout** の JSON 1 個
+  （`{"nouns":[{"surface":"…","label":"…"}]}`）、stderr は無視、シェルは介さず、
+  タイムアウトで子プロセスを殺します。2 層は**和集合**なので、どちらかが挙げたスパンは
+  マスクされます。設定したのに答えが返らない場合はフォールバックではなくエラーです —
+  黙って消える安全層は、このモードが許さない唯一の失敗です
+- **レポートは数値だけ**: ラベル別の件数と、構造化器を尋ねたときは
+  `union tokenizer N, model M, new K, missed_by_model L`。実値は出ません
+
+型表は閉じています（`[structure] types` で追加、`[structure] coarsen` で組み込み
+ラベルを `その他名詞` に粗くする、プロジェクト単位の `mask.types.toml` は追加と粗化
+だけ）。キーごとの説明は
+[`mask.toml.example`](https://github.com/yf-1229/mask/blob/main/mask.toml.example) に
+あります。
+
 ### CLI 契約
 
 どのコマンドがどこへ書き、終了コードが何を意味するか。テスト
@@ -211,6 +271,7 @@ mask が**書き出す**バイトは、書く直前に必ず読み直されま�
 | `mask dict add` | 1 行（`added person <用語>` と件数） | 注意（設定が別ファイルを指している等） | 登録した | 書き込めない | タイプ名が不正、用語が不正 |
 | `mask dict list` | `用語<TAB>タイプ` の行 | 件数のみ | 常に | — | — |
 | `mask dict check` | 検証レポート（件数と行番号） | 飛ばした行があるときの注記 | 問題なし | ファイルが無い、飛ばした行がある | — |
+| `mask structure` | マスク済み本文 | `● structure`、ラベル別の件数、構造化器を尋ねたときの union 行、片道の注意 | 出した（名詞が見つかるのは正常動作） | テキストが無い、出力ゲート、名詞ゲート（残った名詞の行番号とラベルのみ）、構造化器が答えない、`structure` フィーチャの無いビルド | 未知のフラグ |
 | `mask setup` | パネル（設定・辞書・proxy env・マスクの実演・judge） | 次の一手 | 書いた | 既にあり `--force` 無し、エージェントのシェルを拒否、パスフレーズ不一致 | — |
 | `mask setup --check` | doctor パネル | — | 直すところが無い | 直すところがある、設定が無い | — |
 | `mask setup --vault` | — | 作成・封入の案内、次の一手 | 作成した、または既存を維持 | パスフレーズが一致しない、エージェントのシェルを拒否 | `--check` との併用 |
@@ -260,6 +321,11 @@ Python 版の spaCy/ja_ginza パイプラインは、バイナリに同梱した
 （`src/detect/surnames.txt`）の拡充とコーパスの追記は別々の小さな変更で、統計モデル
 の同梱はアンチゴールです（初回起動のモデルダウンロードは、このツールが無くそうと
 している依存そのもの）。
+
+この節が答えているのは「これは PII か」という開いた問いです。取りこぼしが許されない
+テキストには、もう一方の戦略があります —
+[構造化モード](#構造化モード--名詞を全部マスクする) は PII を探すのをやめ、
+名詞を全部伏せます。
 
 ## 画像
 
@@ -323,6 +389,12 @@ curl -sL -o ocr-models/japan_dict.txt \
 しないこと**: 一度も検出されなかった値（未知の未知）。これは検出層の担当で、カナリア
 コーパスが回帰ゲートになります。詳しい一覧は
 [SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md) にあります。
+
+構造化モードも同じ構造の内側にあり、境界を消すのではなく動かします: 上の 2 番目の
+ゲートを「名詞を全部伏せた」テキストに適用し、さらに**名詞ゲート**が出力を読み直して、
+マスクされずに残った名詞を探します。`⟦…⟧` の外にマスク対象の名詞があればその実行は
+拒否されるので、モード自身の取りこぼしも黙って残れません。検証できないものは今までと
+同じ — 分割器が見なかった名詞です。
 
 ## vault を AI エージェントの手の届かないところに置く
 
@@ -525,6 +597,12 @@ $EDITOR ~/.config/mask/mask.toml   # 辞書の場所、必要なら [judge] を�
 必要なのは [Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。TLS は rustls、
 暗号は pure Rust、release プロファイルは LTO + strip 済みです。
 
+任意の Cargo フィーチャが 2 つあり、どちらも既定ビルドの挙動を変えません:
+`--features structure` で `mask structure`（名詞全マスク）が入り、`--features ocr` で
+画像の経路が入ります。前者を手に入れる方法は
+`cargo build --release --features structure` と
+`cargo install mask-gateway --features structure` の 2 つです。
+
 ビルドしても `mask` は `PATH` に入りません — バイナリは `target/` に残ります。この
 README に出てくる `mask …` をそのまま使いたい場合は一度だけ:
 
@@ -578,6 +656,9 @@ vault と辞書はそのまま動きます。移行作業はありません。
 | `check` という名前のファイルを渡したのにサブコマンドが動く | サブコマンド名と同名の第 1 引数は常にサブコマンド | パスで指定する: `mask ./check` |
 | `mask setup` → `refusing to write the config: this shell belongs to an AI agent (…)` | エージェントのシェルから設定を書こうとした。vault 側のコマンドも同じく拒否する | 自分のターミナルで実行する。意図的なら `--allow-agent-host` |
 | `mask update` → `could not be queried: crates.io unreachable` | crates.io に届かない（経路なし、応答しないプロキシ） | 再試行する。`PATH` の診断だけなら `mask update --offline` |
+| `error: this build has no structure mode — rebuild with cargo build --features structure` | `mask structure` は Cargo フィーチャの向こう側で、このバイナリはそれ無しでビルドされている | `--features structure` でビルドする（`cargo install mask-gateway --features structure`）。または同じテキストを検出ベースのコマンドに渡す |
+| `error: structure mode: the structurer … did not answer (…)` | `[structure] command` は設定されているのに答えが返らない（終了コードが非 0、JSON が無い、タイムアウト） | コマンドを直す。tokenizer だけで走らせたいならキーを消す。何も書かれていない |
+| `[noun gate] refusing to write` と `noun survived  line N  (label)` | マスク側の出力にマスク対象の名詞が残り、ゲートが捕まえた。書かずに exit 1 | 何も書かれていない。その行とラベルを報告する（レポートが運ぶのはそこまで）。多くの場合 `[structure] command` で塞がる |
 
 ## 設定
 
@@ -606,6 +687,16 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
 # timeout_seconds = 10     # 候補ごと。タイムアウトは ambiguous なのでマスクする
 # context_chars = 64       # 候補の前後何文字を渡すか
 # allow_remote = false     # 本当に自分のマシンのアドレスのときだけ true
+
+[structure]
+# `mask structure` だけが読みます。`--features structure` のビルドでだけ効きます。
+# 組み込みのラベルは固定です: 人名 / 組織 / 場所 / 数 / その他名詞。
+# command = ["my-local-structurer", "--one-shot"]
+#   テキストは stdin へ、JSON 1 個（{"nouns":[{"surface":"…","label":"…"}]}）が
+#   stdout へ。2 層は和集合でマスクされます
+# timeout_seconds = 10     # 1 回の呼び出しごと。答えなければ実行は失敗します
+# types = ["疾患", "検査"]  # このプロジェクトが閉じたラベル一覧に足すもの
+# coarsen = ["組織"]       # 組み込みラベルを その他名詞 に粗くする（開示は減るだけ）
 ```
 
 - 解決順（最初に見つかったもの）: `--config <path>` → `$MASK_CONFIG` →
@@ -615,7 +706,8 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
   上書きします — `MASK_USE_NER`、`MASK_DICTIONARY`、`MASK_SESSION_CAPACITY`、
   `MASK_OCR_MODELS`、`MASK_JUDGE_ENDPOINT`、`MASK_JUDGE_MODEL`、
   `MASK_JUDGE_COMMAND`、`MASK_JUDGE_TIMEOUT_SECONDS`、`MASK_JUDGE_CONTEXT_CHARS`、
-  `MASK_JUDGE_ALLOW_REMOTE`、`MASK_UPDATE_URL`（`mask update` の照会先）
+  `MASK_JUDGE_ALLOW_REMOTE`、`MASK_STRUCTURE_COMMAND`、
+  `MASK_STRUCTURE_TIMEOUT_SECONDS`、`MASK_UPDATE_URL`（`mask update` の照会先）
 - 1.x のファイルにある `[server]`、`[upstream]`、`[gateway]` は名前で拒否されます。
   `[gateway]` の `ocr_models` は `[mask] ocr_models` に移しました
 - 辞書のタイプ: `person` / `org` / `location` / `address` / `phone` / `email` /
@@ -640,6 +732,15 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
   （渡せるならエージェントからも渡せるからです）
 - 接続先を差し替えられないサービス（ChatGPT の Web UI など）は対象外です。mask が
   作るのは成果物なので、その成果物を貼り付ける先が自由に選べる必要があります
+- 構造化モードは専用のビルドです。`--features structure` は任意なので、普通に配られて
+  いるバイナリはそのコマンドを拒否します（動いたように見せません）
+- 構造化モードは述語の骨格を残します。`解雇された` `退院した` `離婚した` は読め、
+  部署・役職・日付・順序と組み合わされば 10 人のチームを 1 人に絞り込めます。名詞を
+  全部伏せるのは大きな前進ですが、文書を匿名にするものではありません
+- tokenizer の盲点は固定です。保持クラスだけで出来た複合語（`契約書`）は
+  `[structure] command` が要りますし、埋め込み辞書に無い語は 2 層とも見えません
+- 型ラベルは「その型がある」ことを開示します。`⟦疾患2⟧` は値を出しませんが、疾患が
+  あることは告げます。カテゴリ自体が sensitive な運用では `coarsen` でつぶせます
 
 ## コントリビュート
 

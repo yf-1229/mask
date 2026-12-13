@@ -37,6 +37,10 @@ the mapping stays on this machine.
   written down, and the output cannot be restored. The export
   (`mask RAW/ WORK/`) writes a masked working copy and records the mapping in
   the vault, so `mask restore` can resolve it next week
+- **A second question to ask of text you cannot afford to miss in.**
+  `mask structure` (`--features structure`) masks **every noun** and keeps the
+  predicate frame, so a name no lexicon ever saw is masked because it is a noun,
+  not because a detector recognized it. See [structure mode](#structure-mode-mask-every-noun)
 - **The vault** (`mask setup --vault`): argon2id at 256 MiB per attempt plus
   XSalsa20-Poly1305, passphrase typed on a terminal only, ten wrong attempts
   lock it, and a lost passphrase loses it — by design, because a recovery path
@@ -68,6 +72,7 @@ lookup in `mask update`.
 | `mask check` | dry run over text: masked text on stdout, counts and types on stderr. Nothing is written, nothing is sent |
 | `mask audit` | dry run over whole files: mask them, then point at the lines that look like names your dictionary does not have |
 | `mask dict` | `add` registers a term (or corrects its type), `list` prints `term<TAB>type`, `check` validates the file by counts and line numbers |
+| `mask structure` | masks every noun and keeps the predicate frame (a build feature: `--features structure`). Text in, masked text out, one-way — nothing can be restored |
 | `mask setup` | writes the config and the dictionary the first time; `--check` is the doctor; `--vault` creates the vault (and `--import DIR` seals originals into it) |
 | `mask restore` | resolves pseudonyms back to real values from the vault — a human's terminal, a passphrase you type |
 | `mask update` | is this binary the newest one, and which `mask` on `PATH` actually wins? |
@@ -252,6 +257,64 @@ string. Rules and dictionary hits bypass it — they are settled.
 `mask setup --check` probes a configured judge once with a synthetic candidate,
 so "it answers" is a demonstration rather than a reading of settings.
 
+### Structure mode: mask every noun
+
+The detector answers "is this PII?" — an open set, so its recall can never be
+finished. `mask structure` inverts the question: mask **every noun** and keep the
+rest. "Is this a noun?" is a closed morphological question a deterministic
+segmenter can answer, so the judgement moves from meaning to part of speech,
+where the output can be re-checked by machine.
+
+```sh
+mask structure '山田太郎が契約書を確認した。'    # text on argv
+mask structure < notes.md                      # …or on stdin
+```
+
+```
+● structure      18 chars
+  nouns          1  (人名 1)
+  one-way: this table lives in this process only — the masked text cannot be restored.
+⟦人名jwf6dmbh⟧が契約書を確認した。
+```
+
+- **It is a build feature, not a flag.** `--features structure` adds a pure-Rust
+  morphological segmenter (Lindera with an embedded IPADIC dictionary): no model
+  download, no runtime, the single-binary promise holds. A build without it
+  answers `error: this build has no structure mode` and exits 1 — it does not
+  quietly mask less
+- **What it keeps, on purpose.** Predicates and their noun stems (`退院` `解雇`
+  `確認`), demonstratives (`それ` `その`), suffixes and non-independent nouns
+  (`さん` `こと` `ため`), adverbs-as-nouns (`来週` `今日`). A place suffix joins
+  the name it belongs to, so `東京都港区` is one token rather than
+  `⟦場所…⟧都⟦場所…⟧区`
+- **What it masks.** Proper nouns (`人名` `組織` `場所` `その他名詞`), common
+  nouns (`その他名詞`) and numbers (`数`). A label the type table does not know
+  lands on `その他名詞`, so a confused answer adds coverage and never removes it
+- **Two gates, both fail closed.** The value gate, exactly as everywhere else,
+  and a **noun gate**: the output is re-segmented, and a maskable noun outside a
+  `⟦…⟧` token refuses the run with a line number and a label, exit 1. Masking
+  can change a neighbour's part of speech (`⟦数…⟧件` makes `件` a plain noun), so
+  the gate re-masks and settles as a fixpoint — four passes — and a text that
+  does not settle is refused rather than looped on
+- **One-way, like a quick mask.** The table lives in the process and dies with
+  it: no vault entry, and nothing to restore. The output is for a model to read,
+  not for a colleague to un-mask next week
+- **The optional structurer** (`[structure] command`) is a second opinion for
+  the tokenizer's fixed blind spot: a compound built only from kept classes
+  (`契約書` = サ変接続 + 接尾). The text goes in on **stdin**, one JSON object
+  comes back on **stdout** (`{"nouns":[{"surface":"…","label":"…"}]}`), stderr is
+  ignored, nothing is spawned through a shell, and the timeout kills the child.
+  The two layers are **unioned**, so a span is masked if either names it.
+  Configured but not answering is an error, not a fallback — a safety layer that
+  silently disappears is the one failure this mode will not have
+- **The report is counts only**: by label, plus `union tokenizer N, model M, new
+  K, missed_by_model L` when a structurer was asked. Never a value
+
+The type table is closed (`[structure] types` adds labels, `[structure] coarsen`
+collapses a built-in one to `その他名詞`, a project-local `mask.types.toml` may
+only add and coarsen). It is described key by key in
+[`mask.toml.example`](https://github.com/yf-1229/mask/blob/main/mask.toml.example).
+
 ### CLI contract
 
 What a command writes where, and what its exit status means. `tests/cli.rs` pins
@@ -269,6 +332,7 @@ this table cell by cell.
 | `mask dict add` | one line (`added person …`, `updated …`, `already registered as …`) | a note when the config points somewhere else, or at the next run picking it up | written | the file cannot be read back | unknown type; a term the validator refuses |
 | `mask dict list` | `term<TAB>type` per line | the term count, or `(no terms in …)` | listed (an empty or missing file is an answer) | the file cannot be read | — |
 | `mask dict check` | the validation report (terms, skipped lines) | a warning that skipped lines never mask | every line parsed | skipped lines, or the file was not found | — |
+| `mask structure` | masked text | `● structure`, nouns by label, the union line when a structurer was asked, the one-way note | printed (finding a noun is the tool working) | no text given; the value gate refused; the noun gate refused (a maskable noun survived, line and label only); the structurer was configured but did not answer; this build has no `structure` feature | unknown flag |
 | `mask setup` | the panel: config, dictionary, proxy env, the masking demonstration, judge line | next steps | written | the config already exists and `--force` was not given; the shell belongs to an agent | — |
 | `mask setup --check` | the doctor panel | — | nothing to fix | something to fix, a parse error, or no config found | — |
 | `mask setup --vault` | — | created / kept / import messages, next steps | created, or kept exactly as it was | the passphrases differ; a wrong passphrase; a write error; the shell belongs to an agent | `--check` together with `--vault`; `--import` or `--vault-path` without `--vault` |
@@ -332,6 +396,11 @@ sentence with the value replaced, never the value itself. Widening the lexicon
 and the corpus are small, separate changes; shipping a statistical model is an
 anti-goal, because a model download on first run is the dependency this tool
 exists to remove.
+
+This whole section answers "is this PII?" — an open question.
+[Structure mode](#structure-mode-mask-every-noun) is the other strategy, for a
+text where a miss is not acceptable: it stops asking about PII and masks every
+noun instead.
 
 ## Images
 
@@ -407,6 +476,13 @@ known-unknowns boundary, and the honest statement of it is in
 [SECURITY.md](https://github.com/yf-1229/mask/blob/main/SECURITY.md): the corpus
 is a regression gate, not a proof of completeness, and no list of layers turns an
 undetected name into a pseudonym.
+
+Structure mode sits inside the same structure and moves the boundary rather than
+removing it: the output gate still applies — layer 2, on a text where "every
+noun" was the rule instead of "every detected value" — and a **noun gate**
+re-reads that output for a noun the masker left behind. A maskable noun outside a
+token refuses the run, so the mode's own misses cannot stay silent. What it
+cannot check is the same thing as ever — a noun the segmenter never saw.
 
 ## Keeping the vault out of an AI agent's hands
 
@@ -643,6 +719,12 @@ dictionary; `mask.toml.example` stays the reference for every key, and a
 hand-written file is read the same way. The config lives outside the checkout on
 purpose — that is where coding agents run.
 
+Two Cargo features are opt-in and change nothing in the default build:
+`--features structure` adds `mask structure` (the all-noun mode), `--features ocr`
+adds the image path. `cargo build --release --features structure` and
+`cargo install mask-gateway --features structure` are the two ways to get the
+first one.
+
 Resolution order, first match wins: `--config <path>`, `$MASK_CONFIG`,
 `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default), then
 `./mask.toml`. A checkout-local `mask.toml` still works — it is gitignored — but
@@ -740,6 +822,9 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `download failed …` / `cannot fetch … — refusing to install an unverified binary` | the release asset never arrived: no route, a proxy in between, or a tag with no such asset | retry over `https`; or skip the downloader — `cargo install mask-gateway`, or the `.deb` |
 | `checksum mismatch for mask-… — nothing was installed` | what arrived is not what the release's `SHA256SUMS` recorded | download again; do not reach for `--no-verify` — if it repeats, take the `.deb` or build from source |
 | `no prebuilt binary for <target> — build from source` | releases cover x86_64 and aarch64 only | `cargo install mask-gateway`, or build from source in a checkout |
+| `error: this build has no structure mode — rebuild with cargo build --features structure` | `mask structure` ships behind a Cargo feature, and this binary was built without it | build with `--features structure` (`cargo install mask-gateway --features structure`), or use the detector-based commands on the same text |
+| `error: structure mode: the structurer … did not answer (…)` | `[structure] command` is configured and produced no answer: a non-zero exit, no JSON, or a timeout | fix the command, or remove the key to run tokenizer-only. Nothing was written |
+| `[noun gate] refusing to write` + `noun survived  line N  (label)` | the masker left a maskable noun in its own output, and the gate caught it | nothing was written. Report that span — the line and the label are all the report carries; `[structure] command` is usually what closes the case |
 
 ## Configuration
 
@@ -776,6 +861,16 @@ capacity = 256     # entities one command can bind before it refuses more. Going
 # timeout_seconds = 10     # per candidate; a timeout is "ambiguous", so it masks
 # context_chars = 64       # characters of context either side of the candidate
 # allow_remote = false     # true only if that really is your own machine's address
+
+[structure]
+# Read only by `mask structure`, and only in a build with --features structure.
+# The built-in labels are fixed: 人名 / 組織 / 場所 / 数 / その他名詞.
+# command = ["my-local-structurer", "--one-shot"]
+#   The text goes in on stdin, one JSON object comes back on stdout; the two
+#   layers are unioned.
+# timeout_seconds = 10     # per call; a structurer that does not answer fails the run
+# types = ["疾患", "検査"]  # labels this project adds to the closed list
+# coarsen = ["組織"]       # collapse a built-in label to その他名詞: less disclosure
 ```
 
 Environment variables override the file (defaults < file < `MASK_*` < CLI flags),
@@ -783,7 +878,8 @@ and the ones that still work are: `MASK_CONFIG`, `MASK_USE_NER`,
 `MASK_DICTIONARY`, `MASK_SESSION_CAPACITY`, `MASK_OCR_MODELS`,
 `MASK_JUDGE_ENDPOINT`, `MASK_JUDGE_MODEL`, `MASK_JUDGE_COMMAND`,
 `MASK_JUDGE_TIMEOUT_SECONDS`, `MASK_JUDGE_CONTEXT_CHARS`,
-`MASK_JUDGE_ALLOW_REMOTE`, and `MASK_UPDATE_URL` (which points `mask update`'s
+`MASK_JUDGE_ALLOW_REMOTE`, `MASK_STRUCTURE_COMMAND`,
+`MASK_STRUCTURE_TIMEOUT_SECONDS`, and `MASK_UPDATE_URL` (which points `mask update`'s
 crates.io lookup at a mirror or a test server — the answer is a version number,
 so a wrong URL can only produce a wrong number). Every 1.x variable that governed
 the relay is gone; the [migration section](#migrating-from-1x) lists them.
@@ -828,6 +924,18 @@ conservative layer is registered as (`⟦秘密7⟧`).
   needless pseudonym appears in the report and in `restore`'s output, while a
   missed value appears nowhere — but it is a cost to readability, and the
   reported line numbers are how you see it happening
+- **Structure mode is its own build.** `--features structure` is opt-in, so the
+  binary most people install refuses the command rather than pretending it ran
+- **Structure mode keeps the predicate frame.** `解雇された` `退院した` `離婚した`
+  stay readable, and together with department, role, date and order they can
+  narrow a small team down to one person. Masking every noun raises the bar a
+  long way; it does not make a document anonymous
+- **The tokenizer has a fixed blind spot.** A compound built only from kept
+  classes (`契約書`) needs `[structure] command`, and a word the embedded
+  dictionary does not have is invisible to both layers
+- **A type label discloses the category.** `⟦疾患2⟧` never names the value but
+  does say a condition exists. `coarsen` is the answer when the category itself
+  is the sensitive part
 
 ## Contributing
 

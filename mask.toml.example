@@ -19,6 +19,7 @@
 #   MASK_USE_NER / MASK_DICTIONARY / MASK_OCR_MODELS / MASK_SESSION_CAPACITY
 #   MASK_JUDGE_ENDPOINT / MASK_JUDGE_MODEL / MASK_JUDGE_COMMAND
 #   MASK_JUDGE_TIMEOUT_SECONDS / MASK_JUDGE_CONTEXT_CHARS / MASK_JUDGE_ALLOW_REMOTE
+#   MASK_STRUCTURE_COMMAND / MASK_STRUCTURE_TIMEOUT_SECONDS
 
 [mask]
 use_ner = true                   # built-in name detection (lexicon, no model download)
@@ -53,3 +54,54 @@ capacity = 256     # entities one command can bind before it refuses more. Going
 # timeout_seconds = 10     # per candidate; a timeout is "ambiguous", so it masks
 # context_chars = 64       # characters of context either side of the candidate
 # allow_remote = false     # true only if that really is your own machine's address
+
+[structure]
+# Structure mode: `mask structure` masks EVERY noun and keeps the predicate
+# frame, instead of looking for PII. Read only by that command, and only in a
+# build with `--features structure` (Lindera + an embedded IPADIC dictionary,
+# pure Rust, no model download).
+#
+# Why it exists: "is this a noun?" is a closed morphological question a
+# deterministic segmenter can answer, while "is this PII?" is an open one no
+# detector can finish. The trade is that a name the lexicon never saw is still
+# a noun, so it is masked.
+#
+# What it keeps, on purpose: predicates and their noun stems (退院 解雇 確認),
+# demonstratives (それ その), suffixes and non-independent nouns (さん こと
+# ため), and adverbs-as-nouns (来週 今日). Everything else — proper nouns,
+# common nouns, numbers — is masked, and the output is one-way: the table lives
+# in that process, and nothing can be restored.
+
+# command = ["my-local-structurer", "--one-shot"]
+#   The optional second opinion (a local model or any local CLI). The text goes
+#   in on **stdin** as a prompt, and ONE JSON object comes back on **stdout**:
+#     {"nouns":[{"surface":"契約書","label":"その他名詞"}]}
+#   The two layers are unioned, so a span is masked if either layer names it.
+#   stderr is ignored, nothing is spawned through a shell, and the timeout kills
+#   the child. Configured but not answering (non-zero exit, no JSON, timeout) is
+#   an error, not a fallback: a safety layer that silently disappears is the one
+#   failure this mode will not have. With no command, the tokenizer is the whole
+#   answer — a supported way to run.
+#   The union matters most for compounds built only from kept classes
+#   (契約書 = サ変接続 + 接尾), which the tokenizer alone cannot see.
+
+# timeout_seconds = 10
+#   Per call to the structurer above.
+
+# types = ["疾患", "検査", "薬剤"]
+#   Labels this project adds to the closed list handed to the structurer. The
+#   built-in labels are fixed and cannot be redefined: 人名 / 組織 / 場所 / 数 /
+#   その他名詞. A label is one token of the output (⟦疾患2⟧), so it is validated
+#   where the table is built: NFKC, at most 16 characters, no whitespace or
+#   control characters, no ⟦ ⟧ " ' ` \ — a label that would break the token
+#   format or the prompt is refused, not cleaned up.
+
+# coarsen = ["組織"]
+#   Collapse a built-in label to その他名詞: less disclosure, never more. Use it
+#   when the category's existence is itself the sensitive part. It also removes
+#   the label from the list offered to the structurer.
+
+# A `mask.types.toml` in the working directory (read by `mask structure` only)
+# carries the same two keys for one project. It may add labels and coarsen
+# built-ins; redefining what this file defined is a load error, and an unknown
+# key is refused rather than ignored.

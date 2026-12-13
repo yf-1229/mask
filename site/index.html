@@ -741,6 +741,14 @@ mask restore WORK/notes.md   <span class="c"># 人の端末で戻す</span></cod
   ● detected edge   1 entities  (電話 1)
   ● ready          ⟦token⟧ is what replaces a value  (12 chars)</code></pre>
           </article>
+
+          <article class="card">
+            <span class="cap">08 · 名詞全マスク</span>
+            <h3>取りこぼす前提を、やめる</h3>
+            <p>「これは PII か」は開いた問いなので、取りこぼしは原理的に消えません。<code>mask structure</code>（<code>--features structure</code> のビルド）は問いを反転し、<b>名詞をすべて</b>伏せて述語の骨格だけを残します。名字辞書が見たことのない名前も「名詞だから」伏せられます。出力は片道で、戻すものはありません。</p>
+            <pre><code><span class="c">$</span> mask structure '山田太郎が契約書を確認した。'
+⟦人名812⟧が契約書を確認した。   <span class="c"># 述語は残る</span></code></pre>
+          </article>
         </div>
       </div>
     </section>
@@ -949,6 +957,7 @@ mask audit notes.md         <span class="c"># 取りこぼし候補を行番号�
       <div class="sec-body">
         <ul class="plain">
           <li><b>検出されなかった値は、止められません。</b><span>名前の検出は統計モデルではなく、組み込みの名字辞書（540件以上）と敬称・氏名欄での切れ目、そして手元の辞書です。だから珍しい名字、かなで書かれた名前、名字のあと4文字を超えて続く名前は拾えず、見つけたいものは <code>mask dict add 山田太郎</code> で登録する必要があります（取りこぼした行は <code>mask audit</code> が行番号で示します）。規則にも辞書にも掛からなかった値は、そもそも検出されません — カナリアテストは回帰を止める網で、網羅の証明ではありません。</span></li>
+          <li><b>名詞全マスクも、述語までは消しません。</b><span><code>mask structure</code>（<code>--features structure</code> のビルド）は名詞をすべて伏せますが、<code>解雇された</code> <code>退院した</code> は読め、部署・役職・日付と組めば少人数のチームは 1 人に絞れます。意味論の取りこぼしを品詞の取りこぼしに置き換える設計で、安全度は大きく上がりますが、匿名化ではありません。保持クラスだけで出来た複合語（<code>契約書</code>）は <code>[structure] command</code> が要ります。</span></li>
           <li><b>リレーはありません。</b><span>接続先を差し替えられないハーネスや、1つのホストで通信を中継しなければならない構成は、2.0 の対象外です。互換フラグも、足す予定もありません — リレーは別の脅威モデルで、この設計の機能ではないからです。必要なら 1.x に留まってください（1.x はメンテナンスされません）。</span></li>
           <li><b>画像は、<code>ocr</code> ビルドが要ります。</b><span>素のビルドは画像を除外して数えるだけで、中は読みません。読ませたいときは <code>--features ocr</code> とモデル置き場が要ります。それでも OCR は検出器の届く範囲を広げるだけで、画像が安全だという証明にはなりません。</span></li>
           <li><b>判定には、ローカルのモデルかコマンドが要ります。</b><span>クラウドの API は使えません（設定を読む時点で拒否されます）。モデルを用意しない選択も正しく、そのとき曖昧な候補は全部マスクされます — 安全側ですが、過剰マスクは増えます。</span></li>

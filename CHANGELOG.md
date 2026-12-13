@@ -2,6 +2,41 @@
 
 Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
+## Unreleased
+
+### New — `mask structure`, a second question to ask
+
+The detector answers "is this PII?", an open set, so its recall can never be
+finished. `mask structure` inverts the question: mask **every noun** and keep the
+predicate frame. "Is this a noun?" is closed, so the judgement moves to part of
+speech and the output can be re-checked by machine.
+
+- **A build feature, not a flag**: `--features structure` adds a pure-Rust
+  segmenter (Lindera with an embedded IPADIC dictionary) — no model download, no
+  runtime. A build without it answers `error: this build has no structure mode`
+  and exits 1 rather than masking less
+- **Kept on purpose**: predicates and their noun stems (`退院` `解雇` `確認`),
+  demonstratives, suffixes and non-independent nouns (`さん` `こと`), and
+  adverbs-as-nouns (`来週`). A place suffix now joins the name it belongs to, so
+  `東京都港区` is one token instead of `⟦場所…⟧都⟦場所…⟧区`
+- **Masked**: proper nouns (`人名` `組織` `場所` `その他名詞`), common nouns
+  (`その他名詞`) and numbers (`数`). An unknown label lands on `その他名詞`
+- **Two gates, both fail-closed**: the output gate, and a **noun gate** that
+  re-segments the output and refuses the run (line and label, exit 1) when a
+  maskable noun survived; masking can change a neighbour's part of speech, so the
+  gate settles as a fixpoint of at most four passes
+- **One-way**: the table lives in the process. There is no vault entry and
+  nothing to restore
+- **`[structure] command`** is an optional second opinion (text on stdin, one JSON
+  object on stdout, stderr ignored, no shell, a timeout that kills the child). The
+  two layers are unioned, so a span is masked if either names it; configured but
+  not answering is an error, not a fallback
+- **`[structure] types` / `coarsen`** extend or coarsen the closed label list, and
+  a project-local `mask.types.toml` may add and coarsen only. Environment
+  overrides: `MASK_STRUCTURE_COMMAND`, `MASK_STRUCTURE_TIMEOUT_SECONDS`
+- `tests/structure.rs` pins both builds and the union layer end to end, and CI
+  gained a `--features structure` job
+
 ## 2.0.0 — 2026-12-09
 
 `mask` is no longer a gateway. It is a CLI that turns sensitive data into data
