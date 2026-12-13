@@ -820,7 +820,17 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
         .command
         .clone()
         .map(|argv| crate::structure::Structurer::new(argv, config.structure.timeout_seconds));
-    let outcome = crate::structure::run(&text, config.session_capacity, structurer.as_ref())?;
+    let mut table = crate::structure::TypeTable::from_config(
+        &config.structure.types,
+        &config.structure.coarsen,
+    )?;
+    if let Some(project) =
+        crate::structure::ProjectTypes::load(std::path::Path::new("mask.types.toml"))?
+    {
+        table.merge_project(project)?;
+    }
+    let outcome =
+        crate::structure::run(&text, config.session_capacity, structurer.as_ref(), table)?;
     if !outcome.value_hits.is_empty() {
         eprintln!(
             "{}",

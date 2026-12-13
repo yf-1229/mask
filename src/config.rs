@@ -129,6 +129,8 @@ struct SessionSection {
 struct StructureSection {
     command: Option<Vec<String>>,
     timeout_seconds: Option<f64>,
+    types: Option<Vec<String>>,
+    coarsen: Option<Vec<String>>,
 }
 
 /// The optional local structurer behind `mask structure`.
@@ -142,6 +144,10 @@ struct StructureSection {
 pub struct StructureConfig {
     pub command: Option<Vec<String>>,
     pub timeout_seconds: f64,
+    /// Labels this project adds to the structure type table.
+    pub types: Vec<String>,
+    /// Built-in labels collapsed to `その他名詞` (less disclosure, never more).
+    pub coarsen: Vec<String>,
 }
 
 impl Default for StructureConfig {
@@ -149,6 +155,8 @@ impl Default for StructureConfig {
         StructureConfig {
             command: None,
             timeout_seconds: 10.0,
+            types: Vec::new(),
+            coarsen: Vec::new(),
         }
     }
 }
@@ -262,6 +270,12 @@ impl Config {
             }
             if let Some(timeout) = structure.timeout_seconds {
                 config.structure.timeout_seconds = timeout;
+            }
+            if let Some(types) = structure.types {
+                config.structure.types = types;
+            }
+            if let Some(coarsen) = structure.coarsen {
+                config.structure.coarsen = coarsen;
             }
         }
         if let Some(judge) = file.judge {
