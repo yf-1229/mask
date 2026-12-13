@@ -452,18 +452,9 @@ because a variable is the easier thing for a script to set.
 quick mask are not gated: they may read the data they are given, and they cannot
 write the vault, unseal an original, or send anything off the box.
 
-The second layer is the repository contract:
-
-| Layer | What it stops |
-|---|---|
-| `AGENTS.md` (read by Vibe, Claude Code, Codex and others) | An agent working in this checkout treating the vault, the config or the dictionary as task material. The contract states the boundary and says to stop and ask |
-| `scripts/agent-guard.sh` | The same rules as code, before the command runs: a `pre_tool` hook for Vibe and Claude Code, wired in `.vibe/hooks.toml` and `.claude/settings.json`. It matches `mask` as an executable in command position, so working in a checkout named `mask` is not mistaken for running the CLI; it judges what the shell will run, not the spelling typed (`mask 'dict' list` is the same command); and it refuses to be edited — its own script, the hook config and the deny lists cannot be write targets for the agent, because one allowed edit there rewrites the rules for every later call. It has a self-test (`sh scripts/agent-guard.sh --self-test`) that CI runs |
-| Layout | The real config and the vault live in `~/.config/mask`, outside any checkout, where agent harnesses refuse by default. `mask.toml` is gitignored here and should not exist in the tree |
-
-Two things to know rather than discover: the repository guards only load in a
-folder the human has marked trusted, so treat them as the visible half — the
-runtime gate still applies; and clearing an agent's own marker variable is not a
-workaround, because the ancestry walk does not read variables.
+The gate is worth reading as advice, not just as a refusal: keep the config, the
+dictionary and the vault in `~/.config/mask`, outside any directory an agent
+writes in, and let the agent do its work on masked files.
 
 ## Install
 
@@ -838,71 +829,11 @@ conservative layer is registered as (`⟦秘密7⟧`).
   missed value appears nowhere — but it is a cost to readability, and the
   reported line numbers are how you see it happening
 
-## Tests
+## Contributing
 
-```sh
-cargo test          # 245 tests
-cargo clippy --all-targets -- -D warnings
-cargo fmt --all --check
-```
-
-The count is 245 across the unit suite and fourteen integration binaries (74 in
-the library, and the rest spread over `tests/pipeline.rs`, `tests/cli.rs`,
-`tests/dictionary.rs`, `tests/export.rs`, `tests/vault_cli.rs` and the others).
-There is one `#[ignore]`d test — the real PP-OCRv4 engine on a rendered page —
-which needs `--features ocr`, a model directory in `MASK_OCR_MODELS`, and
-`cargo test -- --ignored`.
-
-What the suite covers: the detection rules and their boundary guards, the
-dictionary format and its priority over the built-in lexicon, the native name
-detector, restore (including corrupted and unknown tokens), the judge and its
-fail-closed answers, the interactive confirmation prompt, the output gate, the
-vault round trip, the export's per-file exclusions and its symlink refusals, the
-agent guard, the config and its environment overrides, and the masking canary:
-the corpus at `tests/corpus/canary.txt` is data, so a case can be added without
-Rust, and `tests/corpus.rs` checks that every expected value really occurs in its
-own text. CI runs `cargo fmt --check`, `cargo clippy`, and the suite on Linux,
-macOS and Windows.
-
-The suite needs no config, no network and no vault of yours: it writes its own
-temporary directories and fake judges.
-
-## Website
-
-`site/index.html` — one static, self-contained page: what mask does, the two
-shapes of use (one-way quick mask and the vault export), and an honest list of
-what it cannot do. No setup script to copy, no service to start. `site/en/index.html`
-is the same page in English at
-**https://mask.branchead.com/en/**; the two carry `hreflang` alternates and a
-header switch, so each is a single file with no shared asset to build. No
-JavaScript, no CDN, no external font; `site/_headers` enforces that with a CSP
-that has no network endpoint.
-
-The OGP card (`site/og.png`) is generated from `docs/og-card.html`:
-
-```sh
-google-chrome --headless=new --hide-scrollbars --window-size=1200,630 \
-  --force-device-scale-factor=1 --screenshot=site/og.png \
-  "file://$PWD/docs/og-card.html"
-```
-
-Preview it with any static file server:
-
-```sh
-python3 -m http.server 8877 -d site     # http://127.0.0.1:8877
-```
-
-Published at **https://mask.branchead.com/** as an assets-only Cloudflare Worker
-on its own subdomain (`wrangler.jsonc`):
-
-```sh
-npx wrangler deploy
-```
-
-`site/_headers` ships a strict CSP (`default-src 'none'`, inline style only,
-`img-src 'self' data:`) that blocks every external request — including the RUM
-beacon Cloudflare's edge injects into HTML responses — so "no external requests"
-is enforced rather than promised.
+Developer material — the test suite, the packaging scripts and the site — lives in
+[CONTRIBUTING.md](https://github.com/yf-1229/mask/blob/main/CONTRIBUTING.md).
+Nothing in it is needed to use mask.
 
 ## Security
 

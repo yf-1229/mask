@@ -337,7 +337,7 @@ AI エージェントのシェルだと答えたとき、何も書かずに拒�
 
 | 拒否するコマンド | 理由 |
 |---|---|
-| `mask setup` | 設定を書く。チェックアウトの外に、人間の道具の設定を作る |
+| `mask setup` | 設定を書く — 辞書と判定 AI の場所を決めるファイル |
 | `mask setup --vault`（`--import DIR` を含む） | すべての対応表への帰り道であるパスフレーズを決め、原本をその下に封入する |
 | `mask SRC/ DST/`（エクスポート） | vault に書ける唯一のマスク経路。対応表を増やせる |
 | `mask restore` | 実値そのものを出す。人間の席は人間の端末にある |
@@ -347,20 +347,15 @@ AI エージェントのシェルだと答えたとき、何も書かずに拒�
   からです）
 - **マスク系はどこでも動きます**: `mask check`、`mask audit`、`mask dict`、クイック
   マスク。データを読むことはできますが、vault を書けず、原本を解錠できず、マシンの
-  外へ何も出しません。辞書の書き換え（`mask dict add`）はランタイムではなく、
-  リポジトリの契約で禁じています
-- 2 層目はリポジトリ側です。`AGENTS.md` の契約と `scripts/agent-guard.sh`
-  （Vibe / Claude Code の `pre_tool` フック）が、vault コマンド・運用者の設定・
-  辞書・`.env` の読み書きをコマンド実行前に拒否します
-  （`sh scripts/agent-guard.sh --self-test` がその規則を固定しています）。
-  この層は人間が *trusted* にしたフォルダでだけ読み込まれるので、無いことは許可では
-  ありません
-- 3 つ目は配置です。本物の設定と vault は `~/.config/mask` にあり、チェックアウトの
-  外です。エージェントハーネスは既定でそこを拒否します
+  外へ何も出しません
+
+この拒否は制限というより助言として読むのが実用的です。設定・辞書・vault は
+`~/.config/mask` に置き、エージェントが書き込むディレクトリの外に保ち、エージェント
+にはマスク済みのファイルで作業させてください。
 
 ## インストール
 
-インストール経路は 3 つ。上の 2 つはツールチェーン不要です。どの経路もサービスユニットを
+インストール経路は 4 つ。上の 2 つはツールチェーン不要です。どの経路もサービスユニットを
 入れず、`/etc` に設定を書かず、鍵をどこにも置きません。
 
 ### Debian / Ubuntu — ファイル1つ
@@ -646,62 +641,11 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
 - 接続先を差し替えられないサービス（ChatGPT の Web UI など）は対象外です。mask が
   作るのは成果物なので、その成果物を貼り付ける先が自由に選べる必要があります
 
-## テスト
+## コントリビュート
 
-```sh
-cargo test                                # 245 テスト
-cargo clippy --all-targets -- -D warnings
-cargo fmt --all --check
-```
-
-245 の内訳は lib 74、`audit` 8、`cli` 34、`config` 12、`config_env` 5、`corpus` 5、
-`design_tokens` 1、`detect_context` 4、`dictionary` 14、`export` 13、`guard` 5、
-`guard_plugin` 13、`image_gate` 6、`pipeline` 42、`vault_cli` 9 です。実モデルを使う
-OCR のテストは `#[ignore]` 付きで、`--features ocr` とモデル置き場があるときだけ
-`cargo test --features ocr -- --ignored` で走ります。
-
-いま検証しているのは、検出ルール・辞書の優先順位・組み込み人名検出・疑惑層、
-出力ゲート（マスクをすり抜けた値を書かないこと）、クイックマスクの stdout と
-ファイルの契約、エクスポートの除外・シンボリックリンクの拒否・vault との id の
-整合、vault の往復と施錠、判定 AI と確認プロンプト、TOML と環境変数の設定、
-CLI の終了コードです。カナリアコーパス（`tests/corpus/`）はデータなので、Rust を
-書かずにケースを足せます。
-
-CI は Linux・macOS・Windows で clippy と `cargo test` を回し、加えて fmt のチェック、
-`scripts/agent-guard.sh --self-test`、Cargo.toml と CHANGELOG の版の一致、`.deb` と
-`install.sh` の検証を行います。
-
-## ウェブサイト
-
-`site/index.html` — 静的・単一ファイルの 1 ページ。mask が何をするのか、CLI の使い方、
-そして「できないこと」まで書いてあります（インストール手順の案内ではありません）。
-JavaScript なし、CDN なし、外部フォントなし（`site/_headers` の `default-src 'none'`
-で強制）。
-
-OGP カード (`site/og.png`) は `docs/og-card.html` から生成します:
-
-```sh
-google-chrome --headless=new --hide-scrollbars --window-size=1200,630 \
-  --force-device-scale-factor=1 --screenshot=site/og.png \
-  "file://$PWD/docs/og-card.html"
-```
-
-確認は任意の静的ファイルサーバで:
-
-```sh
-python3 -m http.server 8877 -d site     # http://127.0.0.1:8877
-```
-
-公開先は **https://mask.branchead.com/** — 専用サブドメイン上の assets-only
-Cloudflare Worker (`wrangler.jsonc`):
-
-```sh
-npx wrangler deploy
-```
-
-`site/_headers` が厳格な CSP (`default-src 'none'`) を配信し、外部リクエストを
-すべて遮断します。Cloudflare のエッジが HTML に差し込む RUM ビーコンも遮断対象です
-— 「外部リクエストなし」は約束ではなく強制です。
+テスト一式、パッケージング、サイトといった開発者向けの話は
+[CONTRIBUTING.md](https://github.com/yf-1229/mask/blob/main/CONTRIBUTING.md) にあります。
+mask を使うのに必要なものは何もありません。
 
 ## セキュリティ
 

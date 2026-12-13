@@ -19,7 +19,28 @@ cargo build --release && sh scripts/install-test.sh
 
 The [Rust toolchain](https://rustup.rs) (1.88+) is all you need: no C compiler
 step, no OpenSSL, no model download. The suite starts its own loopback fakes
-(a judge endpoint, mock origins) and needs no network and no credentials.
+(a judge endpoint, mock origins) and needs no network, no credentials, no config
+and no vault: it writes its own temporary directories and fake judges.
+
+## Tests
+
+245 tests in all: 74 in the library, and the rest spread over fourteen integration
+binaries (`tests/pipeline.rs`, `tests/cli.rs`, `tests/dictionary.rs`,
+`tests/export.rs`, `tests/vault_cli.rs` and the others).
+There is one `#[ignore]`d test — the real PP-OCRv4 engine on a rendered page —
+which needs `--features ocr`, a model directory in `MASK_OCR_MODELS`, and
+`cargo test -- --ignored`.
+
+What the suite covers: the detection rules and their boundary guards, the
+dictionary format and its priority over the built-in lexicon, the native name
+detector, restore (including corrupted and unknown tokens), the judge and its
+fail-closed answers, the interactive confirmation prompt, the output gate, the
+vault round trip, the export's per-file exclusions and its symlink refusals, the
+agent guard, the config and its environment overrides, and the masking canary:
+the corpus at `tests/corpus/canary.txt` is data, so a case can be added without
+Rust, and `tests/corpus.rs` checks that every expected value really occurs in its
+own text. CI runs `cargo fmt --check`, `cargo clippy`, and the suite on Linux,
+macOS and Windows.
 
 ## What a good change looks like
 
@@ -93,8 +114,19 @@ scripts/install-test.sh                             # both doors, against a loca
 
 ## Website
 
-`site/index.html` is a single self-contained file with no external requests —
-please keep it that way (no CDN fonts, no analytics, no third-party scripts).
+`site/index.html` — one static, self-contained page: what mask does, the two
+shapes of use (one-way quick mask and the vault export), and an honest list of
+what it cannot do. `site/en/index.html` is the same page in English at
+<https://mask.branchead.com/en/>; the two carry `hreflang` alternates and a header
+switch, so each is a single file with no shared asset to build. No JavaScript, no
+CDN, no external font — please keep it that way (no CDN fonts, no analytics, no
+third-party scripts).
+
+`site/_headers` ships a strict CSP (`default-src 'none'`, inline style only,
+`img-src 'self' data:`) that blocks every external request — including the RUM
+beacon Cloudflare's edge injects into HTML responses — so "no external requests"
+is enforced rather than promised.
+
 It is deployed to <https://mask.branchead.com/> as an assets-only Cloudflare
 Worker on its own subdomain; see `wrangler.jsonc`.
 
@@ -102,6 +134,14 @@ Worker on its own subdomain; see `wrangler.jsonc`.
 cp scripts/install.sh site/install.sh   # what the deploy workflow stages
 python3 -m http.server 8877 -d site    # preview locally
 npx wrangler deploy                    # publish (maintainers only)
+```
+
+The OGP card (`site/og.png`) is generated from `docs/og-card.html`:
+
+```sh
+google-chrome --headless=new --hide-scrollbars --window-size=1200,630 \
+  --force-device-scale-factor=1 --screenshot=site/og.png \
+  "file://$PWD/docs/og-card.html"
 ```
 
 ## License
