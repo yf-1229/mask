@@ -103,6 +103,18 @@ pub fn label_for(details: &[&str]) -> Option<&'static str> {
     }
 }
 
+/// True for the place suffixes IPADIC tags as `名詞,接尾,地域` — `都` `道` `府`
+/// `県` `市` `区` `町` `村` `郡`.
+///
+/// They are kept tokens on their own (a bare `都` is not a name), but after a
+/// masked place they are the rest of that name, so [`StructureMasker::noun_spans`]
+/// folds them into the span.
+fn is_place_suffix(details: &[&str]) -> bool {
+    details.first().copied() == Some("名詞")
+        && details.get(1).copied() == Some("接尾")
+        && details.get(2).copied() == Some("地域")
+}
+
 /// One merged noun span and the label it is masked as.
 ///
 /// Adjacent maskable tokens merge into one span (`山田` + `太郎` →
@@ -195,11 +207,23 @@ impl StructureMasker {
             .map_err(|e| anyhow!("structure mode: segmentation failed: {e}"))?;
         let mut spans: Vec<NounSpan> = Vec::new();
         for token in tokens.iter_mut() {
-            let Some(category) = label_for(&token.details()) else {
+            let (start, end) = (token.byte_start, token.byte_end);
+            let details = token.details();
+            // A place suffix belongs to the name in front of it. Left outside,
+            // `東京都港区` came back as `⟦場所…⟧都⟦場所…⟧区`: one name cut in
+            // two, with a dangling 都/区 neither half explains.
+            if is_place_suffix(&details) {
+                if let Some(last) = spans.last_mut() {
+                    if last.end == start {
+                        last.end = end;
+                    }
+                }
+                continue;
+            }
+            let Some(category) = label_for(&details) else {
                 continue;
             };
             let label = self.table.display(category).to_string();
-            let (start, end) = (token.byte_start, token.byte_end);
             if let Some(last) = spans.last_mut() {
                 if last.end == start {
                     last.end = end;
@@ -748,6 +772,37 @@ mod tests {
             );
         }
         assert!(!masked.text.contains("山田"));
+    }
+
+    #[test]
+    fn place_suffixes_stay_inside_the_token() {
+        let masker = masker();
+        let masked = masker.mask("東京都港区の取引先に連絡した。").unwrap();
+        // One name, one token: no `⟦場所…⟧都⟦場所…⟧区`.
+        assert!(!masked.text.contains('都'), "{}", masked.text);
+        assert!(!masked.text.contains('区'), "{}", masked.text);
+        assert_eq!(
+            masked.counts.get("場所").copied(),
+            Some(1),
+            "{}",
+            masked.text
+        );
+        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_place_name_keeps_its_own_suffix() {
+        let masker = masker();
+        let masked = masker.mask("港区と横浜市の話。").unwrap();
+        assert_eq!(
+            masked.counts.get("場所").copied(),
+            Some(2),
+            "{}",
+            masked.text
+        );
+        assert!(!masked.text.contains('区'), "{}", masked.text);
+        assert!(!masked.text.contains('市'), "{}", masked.text);
+        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
     }
 
     #[test]
