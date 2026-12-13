@@ -60,6 +60,10 @@ pub struct Config {
     /// conservative layer (mask what the detectors could not vouch for) is the
     /// whole answer.
     pub judge: JudgeConfig,
+    /// The optional local structurer for `mask structure` (`[structure]`).
+    /// Unset: the deterministic tokenizer is the whole answer, which is a
+    /// supported way to run.
+    pub structure: StructureConfig,
 }
 
 /// Nothing in here is a secret: the upstream key and the client token left with
@@ -73,6 +77,7 @@ impl std::fmt::Debug for Config {
             .field("session_scope", &self.session_scope)
             .field("ocr_models", &self.ocr_models)
             .field("judge", &self.judge)
+            .field("structure", &self.structure)
             .finish()
     }
 }
@@ -86,6 +91,7 @@ impl Default for Config {
             session_scope: SessionScope::Global,
             ocr_models: None,
             judge: JudgeConfig::default(),
+            structure: StructureConfig::default(),
         }
     }
 }
@@ -103,6 +109,7 @@ struct FileConfig {
     mask: Option<MaskSection>,
     session: Option<SessionSection>,
     judge: Option<JudgeConfig>,
+    structure: Option<StructureSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +123,48 @@ struct MaskSection {
 struct SessionSection {
     scope: Option<String>,
     capacity: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StructureSection {
+    command: Option<Vec<String>>,
+    timeout_seconds: Option<f64>,
+}
+
+/// The optional local structurer behind `mask structure`.
+///
+/// The contract mirrors `judge.command`: the text goes in on **stdin**, a noun
+/// proposal JSON comes back on **stdout**, stderr is ignored, and nothing is
+/// spawned through a shell. A configured structurer that fails, times out or
+/// answers nonsense refuses the run's output — the union layer is never
+/// allowed to silently disappear.
+#[derive(Clone, Debug)]
+pub struct StructureConfig {
+    pub command: Option<Vec<String>>,
+    pub timeout_seconds: f64,
+}
+
+impl Default for StructureConfig {
+    fn default() -> Self {
+        StructureConfig {
+            command: None,
+            timeout_seconds: 10.0,
+        }
+    }
+}
+
+impl StructureConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(argv) = &self.command {
+            if argv.is_empty() || argv.iter().any(|part| part.trim().is_empty()) {
+                bail!("structure.command must name a program; an empty command is refused");
+            }
+        }
+        if self.timeout_seconds.is_nan() || self.timeout_seconds <= 0.0 {
+            bail!("structure.timeout_seconds must be > 0");
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -207,6 +256,14 @@ impl Config {
                 config.session_capacity = capacity;
             }
         }
+        if let Some(structure) = file.structure {
+            if let Some(command) = structure.command {
+                config.structure.command = Some(command);
+            }
+            if let Some(timeout) = structure.timeout_seconds {
+                config.structure.timeout_seconds = timeout;
+            }
+        }
         if let Some(judge) = file.judge {
             config.judge = judge;
         }
@@ -216,7 +273,8 @@ impl Config {
     /// The whole config, checked once: a judge endpoint that would ship
     /// candidates off the machine is refused here, before any text is read.
     pub fn validate(&self) -> Result<()> {
-        self.judge.validate()
+        self.judge.validate()?;
+        self.structure.validate()
     }
 
     fn apply_env(&mut self) {
@@ -238,6 +296,22 @@ impl Config {
         if let Ok(value) = std::env::var("MASK_OCR_MODELS") {
             if !value.trim().is_empty() {
                 self.ocr_models = Some(PathBuf::from(value.trim()));
+            }
+        }
+        if let Ok(value) = std::env::var("MASK_STRUCTURE_COMMAND") {
+            let parts: Vec<String> = value
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            if !parts.is_empty() {
+                self.structure.command = Some(parts);
+            }
+        }
+        if let Ok(value) = std::env::var("MASK_STRUCTURE_TIMEOUT_SECONDS") {
+            if let Ok(seconds) = value.trim().parse::<f64>() {
+                if seconds > 0.0 {
+                    self.structure.timeout_seconds = seconds;
+                }
             }
         }
         if let Ok(value) = std::env::var("MASK_JUDGE_ENDPOINT") {

@@ -815,7 +815,12 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
         eprintln!("error: no text given (pass it as an argument or pipe via stdin)");
         return Ok(1);
     };
-    let outcome = crate::structure::run(&text, config.session_capacity)?;
+    let structurer = config
+        .structure
+        .command
+        .clone()
+        .map(|argv| crate::structure::Structurer::new(argv, config.structure.timeout_seconds));
+    let outcome = crate::structure::run(&text, config.session_capacity, structurer.as_ref())?;
     if !outcome.value_hits.is_empty() {
         eprintln!(
             "{}",
@@ -828,7 +833,11 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
         eprintln!("{}", paint("[noun gate] refusing to write", RED, colorize));
         eprintln!(
             "{}",
-            crate::structure::render_report(&outcome.masked, &outcome.noun_leaks)
+            crate::structure::render_report(
+                &outcome.masked,
+                &outcome.noun_leaks,
+                outcome.union.as_ref()
+            )
         );
         eprintln!("  next            register the term or report the span; nothing was written");
         return Ok(1);
@@ -839,7 +848,10 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
         light(true, colorize),
         text.chars().count()
     );
-    eprintln!("{}", crate::structure::render_report(&outcome.masked, &[]));
+    eprintln!(
+        "{}",
+        crate::structure::render_report(&outcome.masked, &[], outcome.union.as_ref())
+    );
     eprintln!(
         "  one-way: this table lives in this process only — the masked text cannot be restored."
     );

@@ -33,11 +33,29 @@
 //!    outside a `⟦…⟧` token. A miss by the masker cannot stay silent: it is
 //!    a refusal with a line number, never a warning.
 //!
+//! ## The union layer (`[structure] command`)
+//!
+//! The tokenizer is deterministic, which is also its blind spot: a compound
+//! made only of kept classes (`契約書` = サ変接続 + 接尾) is invisible to it, and
+//! the re-parse gate shares that blind spot. A configured local structurer is
+//! asked for the nouns it sees, and the two results are **unioned**: masking
+//! is the union of both, so a miss needs both layers to miss the same span.
+//!
+//! The contract mirrors `judge.command` — text on **stdin**, one JSON object on
+//! **stdout**, stderr ignored, nothing spawned through a shell, a timeout that
+//! kills the child. Disagreement is reported as counts. A structurer that is
+//! *configured but does not answer* refuses the run: a layer that silently
+//! disappears is the one failure this mode will not have. With no structurer
+//! configured, the tokenizer is the whole answer — a supported way to run.
+//!
 //! The table is process-local and one-way: like a quick mask, nothing can
 //! restore this output, because the mapping is not written down anywhere.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use lindera::dictionary::load_dictionary;
@@ -116,6 +134,21 @@ pub struct Outcome {
     pub value_hits: Vec<gate::GateHit>,
     /// Maskable nouns found outside a token on re-parse.
     pub noun_leaks: Vec<NounLeak>,
+    /// What the union layer contributed, when one was configured.
+    pub union: Option<UnionStats>,
+}
+
+/// How the tokenizer and the local structurer agreed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnionStats {
+    /// Spans the tokenizer proposed.
+    pub tokenizer: usize,
+    /// Spans the structurer proposed.
+    pub model: usize,
+    /// Spans only the structurer proposed (the union's additions).
+    pub added: usize,
+    /// Spans only the tokenizer proposed (the structurer did not name them).
+    pub missed_by_model: usize,
 }
 
 impl Outcome {
@@ -171,12 +204,17 @@ impl StructureMasker {
     /// Mask every noun span with a per-label pseudonym token.
     pub fn mask(&self, text: &str) -> Result<MaskedText> {
         let spans = self.noun_spans(text)?;
+        self.mask_spans(text, &spans)
+    }
+
+    /// Mask a given span list (the tokenizer's, or the union with the model's).
+    pub fn mask_spans(&self, text: &str, spans: &[NounSpan]) -> Result<MaskedText> {
         let mut pseudonyms = NounPseudonyms::new(self.capacity);
         let mut out = String::with_capacity(text.len());
         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut values: Vec<String> = Vec::new();
         let mut cursor = 0usize;
-        for span in &spans {
+        for span in spans {
             out.push_str(&text[cursor..span.start]);
             let raw = &text[span.start..span.end];
             let token = pseudonyms.assign(span.label, raw)?;
@@ -226,9 +264,22 @@ impl StructureMasker {
 
 /// Mask `text` and run both gates. The caller writes nothing when
 /// [`Outcome::refused`] is true.
-pub fn run(text: &str, capacity: u32) -> Result<Outcome> {
+///
+/// `structurer` is the optional union layer: when it is configured but does
+/// not answer, the run fails (exit 1) instead of quietly falling back to the
+/// tokenizer alone.
+pub fn run(text: &str, capacity: u32, structurer: Option<&Structurer>) -> Result<Outcome> {
     let masker = StructureMasker::new(capacity)?;
-    let masked = masker.mask(text)?;
+    let mut spans = masker.noun_spans(text)?;
+    let mut union_stats = None;
+    if let Some(structurer) = structurer {
+        let proposals = structurer.propose(text)?;
+        let model = locate_proposals(text, &proposals);
+        let (merged, stats) = union_spans(spans, model);
+        spans = merged;
+        union_stats = Some(stats);
+    }
+    let masked = masker.mask_spans(text, &spans)?;
     let value_hits = gate::scan("structure", &masked.text, &masked.values);
     let noun_leaks = if value_hits.is_empty() {
         masker.noun_leaks(&masked.text)?
@@ -241,7 +292,213 @@ pub fn run(text: &str, capacity: u32) -> Result<Outcome> {
         masked,
         value_hits,
         noun_leaks,
+        union: union_stats,
     })
+}
+
+// --- the union layer ---------------------------------------------------------
+
+/// One noun the local structurer named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Proposal {
+    surface: String,
+    label: &'static str,
+}
+
+/// The optional local structurer behind `[structure] command`.
+///
+/// The contract mirrors `judge.command`: the prompt and the text go in on
+/// **stdin**, one JSON object comes back on **stdout**, stderr is ignored,
+/// the argv is executed as given (no shell), and the timeout kills the child.
+pub struct Structurer {
+    argv: Vec<String>,
+    timeout_seconds: f64,
+}
+
+impl Structurer {
+    pub fn new(argv: Vec<String>, timeout_seconds: f64) -> Self {
+        Structurer {
+            argv,
+            timeout_seconds,
+        }
+    }
+
+    /// Ask the local model for its nouns.
+    ///
+    /// `Err` when it is configured but did not answer. Falling back to the
+    /// tokenizer here would make a configured safety layer disappear without
+    /// a word, which is exactly the failure this mode refuses.
+    fn propose(&self, text: &str) -> Result<Vec<Proposal>> {
+        let answer = self.ask(text).ok_or_else(|| {
+            anyhow!(
+                "structure mode: the structurer `{}` did not answer (expected exit 0 and one \
+                 JSON object on stdout). Nothing was written — fix `[structure] command`, or \
+                 remove it to run tokenizer-only",
+                self.argv.join(" ")
+            )
+        })?;
+        parse_proposals(&answer)
+    }
+
+    /// Run the command with the prompt on stdin; `None` on any failure,
+    /// including the timeout (the child is killed).
+    fn ask(&self, text: &str) -> Option<String> {
+        let (program, args) = self.argv.split_first()?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // A structurer that closes stdin early is answering from its own
+            // args; a write error is not fatal on its own.
+            let _ = stdin.write_all(prompt(text).as_bytes());
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(self.timeout_seconds.max(0.1));
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let output = child.wait_with_output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+}
+
+/// The one prompt the structurer is asked. The label list is closed: an
+/// answer outside it lands on `その他名詞`, which masks — the answer can add
+/// coverage, never subtract it.
+fn prompt(text: &str) -> String {
+    format!(
+        "You extract Japanese nouns. List every noun in the text below, including compound \
+         nouns a part-of-speech tagger would split (e.g. 契約書). Answer with ONE JSON object \
+         and nothing else, choosing each label from: 人名 組織 場所 数 その他名詞.\n\
+         {{\"nouns\":[{{\"surface\":\"…\",\"label\":\"その他名詞\"}}]}}\n\
+         Text:\n{text}\n"
+    )
+}
+
+/// Parse the structurer's answer: `{"nouns": ["…", {"surface": "…", "label": "…"}]}`.
+fn parse_proposals(answer: &str) -> Result<Vec<Proposal>> {
+    let start = answer
+        .find('{')
+        .ok_or_else(|| anyhow!("structure mode: the structurer answered without a JSON object"))?;
+    let end = answer
+        .rfind('}')
+        .ok_or_else(|| anyhow!("structure mode: the structurer answered without a JSON object"))?;
+    let value: serde_json::Value = serde_json::from_str(&answer[start..=end])
+        .map_err(|e| anyhow!("structure mode: the structurer answer is not valid JSON: {e}"))?;
+    let items = value
+        .get("nouns")
+        .and_then(|nouns| nouns.as_array())
+        .ok_or_else(|| anyhow!("structure mode: the structurer answer has no \"nouns\" array"))?;
+    let mut proposals = Vec::new();
+    for item in items {
+        let (surface, label) = match item {
+            serde_json::Value::String(surface) => (surface.clone(), "その他名詞"),
+            serde_json::Value::Object(object) => {
+                let Some(surface) = object.get("surface").and_then(|s| s.as_str()) else {
+                    continue;
+                };
+                let label = object
+                    .get("label")
+                    .and_then(|l| l.as_str())
+                    .map(label_by_name)
+                    .unwrap_or("その他名詞");
+                (surface.to_string(), label)
+            }
+            _ => continue,
+        };
+        if surface.trim().is_empty() {
+            continue;
+        }
+        proposals.push(Proposal { surface, label });
+    }
+    Ok(proposals)
+}
+
+/// The closed label list. An unknown name is not an error: it masks as a plain
+/// noun, so a confused model can add coverage but never remove it.
+fn label_by_name(name: &str) -> &'static str {
+    BUILT_IN_LABELS
+        .iter()
+        .find(|label| **label == name)
+        .copied()
+        .unwrap_or("その他名詞")
+}
+
+/// Find every occurrence of each proposed surface in the text.
+fn locate_proposals(text: &str, proposals: &[Proposal]) -> Vec<NounSpan> {
+    let mut spans: Vec<NounSpan> = Vec::new();
+    for proposal in proposals {
+        let surface = proposal.surface.as_str();
+        let mut from = 0usize;
+        while let Some(offset) = text[from..].find(surface) {
+            let start = from + offset;
+            spans.push(NounSpan {
+                label: proposal.label,
+                start,
+                end: start + surface.len(),
+            });
+            from = start + surface.len();
+            if from >= text.len() {
+                break;
+            }
+        }
+    }
+    spans.sort_by_key(|span| (span.start, span.end));
+    spans.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    spans
+}
+
+/// Union the two layers: mask the union, count the disagreement.
+///
+/// Overlapping or touching spans merge into one hull; the leftmost span names
+/// it, and the tokenizer sorts first at the same start, so the deterministic
+/// pillar's label wins over the model's.
+fn union_spans(tokenizer: Vec<NounSpan>, model: Vec<NounSpan>) -> (Vec<NounSpan>, UnionStats) {
+    let overlaps = |a: &NounSpan, b: &NounSpan| a.start < b.end && b.start < a.end;
+    let added = model
+        .iter()
+        .filter(|m| !tokenizer.iter().any(|t| overlaps(t, m)))
+        .count();
+    let missed_by_model = tokenizer
+        .iter()
+        .filter(|t| !model.iter().any(|m| overlaps(m, t)))
+        .count();
+    let stats = UnionStats {
+        tokenizer: tokenizer.len(),
+        model: model.len(),
+        added,
+        missed_by_model,
+    };
+    let mut all: Vec<(usize, u8, NounSpan)> = tokenizer
+        .into_iter()
+        .map(|span| (span.start, 0u8, span))
+        .chain(model.into_iter().map(|span| (span.start, 1u8, span)))
+        .collect();
+    all.sort_by_key(|(start, layer, span)| (*start, *layer, span.end));
+    let mut merged: Vec<NounSpan> = Vec::new();
+    for (_, _, span) in all {
+        match merged.last_mut() {
+            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
+    (merged, stats)
 }
 
 // --- pseudonyms --------------------------------------------------------------
@@ -354,7 +611,11 @@ fn line_of(text: &str, index: usize) -> usize {
 }
 
 /// Render the stderr report: counts and line numbers, never values.
-pub fn render_report(masked: &MaskedText, leaks: &[NounLeak]) -> String {
+pub fn render_report(
+    masked: &MaskedText,
+    leaks: &[NounLeak],
+    union: Option<&UnionStats>,
+) -> String {
     let mut lines = Vec::new();
     let total: usize = masked.counts.values().sum();
     let parts: Vec<String> = masked
@@ -363,6 +624,12 @@ pub fn render_report(masked: &MaskedText, leaks: &[NounLeak]) -> String {
         .map(|(label, count)| format!("{label} {count}"))
         .collect();
     lines.push(format!("  nouns          {total}  ({})", parts.join(", ")));
+    if let Some(union) = union {
+        lines.push(format!(
+            "  union          tokenizer {}, model {}, new {}, missed_by_model {}",
+            union.tokenizer, union.model, union.added, union.missed_by_model
+        ));
+    }
     for leak in leaks {
         lines.push(format!(
             "  noun survived  line {}  ({})",
@@ -463,7 +730,7 @@ mod tests {
     fn the_report_carries_no_values() {
         let masker = masker();
         let masked = masker.mask("山田太郎さん").unwrap();
-        let report = render_report(&masked, &[]);
+        let report = render_report(&masked, &[], None);
         assert!(!report.contains("山田"));
         assert!(report.contains("人名 1"));
     }
@@ -489,5 +756,95 @@ mod tests {
         // token cannot be matched against a dictionary of candidate values.
         let again = masker.mask("山田太郎と鈴木一郎。").unwrap();
         assert_ne!(masked.text, again.text);
+    }
+}
+
+/// Union-layer cases drive the structurer through `sh`, so they only have a
+/// user on Unix — same construction as `crate::judge::command`.
+#[cfg(all(test, unix))]
+mod union_tests {
+    use super::*;
+
+    fn structurer(script: &str) -> Structurer {
+        Structurer::new(
+            vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+            5.0,
+        )
+    }
+
+    #[test]
+    fn the_model_adds_a_span_the_tokenizer_kept() {
+        // `契約書` is サ変接続 + 接尾: the tokenizer keeps both halves, which is
+        // the blind spot the union layer exists for.
+        let script = r#"printf '%s' '{"nouns":["契約書"]}'"#;
+        let text = "山田太郎様の契約書を確認する";
+        let outcome = run(text, 64, Some(&structurer(script))).unwrap();
+        assert!(
+            outcome.masked.text.contains("⟦その他名詞"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(!outcome.masked.text.contains("契約書"));
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.model, 1);
+        assert_eq!(stats.added, 1);
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn an_unknown_label_masks_as_a_plain_noun() {
+        let script = r#"printf '%s' '{"nouns":[{"surface":"製品","label":"顧客名そのもの"}]}'"#;
+        let outcome = run("製品を確認する", 64, Some(&structurer(script))).unwrap();
+        assert!(outcome.masked.text.contains("⟦その他名詞"));
+        assert!(!outcome.masked.text.contains("製品"));
+    }
+
+    #[test]
+    fn a_configured_structurer_that_fails_refuses_the_run() {
+        let error = match run("山田さん", 64, Some(&structurer("exit 1"))) {
+            Ok(_) => panic!("a failing structurer must refuse the run"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("did not answer"), "{error}");
+    }
+
+    #[test]
+    fn a_garbage_answer_is_an_error_not_a_silent_pass() {
+        let error = match run("山田さん", 64, Some(&structurer("echo not-json"))) {
+            Ok(_) => panic!("a garbage answer must refuse the run"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("JSON"), "{error}");
+    }
+
+    #[test]
+    fn disagreement_is_counted_not_hidden() {
+        // The model names a span the tokenizer already has: agreement.
+        let script = r#"printf '%s' '{"nouns":["山田"]}'"#;
+        let outcome = run("山田さんが来た", 64, Some(&structurer(script))).unwrap();
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.tokenizer, 1);
+        assert_eq!(stats.model, 1);
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.missed_by_model, 0);
+    }
+
+    #[test]
+    fn a_surface_the_text_does_not_contain_is_ignored() {
+        let script = r#"printf '%s' '{"nouns":["存在しない語"]}'"#;
+        let outcome = run("山田さんが来た", 64, Some(&structurer(script))).unwrap();
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.tokenizer, 1);
+    }
+
+    #[test]
+    fn an_empty_noun_list_is_a_valid_answer() {
+        let script = r#"printf '%s' '{"nouns":[]}'"#;
+        let outcome = run("山田さんが来た", 64, Some(&structurer(script))).unwrap();
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.model, 0);
+        assert_eq!(stats.missed_by_model, 1);
+        assert!(!outcome.refused());
     }
 }
