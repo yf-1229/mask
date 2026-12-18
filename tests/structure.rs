@@ -43,20 +43,33 @@ fn the_default_build_refuses_instead_of_pretending() {
     assert!(stderr.contains("no structure mode"), "{stderr}");
 }
 
+/// A config whose dictionary carries registered terms (never the operator's).
+fn config_with(terms: &[(&str, &str)]) -> std::path::PathBuf {
+    let dictionary = common::dict_file(terms);
+    common::config_file("structure.toml", &dictionary, "")
+}
+
 #[cfg(feature = "structure")]
 mod with_the_feature {
     use super::*;
 
-    fn run(text: &str) -> (std::process::Output, String, String) {
+    fn run_with(
+        config_path: std::path::PathBuf,
+        text: &str,
+    ) -> (std::process::Output, String, String) {
         let output = binary()
             .args(["--no-color", "--config"])
-            .arg(config())
+            .arg(config_path)
             .args(["structure", text])
             .output()
             .expect("cannot run mask");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         (output, stdout, stderr)
+    }
+
+    fn run(text: &str) -> (std::process::Output, String, String) {
+        run_with(config(), text)
     }
 
     #[test]
@@ -71,6 +84,34 @@ mod with_the_feature {
         // Numbers-only report: the value appears in neither stream.
         assert!(stderr.contains("nouns          2"), "{stderr}");
         assert!(!stderr.contains("鰐淵"), "{stderr}");
+    }
+
+    #[test]
+    fn a_registered_term_is_masked_though_the_tokens_are_kept() {
+        // 退院 is a サ変接続 stem: the tokenizer keeps it as part of the
+        // predicate frame. Registered, it is masked anyway — the dictionary is
+        // an exact rule and outranks every keep decision of the mode.
+        let (output, stdout, stderr) = run_with(config_with(&[("退院", "person")]), "退院した。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("退院"), "{stdout}");
+        // Numbers-only report: the term appears in neither stream.
+        assert!(!stderr.contains("退院"), "{stderr}");
+    }
+
+    #[test]
+    fn a_registered_kana_name_is_masked_without_a_structurer() {
+        // ののかちゃん は tokenizer だけでは生き残る（このモードの既知の盲点）。
+        // 登録があれば和集合レイヤなしでも消える — 保証の順序
+        //（登録 → 検出）の実証。
+        let (output, stdout, stderr) = run_with(
+            config_with(&[("ののかちゃん", "person")]),
+            "ののかちゃんが来た",
+        );
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("ののか"), "{stdout}");
+        assert!(!stderr.contains("ののか"), "{stderr}");
     }
 
     #[test]

@@ -829,8 +829,23 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
     {
         table.merge_project(project)?;
     }
-    let outcome =
-        crate::structure::run(&text, config.session_capacity, structurer.as_ref(), table)?;
+    // Registered terms outrank every keep decision of the mode, and the
+    // registration gate re-checks the output: a term the operator listed must
+    // not survive, whatever its part of speech.
+    let dictionary = match &config.dictionary_path {
+        Some(path) => Some(
+            UserDictionary::load(path)
+                .with_context(|| format!("cannot load dictionary {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let outcome = crate::structure::run(
+        &text,
+        config.session_capacity,
+        structurer.as_ref(),
+        table,
+        dictionary.as_ref(),
+    )?;
     if !outcome.value_hits.is_empty() {
         eprintln!(
             "{}",
@@ -846,10 +861,28 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
             crate::structure::render_report(
                 &outcome.masked,
                 &outcome.noun_leaks,
+                &outcome.registered_leaks,
                 outcome.union.as_ref()
             )
         );
         eprintln!("  next            register the term or report the span; nothing was written");
+        return Ok(1);
+    }
+    if !outcome.registered_leaks.is_empty() {
+        eprintln!(
+            "{}",
+            paint("[registered gate] refusing to write", RED, colorize)
+        );
+        eprintln!(
+            "{}",
+            crate::structure::render_report(
+                &outcome.masked,
+                &[],
+                &outcome.registered_leaks,
+                outcome.union.as_ref()
+            )
+        );
+        eprintln!("  next            a registered term survived; nothing was written");
         return Ok(1);
     }
     print!("{}", outcome.masked.text);
@@ -860,7 +893,7 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
     );
     eprintln!(
         "{}",
-        crate::structure::render_report(&outcome.masked, &[], outcome.union.as_ref())
+        crate::structure::render_report(&outcome.masked, &[], &[], outcome.union.as_ref())
     );
     eprintln!(
         "  one-way: this table lives in this process only — the masked text cannot be restored."

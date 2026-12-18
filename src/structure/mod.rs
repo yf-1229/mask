@@ -48,6 +48,20 @@
 //! disappears is the one failure this mode will not have. With no structurer
 //! configured, the tokenizer is the whole answer — a supported way to run.
 //!
+//! ## Registered terms (`dictionary.tsv`)
+//!
+//! A term the operator registered is masked **whatever its part of speech**:
+//! the dictionary is an exact rule, so it outranks every keep decision this
+//! module makes. `退院` registered as a person is masked inside `退院した`,
+//! where the tokenizer keeps it as a predicate stem.
+//!
+//! The registration gate closes the loop: after masking, no registered term
+//! may survive in the output — exact or NFKC-normalized, line by line — or
+//! the run refuses (exit 1, nothing written). That is the one guarantee in
+//! this mode that does not rest on detection recall: it is closed by
+//! construction for the terms the operator listed. Detection stays the net
+//! for names nobody registered yet (a first contact).
+//!
 //! The table is process-local and one-way: like a quick mask, nothing can
 //! restore this output, because the mapping is not written down anywhere.
 
@@ -66,8 +80,10 @@ mod table;
 
 pub use table::{ProjectTypes, TypeTable, BUILT_IN, FALLBACK};
 
+use crate::detect::dictionary::UserDictionary;
 use crate::gate;
 use crate::normalize::normalize_key;
+use crate::types::EntityType;
 
 const TOKEN_OPEN: char = '⟦';
 const TOKEN_CLOSE: char = '⟧';
@@ -153,6 +169,8 @@ pub struct Outcome {
     pub value_hits: Vec<gate::GateHit>,
     /// Maskable nouns found outside a token on re-parse.
     pub noun_leaks: Vec<NounLeak>,
+    /// Registered terms that survived masking, located by line.
+    pub registered_leaks: Vec<NounLeak>,
     /// What the union layer contributed, when one was configured.
     pub union: Option<UnionStats>,
 }
@@ -173,7 +191,9 @@ pub struct UnionStats {
 impl Outcome {
     /// Nothing was written: the caller must refuse and exit 1.
     pub fn refused(&self) -> bool {
-        !self.value_hits.is_empty() || !self.noun_leaks.is_empty()
+        !self.value_hits.is_empty()
+            || !self.noun_leaks.is_empty()
+            || !self.registered_leaks.is_empty()
     }
 }
 
@@ -338,9 +358,13 @@ pub fn run(
     capacity: u32,
     structurer: Option<&Structurer>,
     table: TypeTable,
+    registered: Option<&UserDictionary>,
 ) -> Result<Outcome> {
     let masker = StructureMasker::new(capacity, table)?;
     let mut spans = masker.noun_spans(text)?;
+    if let Some(dictionary) = registered {
+        spans = merge_registered(text, spans, dictionary, &masker.table);
+    }
     let mut union_stats = None;
     if let Some(structurer) = structurer {
         let proposals = structurer.propose(text, &masker.table)?;
@@ -391,6 +415,12 @@ pub fn run(
         // add noise to the report.
         Vec::new()
     };
+    let registered_leaks = match registered {
+        Some(dictionary) if value_hits.is_empty() => {
+            registered_leaks(&masked_text, dictionary, &masker.table)
+        }
+        _ => Vec::new(),
+    };
     Ok(Outcome {
         masked: MaskedText {
             text: masked_text,
@@ -399,8 +429,97 @@ pub fn run(
         },
         value_hits,
         noun_leaks,
+        registered_leaks,
         union: union_stats,
     })
+}
+
+// --- registered terms --------------------------------------------------------
+
+/// The structure label a registered term is masked as.
+///
+/// The dictionary's types are the detection types; only the three the built-in
+/// table names get their own label. Everything else (`address`, `phone`,
+/// `secret`, …) lands on the fallback label, which masks — a registered term
+/// can never be lost to a label mapping.
+fn label_for_entity(kind: EntityType) -> &'static str {
+    match kind {
+        EntityType::Person => "人名",
+        EntityType::Org => "組織",
+        EntityType::Location => "場所",
+        _ => FALLBACK,
+    }
+}
+
+/// Merge span layers into hulls. The lower layer number names a span at an
+/// equal start, so a registered term labels its own span and the tokenizer
+/// outranks the model (the deterministic pillar wins the tie).
+fn merge_spans(mut layers: Vec<(u8, NounSpan)>) -> Vec<NounSpan> {
+    layers.sort_by_key(|(layer, span)| (span.start, *layer, span.end));
+    let mut merged: Vec<NounSpan> = Vec::new();
+    for (_, span) in layers {
+        match merged.last_mut() {
+            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// Registered terms outrank every keep decision.
+///
+/// The dictionary matcher does the finding (longest term first, no overlap),
+/// and the operator's type becomes the label. A registered term is masked even
+/// where the tokenizer keeps its tokens: `退院した` with `退院` registered, or a
+/// compound of kept classes.
+fn merge_registered(
+    text: &str,
+    tokenizer: Vec<NounSpan>,
+    dictionary: &UserDictionary,
+    table: &TypeTable,
+) -> Vec<NounSpan> {
+    let mut layers: Vec<(u8, NounSpan)> = tokenizer.into_iter().map(|span| (1u8, span)).collect();
+    for entity in dictionary.scan(text) {
+        layers.push((
+            0u8,
+            NounSpan {
+                label: table.display(label_for_entity(entity.kind)).to_string(),
+                start: entity.start,
+                end: entity.end,
+            },
+        ));
+    }
+    merge_spans(layers)
+}
+
+/// Every registered term that survived the mask, located by line.
+///
+/// Matching is NFKC-normalized per line, so a term re-rendered in a different
+/// width is still the same registered string. The report carries the line and
+/// the label, never the term.
+fn registered_leaks(
+    masked_text: &str,
+    dictionary: &UserDictionary,
+    table: &TypeTable,
+) -> Vec<NounLeak> {
+    let terms: Vec<(String, EntityType)> = dictionary
+        .entries()
+        .map(|(term, kind)| (normalize_key(term), kind))
+        .collect();
+    let mut leaks: Vec<NounLeak> = Vec::new();
+    for (index, line) in masked_text.split('\n').enumerate() {
+        let folded = normalize_key(line);
+        for (term, kind) in &terms {
+            if folded.contains(term.as_str()) {
+                leaks.push(NounLeak {
+                    line: index + 1,
+                    label: table.display(label_for_entity(*kind)).to_string(),
+                });
+                break;
+            }
+        }
+    }
+    leaks
 }
 
 // --- the union layer ---------------------------------------------------------
@@ -584,20 +703,12 @@ fn union_spans(tokenizer: Vec<NounSpan>, model: Vec<NounSpan>) -> (Vec<NounSpan>
         added,
         missed_by_model,
     };
-    let mut all: Vec<(usize, u8, NounSpan)> = tokenizer
+    let all: Vec<(u8, NounSpan)> = tokenizer
         .into_iter()
-        .map(|span| (span.start, 0u8, span))
-        .chain(model.into_iter().map(|span| (span.start, 1u8, span)))
+        .map(|span| (0u8, span))
+        .chain(model.into_iter().map(|span| (1u8, span)))
         .collect();
-    all.sort_by_key(|(start, layer, span)| (*start, *layer, span.end));
-    let mut merged: Vec<NounSpan> = Vec::new();
-    for (_, _, span) in all {
-        match merged.last_mut() {
-            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
-            _ => merged.push(span),
-        }
-    }
-    (merged, stats)
+    (merge_spans(all), stats)
 }
 
 // --- pseudonyms --------------------------------------------------------------
@@ -713,6 +824,7 @@ fn line_of(text: &str, index: usize) -> usize {
 pub fn render_report(
     masked: &MaskedText,
     leaks: &[NounLeak],
+    registered: &[NounLeak],
     union: Option<&UnionStats>,
 ) -> String {
     let mut lines = Vec::new();
@@ -732,6 +844,12 @@ pub fn render_report(
     for leak in leaks {
         lines.push(format!(
             "  noun survived  line {}  ({})",
+            leak.line, leak.label
+        ));
+    }
+    for leak in registered {
+        lines.push(format!(
+            "  registered     line {}  ({})",
             leak.line, leak.label
         ));
     }
@@ -862,7 +980,7 @@ mod tests {
         // The gate masks the neighbour too instead of refusing the run, and the
         // coarsened 数 label is what the token shows.
         let table = TypeTable::from_config(&[], &["数".to_string()]).unwrap();
-        let outcome = run("3件の注文", 64, None, table).unwrap();
+        let outcome = run("3件の注文", 64, None, table, None).unwrap();
         assert!(!outcome.refused(), "{:?}", outcome.noun_leaks);
         assert!(
             !outcome.masked.text.contains("3件"),
@@ -881,7 +999,7 @@ mod tests {
     fn the_report_carries_no_values() {
         let masker = masker();
         let masked = masker.mask("山田太郎さん").unwrap();
-        let report = render_report(&masked, &[], None);
+        let report = render_report(&masked, &[], &[], None);
         assert!(!report.contains("山田"));
         assert!(report.contains("人名 1"));
     }
@@ -908,6 +1026,83 @@ mod tests {
         let again = masker.mask("山田太郎と鈴木一郎。").unwrap();
         assert_ne!(masked.text, again.text);
     }
+
+    #[test]
+    fn a_registered_term_is_masked_though_its_tokens_are_kept() {
+        // 退院 is 名詞,サ変接続: the tokenizer keeps it as part of the
+        // predicate frame. A registered term is an exact rule, so it outranks
+        // that decision.
+        let dictionary = UserDictionary::from_terms(vec![("退院".to_string(), EntityType::Person)]);
+        let outcome = run(
+            "退院した。",
+            64,
+            None,
+            TypeTable::built_in(),
+            Some(&dictionary),
+        )
+        .unwrap();
+        assert!(
+            outcome.masked.text.contains("⟦人名"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(
+            !outcome.masked.text.contains("退院"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(!outcome.refused());
+        assert!(outcome.registered_leaks.is_empty());
+    }
+
+    #[test]
+    fn a_registered_term_outranks_a_compound_of_kept_classes() {
+        // 契約書 = サ変接続 + 接尾: invisible to the tokenizer, and the union
+        // layer may not even be configured. Registration must not need it.
+        let dictionary = UserDictionary::from_terms(vec![("契約書".to_string(), EntityType::Org)]);
+        let outcome = run(
+            "契約書を送る",
+            64,
+            None,
+            TypeTable::built_in(),
+            Some(&dictionary),
+        )
+        .unwrap();
+        assert!(
+            outcome.masked.text.contains("⟦組織"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(
+            !outcome.masked.text.contains("契約書"),
+            "{}",
+            outcome.masked.text
+        );
+    }
+
+    #[test]
+    fn the_registered_gate_finds_a_survivor_by_line() {
+        let table = TypeTable::built_in();
+        let dictionary =
+            UserDictionary::from_terms(vec![("山田太郎".to_string(), EntityType::Person)]);
+        assert!(registered_leaks("⟦人名x⟧さんが来た", &dictionary, &table).is_empty());
+        let leaks = registered_leaks("一行目は大丈夫\n⟦人名x⟧と山田太郎", &dictionary, &table);
+        assert_eq!(leaks.len(), 1, "{leaks:?}");
+        assert_eq!(leaks[0].line, 2);
+        assert_eq!(leaks[0].label, "人名");
+    }
+
+    #[test]
+    fn the_registered_gate_sees_a_width_variant() {
+        // NFKC: a full-width rendering is the same registered string. A type
+        // with no structure label lands on the fallback label, which masks.
+        let table = TypeTable::built_in();
+        let dictionary =
+            UserDictionary::from_terms(vec![("ＡＢＣ".to_string(), EntityType::Secret)]);
+        let leaks = registered_leaks("note ABC", &dictionary, &table);
+        assert_eq!(leaks.len(), 1, "{leaks:?}");
+        assert_eq!(leaks[0].label, "その他名詞");
+    }
 }
 
 /// Union-layer cases drive the structurer through `sh`, so they only have a
@@ -929,7 +1124,14 @@ mod union_tests {
         // the blind spot the union layer exists for.
         let script = r#"printf '%s' '{"nouns":["契約書"]}'"#;
         let text = "山田太郎様の契約書を確認する";
-        let outcome = run(text, 64, Some(&structurer(script)), TypeTable::built_in()).unwrap();
+        let outcome = run(
+            text,
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
         assert!(
             outcome.masked.text.contains("⟦その他名詞"),
             "{}",
@@ -950,6 +1152,7 @@ mod union_tests {
             64,
             Some(&structurer(script)),
             TypeTable::built_in(),
+            None,
         )
         .unwrap();
         assert!(outcome.masked.text.contains("⟦その他名詞"));
@@ -963,6 +1166,7 @@ mod union_tests {
             64,
             Some(&structurer("exit 1")),
             TypeTable::built_in(),
+            None,
         ) {
             Ok(_) => panic!("a failing structurer must refuse the run"),
             Err(error) => error,
@@ -977,6 +1181,7 @@ mod union_tests {
             64,
             Some(&structurer("echo not-json")),
             TypeTable::built_in(),
+            None,
         ) {
             Ok(_) => panic!("a garbage answer must refuse the run"),
             Err(error) => error,
@@ -993,6 +1198,7 @@ mod union_tests {
             64,
             Some(&structurer(script)),
             TypeTable::built_in(),
+            None,
         )
         .unwrap();
         let stats = outcome.union.expect("union ran");
@@ -1010,6 +1216,7 @@ mod union_tests {
             64,
             Some(&structurer(script)),
             TypeTable::built_in(),
+            None,
         )
         .unwrap();
         let stats = outcome.union.expect("union ran");
@@ -1025,6 +1232,7 @@ mod union_tests {
             64,
             Some(&structurer(script)),
             TypeTable::built_in(),
+            None,
         )
         .unwrap();
         let stats = outcome.union.expect("union ran");
