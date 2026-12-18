@@ -114,14 +114,34 @@ mod with_the_feature {
         ("3件の注文。", &["3"], &["の"]),
     ];
 
+    /// The output with every `⟦…⟧` token removed.
+    ///
+    /// A one-character canary value (`3`) otherwise "survives" as a digit in a
+    /// pseudonym's random id (`⟦その他名詞nwdmmhy3⟧`), which is not the value
+    /// leaking: the claim is about the text *outside* the tokens.
+    fn without_tokens(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut depth = 0usize;
+        for ch in text.chars() {
+            match ch {
+                '⟦' => depth += 1,
+                '⟧' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
     #[test]
     fn the_rule_families_hold() {
         for (text, must_mask, must_keep) in CANARY {
             let (output, stdout, stderr) = run(text);
             assert_eq!(output.status.code(), Some(0), "{text}: {stderr}");
+            let outside = without_tokens(&stdout);
             for value in *must_mask {
                 assert!(
-                    !stdout.contains(value),
+                    !outside.contains(value),
                     "{text}: {value} survived: {stdout}"
                 );
                 assert!(!stderr.contains(value), "{text}: {value} in the report");
