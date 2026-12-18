@@ -15,7 +15,9 @@ use std::process::Command;
 
 use common::{dict_file, temp_file};
 use mask::cli::render_dict_check;
-use mask::detect::dictionary::{append_or_update, AddOutcome, ParseReport, UserDictionary};
+use mask::detect::dictionary::{
+    append_or_update, contained_in, AddOutcome, ParseReport, TermKind, UserDictionary,
+};
 use mask::session::Session;
 use mask::types::EntityType;
 
@@ -43,7 +45,10 @@ fn parse_report_names_skipped_lines_without_values() {
 fn parse_accepts_crlf_and_ignores_comments() {
     let dictionary = UserDictionary::parse("# team\r\n山田太郎\tperson\r\n");
     assert_eq!(dictionary.size(), 1);
-    assert_eq!(dictionary.get("山田太郎"), Some(EntityType::Person));
+    assert_eq!(
+        dictionary.get("山田太郎"),
+        Some(TermKind::Entity(EntityType::Person))
+    );
 }
 
 // --- additive merge ----------------------------------------------------------
@@ -64,7 +69,10 @@ fn merge_adds_and_retypes_but_never_removes() {
     assert_eq!(report.updated, 1);
     assert_eq!(report.kept, 0);
     assert_eq!(report.terms, 3);
-    assert_eq!(live.get("ACME"), Some(EntityType::Location));
+    assert_eq!(
+        live.get("ACME"),
+        Some(TermKind::Entity(EntityType::Location))
+    );
     assert!(report.changed());
 
     // A later file that dropped every term removes nothing.
@@ -72,7 +80,10 @@ fn merge_adds_and_retypes_but_never_removes() {
     assert!(!report.changed());
     assert_eq!(report.kept, 3);
     assert_eq!(report.terms, 3);
-    assert_eq!(live.get("山田太郎"), Some(EntityType::Person));
+    assert_eq!(
+        live.get("山田太郎"),
+        Some(TermKind::Entity(EntityType::Person))
+    );
 }
 
 #[test]
@@ -150,7 +161,7 @@ fn append_or_update_preserves_layout_and_line_endings() {
     assert_eq!(
         append_or_update(&path, "山田太郎", EntityType::Org).unwrap(),
         AddOutcome::Updated {
-            from: Some(EntityType::Person)
+            from: Some(TermKind::Entity(EntityType::Person))
         }
     );
     let text = fs::read_to_string(&path).unwrap();
@@ -164,7 +175,7 @@ fn append_or_update_preserves_layout_and_line_endings() {
     // parsing the rewritten file agrees with what was written
     assert_eq!(
         UserDictionary::load(&path).unwrap().get("山田太郎"),
-        Some(EntityType::Org)
+        Some(TermKind::Entity(EntityType::Org))
     );
 }
 
@@ -172,7 +183,10 @@ fn append_or_update_preserves_layout_and_line_endings() {
 fn a_spreadsheet_byte_order_mark_is_not_part_of_the_term() {
     let path = temp_file("dict-bom.tsv", "\u{feff}山田太郎\tperson\n");
     let dictionary = UserDictionary::load(&path).unwrap();
-    assert_eq!(dictionary.get("山田太郎"), Some(EntityType::Person));
+    assert_eq!(
+        dictionary.get("山田太郎"),
+        Some(TermKind::Entity(EntityType::Person))
+    );
     assert_eq!(
         append_or_update(&path, "山田太郎", EntityType::Person).unwrap(),
         AddOutcome::Unchanged
@@ -407,4 +421,207 @@ fn render_dict_check_keeps_values_out() {
     assert!(text.contains("skipped lines   1"), "{text}");
     assert!(text.contains("line 7"), "{text}");
     assert!(!text.contains('\u{1b}'), "{text}");
+}
+
+// --- the keep half -----------------------------------------------------------
+//
+// The dictionary has two directions. `person` says *mask it*; `keep` says
+// *leave it visible*, a claim only a human writes. The tests below pin both the
+// claim and its limit: a keep subtracts only what it fully covers.
+
+#[test]
+fn parse_reads_keep_as_a_kind_of_its_own() {
+    let (dictionary, report) = UserDictionary::parse_report("ののか\tkeep\n山田太郎\tperson\n");
+    assert_eq!(report.skipped, 0, "{report:?}");
+    assert_eq!(report.terms, 2);
+    assert_eq!(dictionary.get("ののか"), Some(TermKind::Keep));
+    assert_eq!(
+        dictionary.get("山田太郎"),
+        Some(TermKind::Entity(EntityType::Person))
+    );
+    // A reserved word, so no entity type can shadow it and no keep can read as
+    // one; a near-miss is a skipped line, not a silent mask.
+    assert_eq!(TermKind::from_name("Keep"), None);
+    assert_eq!(
+        TermKind::from_name("keep").map(|k| k.to_string()),
+        Some("keep".into())
+    );
+}
+
+#[test]
+fn scan_returns_only_the_masking_direction() {
+    let dictionary = UserDictionary::parse("ののか\tkeep\n山田太郎\tperson\n");
+    let found = dictionary.scan("山田太郎とののか");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].text, "山田太郎");
+    assert!(dictionary.keep_spans("山田太郎とののか").len() == 1);
+}
+
+#[test]
+fn keep_spans_are_longest_first_and_never_overlap() {
+    let dictionary = UserDictionary::from_terms([
+        ("山田".to_string(), TermKind::Keep),
+        ("山田太郎".to_string(), TermKind::Keep),
+    ]);
+    let text = "山田太郎と山田";
+    // The longer term takes its window whole; the shorter one still protects the
+    // standalone occurrence further along the line.
+    assert_eq!(dictionary.keep_spans(text), vec![(0, 12), (15, 21)]);
+}
+
+#[test]
+fn a_keep_subtracts_only_what_it_fully_covers() {
+    let keeps = vec![(0, 6)];
+    assert!(contained_in(&keeps, (0, 6)), "the kept span itself");
+    assert!(contained_in(&keeps, (3, 6)), "a piece of it");
+    assert!(
+        !contained_in(&keeps, (0, 12)),
+        "a longer span is not covered"
+    );
+    assert!(
+        !contained_in(&keeps, (6, 12)),
+        "a span after it is not covered"
+    );
+
+    // Fail-closed through detection: keeping a prefix of a rule's span must not
+    // unmask the rule's own match.
+    let dictionary = UserDictionary::from_terms([("090-1234".to_string(), TermKind::Keep)]);
+    let mut session = Session::new(dictionary, false);
+    let (masked, _) = session.masked("090-1234-5678にかけ直します").unwrap();
+    assert!(
+        !masked.contains("090") && !masked.contains("5678"),
+        "a partially covered phone stays masked: {masked}"
+    );
+
+    // The whole span kept is the one shape that survives.
+    let dictionary = UserDictionary::from_terms([("090-1234-5678".to_string(), TermKind::Keep)]);
+    let mut session = Session::new(dictionary, false);
+    let (masked, _) = session.masked("090-1234-5678にかけ直します").unwrap();
+    assert!(
+        masked.contains("090-1234-5678"),
+        "a fully kept span stays visible: {masked}"
+    );
+}
+
+#[test]
+fn a_kept_term_survives_the_mask() {
+    let dictionary = UserDictionary::parse("ののか\tkeep\n山田太郎\tperson\n");
+    let mut session = Session::new(dictionary, false);
+    let (masked, detected) = session.masked("山田太郎とののか").unwrap();
+    assert!(
+        detected.entities.iter().all(|e| e.text != "ののか"),
+        "a kept term is not a detection: {:?}",
+        detected.entities
+    );
+    assert!(masked.contains('⟦'), "{masked}");
+    assert!(masked.contains("ののか"), "the kept term stays: {masked}");
+    assert!(!masked.contains("山田太郎"), "{masked}");
+}
+
+#[test]
+fn merge_treats_a_type_change_into_keep_as_an_update() {
+    let mut live = UserDictionary::from_terms([("山田太郎".to_string(), EntityType::Person)]);
+    let newer = UserDictionary::parse("山田太郎\tkeep\n");
+    let report = live.merge_additive(&newer);
+    assert_eq!(report.updated, 1);
+    assert_eq!(report.added, 0);
+    assert_eq!(live.get("山田太郎"), Some(TermKind::Keep));
+    // And back again: a reload can restore the mask direction.
+    let report = live.merge_additive(&UserDictionary::parse("山田太郎\tperson\n"));
+    assert_eq!(report.updated, 1);
+    assert_eq!(
+        live.get("山田太郎"),
+        Some(TermKind::Entity(EntityType::Person))
+    );
+}
+
+#[test]
+fn append_or_update_writes_and_flips_keep() {
+    let path = temp_file("dict-keep.tsv", "山田太郎\tperson\n");
+    assert_eq!(
+        append_or_update(&path, "ののか", TermKind::Keep).unwrap(),
+        AddOutcome::Added
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("ののか\tkeep"), "{text}");
+
+    assert_eq!(
+        append_or_update(&path, "山田太郎", TermKind::Keep).unwrap(),
+        AddOutcome::Updated {
+            from: Some(TermKind::Entity(EntityType::Person))
+        }
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("山田太郎\tkeep"), "{text}");
+    assert!(!text.contains("\tperson"), "{text}");
+}
+
+#[test]
+fn cli_dict_add_accepts_keep_and_check_accepts_it_too() {
+    let path = temp_file("cli-dict-keep.tsv", "山田太郎\tperson\n");
+    let config = isolated_config();
+    let config = config.to_str().unwrap();
+
+    let output = binary()
+        .args([
+            "--no-color",
+            "--config",
+            config,
+            "dict",
+            "add",
+            "ののか",
+            "--type",
+            "keep",
+            "--file",
+        ])
+        .arg(&path)
+        .output()
+        .expect("cannot run mask");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("added keep"), "{stdout}");
+    assert!(fs::read_to_string(&path).unwrap().contains("ののか\tkeep"));
+
+    let output = binary()
+        .args(["--no-color", "--config", config, "dict", "list", "--file"])
+        .arg(&path)
+        .output()
+        .expect("cannot run mask");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("ののか\tkeep"), "{stdout}");
+
+    let output = binary()
+        .args(["--no-color", "--config", config, "dict", "check", "--file"])
+        .arg(&path)
+        .output()
+        .expect("cannot run mask");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a keep line is valid, not a skipped one: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn a_configured_keep_reaches_mask() {
+    let path = dict_file(&[("山田太郎", "person"), ("ののか", "keep")]);
+    let config = common::config_file("keep.toml", &path, "");
+    let output = binary()
+        .args(["--no-color", "--config"])
+        .arg(config)
+        .args(["check", "--explain", "山田太郎とののか"])
+        .output()
+        .expect("cannot run mask");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains('⟦'), "{stdout}");
+    assert!(
+        stdout.contains("ののか"),
+        "the kept term is left alone: {stdout}"
+    );
 }

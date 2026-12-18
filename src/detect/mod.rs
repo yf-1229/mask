@@ -1,8 +1,12 @@
 //! Merged detection pipeline: rules + user dictionary + native name detection.
 //!
 //! Merge policy (recall-first, one entity per span):
-//! 1. Longest span wins on overlap.
-//! 2. Tie on span -> source priority rule > dict > ner (exact/attested beats model).
+//! 1. A `keep` entry subtracts: an entity whose span lies **entirely** inside a
+//!    kept window is dropped, so the term the operator declared harmless stays
+//!    visible. Partial overlap keeps the entity (fail-closed): keeping `山田`
+//!    never unmasks the `太郎` in `山田太郎`.
+//! 2. Longest span wins on overlap.
+//! 3. Tie on span -> source priority rule > dict > ner (exact/attested beats model).
 
 pub mod dictionary;
 pub mod ner;
@@ -11,7 +15,7 @@ pub mod suspect;
 
 use crate::types::{DetectionResult, Entity, Source};
 
-use dictionary::UserDictionary;
+use dictionary::{contained_in, UserDictionary};
 use ner::NativeNer;
 
 pub fn detect(
@@ -26,6 +30,8 @@ pub fn detect(
     if let Some(ner) = ner {
         entities.extend(ner.scan(text));
     }
+    let keeps = keep_spans(text, dictionary);
+    entities.retain(|entity| !contained_in(&keeps, (entity.start, entity.end)));
     DetectionResult::new(text.to_string(), merge(entities))
 }
 
@@ -62,8 +68,10 @@ pub fn explain(
     }
 
     let entities: Vec<Entity> = raw.iter().map(|(entity, _)| entity.clone()).collect();
+    let keeps = keep_spans(text, dictionary);
     merge(entities)
         .into_iter()
+        .filter(|entity| !contained_in(&keeps, (entity.start, entity.end)))
         .map(|entity| {
             let reason = raw
                 .iter()
@@ -76,6 +84,11 @@ pub fn explain(
             Explanation { entity, reason }
         })
         .collect()
+}
+
+/// The windows a `keep` entry protects in `text` (empty without a dictionary).
+fn keep_spans(text: &str, dictionary: Option<&UserDictionary>) -> Vec<(usize, usize)> {
+    dictionary.map_or_else(Vec::new, |dictionary| dictionary.keep_spans(text))
 }
 
 /// Drop overlapping entities, preferring longer spans then source priority.

@@ -430,3 +430,78 @@ esac
         );
     }
 }
+
+/// The dictionary's keep direction, through the binary: an operator's `keep`
+/// is subtracted from every layer, and the gates stop refusing it.
+#[cfg(feature = "structure")]
+mod keep_layer {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn run_config(config: PathBuf, text: &str) -> (std::process::Output, String, String) {
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(config)
+            .args(["structure", text])
+            .output()
+            .expect("cannot run mask");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        (output, stdout, stderr)
+    }
+
+    #[test]
+    fn a_kept_noun_survives_the_all_noun_mode() {
+        // The mode masks *every* noun, which is why it needs an exit: a term the
+        // operator registered as harmless must not be refused either — the gate
+        // re-reads its own output and would otherwise mask the keep away, or
+        // refuse a text the operator made quieter on purpose.
+        let (output, stdout, stderr) = run_config(
+            config_with(&[("社員", "keep")]),
+            "山田太郎さんと社員の確認。",
+        );
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("山田"), "{stdout}");
+        assert!(stdout.contains("社員"), "the kept noun stays: {stdout}");
+        assert!(!stderr.contains("[noun gate]"), "{stderr}");
+        assert!(!stderr.contains("[kana gate]"), "{stderr}");
+    }
+
+    #[test]
+    fn the_union_layer_cannot_unmask_what_the_operator_kept() {
+        // A model that proposes the kept term as a noun adds nothing: the keep
+        // is subtracted after the union, so both layers obey one decision.
+        let script = common::temp_dir("structure-keep").join("proposes-kept-noun.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"nouns\":[{\"surface\":\"社員\",\"label\":\"人名\"}]}\\n'\n",
+        )
+        .expect("cannot write the structurer");
+        let dictionary = common::dict_file(&[("社員", "keep")]);
+        let config = common::config_file(
+            "structure-keep.toml",
+            &dictionary,
+            &format!(
+                "\n[structure]\ncommand = [\"sh\", {:?}]\n",
+                script.display().to_string()
+            ),
+        );
+        let (output, stdout, stderr) = run_config(config, "社員の確認。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("社員"), "{stdout}");
+        assert!(!stdout.contains('⟦'), "{stdout}");
+    }
+
+    #[test]
+    fn a_partially_kept_name_is_still_masked() {
+        // Fail-closed: the keep covers 山田, the tokenizer settled 山田太郎.
+        let (output, stdout, stderr) = run_config(
+            config_with(&[("山田", "keep")]),
+            "山田太郎さんに確認します。",
+        );
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("山田"), "{stdout}");
+    }
+}

@@ -107,7 +107,7 @@ mod table;
 
 pub use table::{ProjectTypes, TypeTable, BUILT_IN, FALLBACK};
 
-use crate::detect::dictionary::UserDictionary;
+use crate::detect::dictionary::{contained_in, UserDictionary};
 use crate::gate;
 use crate::normalize::normalize_key;
 use crate::types::EntityType;
@@ -527,6 +527,15 @@ pub fn run(
             ..stats
         });
     }
+    // The keep direction of the dictionary: a term the operator registered as
+    // harmless is subtracted from every layer that produced it — the tokenizer,
+    // the registered terms, and the model's union additions alike. Only a fully
+    // contained span is dropped; a half-covered one stays masked.
+    let keeps = kept_windows(registered, text);
+    if !keeps.is_empty() {
+        spans.retain(|span| !contained_in(&keeps, (span.start, span.end)));
+    }
+
     let mut pseudonyms = NounPseudonyms::new(masker.capacity);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut values: Vec<String> = Vec::new();
@@ -539,8 +548,14 @@ pub fn run(
     // leave a maskable noun behind. Masking that too is the safe direction;
     // refusing would make the mode unusable on its own transformations. A
     // bounded number of passes, and a refusal when it does not settle.
-    let mut leaks = masker.maskable_outside_tokens(&masked_text)?;
-    let mut kana = kana_leaks_of(&masked_text);
+    let mut leaks = drop_kept(
+        masker.maskable_outside_tokens(&masked_text)?,
+        &kept_windows(registered, &masked_text),
+    );
+    let mut kana = drop_kept(
+        kana_leaks_of(&masked_text),
+        &kept_windows(registered, &masked_text),
+    );
     let mut kana_masked = 0usize;
     let mut passes = 0usize;
     while (!leaks.is_empty() || !kana.is_empty()) && passes < MAX_GATE_PASSES {
@@ -567,8 +582,11 @@ pub fn run(
             &mut counts,
             &mut values,
         )?;
-        leaks = masker.maskable_outside_tokens(&masked_text)?;
-        kana = kana_leaks_of(&masked_text);
+        // Located again on the current text: masking shifts offsets, and a
+        // window is only kept where the term actually survived.
+        let keeps = kept_windows(registered, &masked_text);
+        leaks = drop_kept(masker.maskable_outside_tokens(&masked_text)?, &keeps);
+        kana = drop_kept(kana_leaks_of(&masked_text), &keeps);
     }
 
     let value_hits = gate::scan("structure", &masked_text, &values);
@@ -648,6 +666,24 @@ fn label_for_entity(kind: EntityType) -> &'static str {
     }
 }
 
+/// The windows the dictionary keeps visible in `text` (empty without one).
+fn kept_windows(registered: Option<&UserDictionary>, text: &str) -> Vec<(usize, usize)> {
+    registered.map_or_else(Vec::new, |dictionary| dictionary.keep_spans(text))
+}
+
+/// Drop gate hits that sit entirely inside a kept window.
+fn drop_kept(
+    hits: Vec<(usize, usize, String)>,
+    keeps: &[(usize, usize)],
+) -> Vec<(usize, usize, String)> {
+    if keeps.is_empty() {
+        return hits;
+    }
+    hits.into_iter()
+        .filter(|(start, end, _)| !contained_in(keeps, (*start, *end)))
+        .collect()
+}
+
 /// Merge span layers into hulls. The lower layer number names a span at an
 /// equal start, so a registered term labels its own span and the tokenizer
 /// outranks the model (the deterministic pillar wins the tie).
@@ -663,7 +699,7 @@ fn merge_spans(mut layers: Vec<(u8, NounSpan)>) -> Vec<NounSpan> {
     merged
 }
 
-/// Registered terms outrank every keep decision.
+/// Registered masking terms outrank every keep decision the tokenizer makes.
 ///
 /// The dictionary matcher does the finding (longest term first, no overlap),
 /// and the operator's type becomes the label. A registered term is masked even
@@ -699,9 +735,11 @@ fn registered_leaks(
     dictionary: &UserDictionary,
     table: &TypeTable,
 ) -> Vec<NounLeak> {
+    // A keep entry is *supposed* to survive `mask`; reporting it as a leak
+    // would refuse every run the operator made quieter on purpose.
     let terms: Vec<(String, EntityType)> = dictionary
         .entries()
-        .map(|(term, kind)| (normalize_key(term), kind))
+        .filter_map(|(term, kind)| kind.entity().map(|kind| (normalize_key(term), kind)))
         .collect();
     let mut leaks: Vec<NounLeak> = Vec::new();
     for (index, line) in masked_text.split('\n').enumerate() {

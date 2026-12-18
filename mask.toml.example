@@ -24,7 +24,10 @@
 [mask]
 use_ner = true                   # built-in name detection (lexicon, no model download)
 # dictionary = "dictionary.tsv"   # TSV: <term>\t<type>. `mask dict add` writes it;
-                                  # every command reads it once, when it starts
+                                  # every command reads it once, when it starts.
+                                  # Type `keep` is the other direction: that term
+                                  # stays visible (a product name, a role title,
+                                  # a word the detector misreads as a person)
 # ocr_models = "/path/to/ocr-models"   # only for builds with --features ocr. When
                                        # absent, image files are excluded from an
                                        # export and their pixels are never copied

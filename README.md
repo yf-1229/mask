@@ -295,6 +295,11 @@ mask structure < notes.md                      # …or on stdin
   `退院した` — and a **registration gate** refuses the output (line and label,
   exit 1) when a registered term survives, exact or NFKC-normalised. Detection is
   the net for names nobody registered yet; registration is the guarantee
+- **`keep` is the same claim pointing the other way.** A term registered as
+  `keep` is subtracted from every layer of this mode — the tokenizer, the
+  registered terms and the model's union alike — so a noun you declared harmless
+  survives the all-noun mask and the gates stop refusing it. Only a fully
+  covered span is kept: masking stays the failure direction
 - **Three rules against the tagger's blind spot.** An *honourific anchor* folds a
   kana name the tagger split into kept classes (`の`+`の`+`か`+`ちゃん`) into one
   span, so `ののかちゃん` is masked without any model. A *kana gate* keeps a
@@ -378,7 +383,13 @@ suspect. Everything ships inside the binary.
    boundary guards so a date (`2019-04-01`) never registers as a phone number.
 2. **User dictionary** — `dictionary.tsv` (`term<TAB>type`), longest match first
    and highest trust on span ties, for the names that matter in your operation.
-   `mask dict add` writes it atomically, keeping comments and line endings. A
+   `mask dict add` writes it atomically, keeping comments and line endings. The
+   same file carries the other direction: a term typed `keep` is one you assert
+   is *not* sensitive (a product name, a role title, a word the built-in
+   detector keeps reading as a person), and it is left visible. A keep
+   subtracts only what it fully covers — keeping `山田` still masks `太郎` in
+   `山田太郎`, and the term itself is subtracted after every layer, including
+   `mask structure`'s union, so one decision governs them all. A
    **configured dictionary that cannot be read is an error**, not an empty
    dictionary: running without your terms would silently mask less than you set
    up, which is the failure this project refuses to make silent. Every command

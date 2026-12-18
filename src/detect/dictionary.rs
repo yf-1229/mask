@@ -4,6 +4,11 @@
 //! operation (detection misses registered by the operator). Entries are exact
 //! matches, highest trust after rules.
 //!
+//! A term carries a [`TermKind`]: `person` (mask it) or `keep` (this string is
+//! *not* sensitive — leave it visible). The keep direction is a claim the
+//! operator writes, never something detection can promote itself, and it
+//! subtracts only the spans it fully covers ([`contained_in`]).
+//!
 //! Three properties keep the file trustworthy, not just the match:
 //!
 //! - [`UserDictionary::parse_report`] reports what could not be used as counts
@@ -18,17 +23,79 @@
 //!   never sees half a line.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::normalize::next_boundary;
 use crate::types::{Entity, EntityType, Source, BAND_EXACT};
 
+/// What a registered term asks for when it matches.
+///
+/// The dictionary has two directions, and they are the same edit away from each
+/// other: `person` says *mask this*, `keep` says *leave this visible* (the
+/// operator asserts the string is not sensitive — a product name, a public role
+/// title, a word their name detector keeps mistaking for a person). Keeping one
+/// is therefore a claim written by a human and read by the masker, never
+/// something the detector can promote itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TermKind {
+    /// Mask the term as this entity type.
+    Entity(EntityType),
+    /// Leave the term visible.
+    Keep,
+}
+
+impl TermKind {
+    /// The literal `keep` in the TSV's second column.
+    pub const KEEP: &'static str = "keep";
+
+    /// Parse the second TSV column. `keep` is a reserved word, so no entity
+    /// type can shadow it and no keep can be read as an entity.
+    pub fn from_name(value: &str) -> Option<TermKind> {
+        if value == Self::KEEP {
+            return Some(TermKind::Keep);
+        }
+        EntityType::from_name(value).map(TermKind::Entity)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TermKind::Entity(kind) => kind.as_str(),
+            TermKind::Keep => Self::KEEP,
+        }
+    }
+
+    pub fn is_keep(&self) -> bool {
+        matches!(self, TermKind::Keep)
+    }
+
+    /// The entity type this term is masked as; `None` for a keep.
+    pub fn entity(&self) -> Option<EntityType> {
+        match self {
+            TermKind::Entity(kind) => Some(*kind),
+            TermKind::Keep => None,
+        }
+    }
+}
+
+impl From<EntityType> for TermKind {
+    fn from(kind: EntityType) -> Self {
+        TermKind::Entity(kind)
+    }
+}
+
+impl fmt::Display for TermKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Longest-match dictionary of known sensitive terms.
 #[derive(Clone, Debug, Default)]
 pub struct UserDictionary {
     /// Sorted longest-first so "山田太郎" wins over "山田".
-    terms: Vec<(String, EntityType)>,
+    terms: Vec<(String, TermKind)>,
 }
 
 /// What one parse of a TSV document could not use. Values never appear here:
@@ -60,7 +127,7 @@ impl MergeReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddOutcome {
     Added,
-    Updated { from: Option<EntityType> },
+    Updated { from: Option<TermKind> },
     Unchanged,
 }
 
@@ -91,13 +158,14 @@ impl UserDictionary {
         Self::default()
     }
 
-    pub fn from_terms<I>(terms: I) -> Self
+    pub fn from_terms<I, K>(terms: I) -> Self
     where
-        I: IntoIterator<Item = (String, EntityType)>,
+        I: IntoIterator<Item = (String, K)>,
+        K: Into<TermKind>,
     {
         let mut dict = UserDictionary { terms: Vec::new() };
         for (term, kind) in terms {
-            dict.insert(term, kind);
+            dict.insert(term, kind.into());
         }
         dict
     }
@@ -108,7 +176,7 @@ impl UserDictionary {
             .sort_by_key(|(term, _)| std::cmp::Reverse(term.chars().count()));
     }
 
-    fn insert(&mut self, term: String, kind: EntityType) {
+    fn insert(&mut self, term: String, kind: TermKind) {
         if term.is_empty() {
             return;
         }
@@ -120,8 +188,13 @@ impl UserDictionary {
         self.sort();
     }
 
-    pub fn add(&mut self, term: &str, kind: EntityType) {
-        self.insert(term.to_string(), kind);
+    pub fn add(&mut self, term: &str, kind: impl Into<TermKind>) {
+        self.insert(term.to_string(), kind.into());
+    }
+
+    /// Register a term the operator says is *not* sensitive.
+    pub fn add_keep(&mut self, term: &str) {
+        self.insert(term.to_string(), TermKind::Keep);
     }
 
     /// Load TSV lines: `<term>\t<type>`. A missing file yields an empty
@@ -147,7 +220,7 @@ impl UserDictionary {
         // A byte-order mark is common when the file came from a spreadsheet;
         // it belongs to the file, not to the first term.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut merged: HashMap<String, EntityType> = HashMap::new();
+        let mut merged: HashMap<String, TermKind> = HashMap::new();
         let mut report = ParseReport::default();
         for (index, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -156,7 +229,7 @@ impl UserDictionary {
             }
             let mut parts = line.split('\t');
             let term = parts.next().unwrap_or("").trim();
-            let kind = parts.next().and_then(EntityType::from_name);
+            let kind = parts.next().and_then(TermKind::from_name);
             match kind {
                 Some(kind) if !term.is_empty() => {
                     merged.insert(term.to_string(), kind);
@@ -167,7 +240,7 @@ impl UserDictionary {
                 }
             }
         }
-        let terms: Vec<(String, EntityType)> = merged.into_iter().collect();
+        let terms: Vec<(String, TermKind)> = merged.into_iter().collect();
         let mut dict = UserDictionary { terms };
         dict.sort();
         report.terms = dict.terms.len();
@@ -182,15 +255,15 @@ impl UserDictionary {
     /// cleared too.
     pub fn merge_additive(&mut self, newer: &UserDictionary) -> MergeReport {
         let mut report = MergeReport::default();
-        let current: HashMap<&str, EntityType> = self
+        let current: HashMap<&str, TermKind> = self
             .terms
             .iter()
             .map(|(term, kind)| (term.as_str(), *kind))
             .collect();
         let incoming: HashSet<&str> = newer.terms.iter().map(|(term, _)| term.as_str()).collect();
 
-        let mut additions: Vec<(String, EntityType)> = Vec::new();
-        let mut updates: Vec<(String, EntityType)> = Vec::new();
+        let mut additions: Vec<(String, TermKind)> = Vec::new();
+        let mut updates: Vec<(String, TermKind)> = Vec::new();
         for (term, kind) in &newer.terms {
             match current.get(term.as_str()) {
                 None => additions.push((term.clone(), *kind)),
@@ -223,16 +296,16 @@ impl UserDictionary {
         report
     }
 
-    /// Registered type for an exact term, if any.
-    pub fn get(&self, term: &str) -> Option<EntityType> {
+    /// Registered kind for an exact term, if any.
+    pub fn get(&self, term: &str) -> Option<TermKind> {
         self.terms
             .iter()
             .find(|(t, _)| t == term)
             .map(|(_, kind)| *kind)
     }
 
-    /// Every term and its type (length-ordered; sort for display if needed).
-    pub fn entries(&self) -> impl Iterator<Item = (&str, EntityType)> {
+    /// Every term and its kind (length-ordered; sort for display if needed).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, TermKind)> {
         self.terms.iter().map(|(term, kind)| (term.as_str(), *kind))
     }
 
@@ -245,8 +318,46 @@ impl UserDictionary {
         self.terms.is_empty()
     }
 
+    /// Every occurrence of a registered *masking* term in `text`.
+    ///
+    /// Keeps produce nothing here: a keep is not a detection, it is permission
+    /// to stay visible, and it is applied afterwards by [`UserDictionary::keep_spans`].
     pub fn scan(&self, text: &str) -> Vec<Entity> {
         let mut found: Vec<Entity> = Vec::new();
+        for (start, end, kind) in self.find_spans(text) {
+            let Some(kind) = kind.entity() else {
+                continue;
+            };
+            found.push(Entity::new(
+                kind,
+                start,
+                end,
+                text[start..end].to_string(),
+                BAND_EXACT,
+                Source::Dict,
+            ));
+        }
+        found
+    }
+
+    /// The spans a `keep` entry protects, longest term first, non-overlapping.
+    ///
+    /// A keep span is a *window*, not a mask: the bytes stay in the output. It
+    /// is what the masker subtracts from its own decisions, so it must be as
+    /// narrow as the operator wrote it. Two keeps that overlap resolve the same
+    /// way the mask direction does — the longer term wins — so a keep of
+    /// `山田` inside a keep of `山田太郎` never splits the longer window.
+    pub fn keep_spans(&self, text: &str) -> Vec<(usize, usize)> {
+        self.find_spans(text)
+            .into_iter()
+            .filter(|(_, _, kind)| kind.is_keep())
+            .map(|(start, end, _)| (start, end))
+            .collect()
+    }
+
+    /// Occurrences of every term in `text`, longest term first, no overlap.
+    fn find_spans(&self, text: &str) -> Vec<(usize, usize, TermKind)> {
+        let mut found: Vec<(usize, usize, TermKind)> = Vec::new();
         let mut taken: Vec<(usize, usize)> = Vec::new();
         for (term, kind) in &self.terms {
             let mut start = 0usize;
@@ -258,21 +369,26 @@ impl UserDictionary {
                 let span = (idx, idx + term.len());
                 if !taken.iter().any(|&(s, e)| s < span.1 && span.0 < e) {
                     taken.push(span);
-                    found.push(Entity::new(
-                        *kind,
-                        span.0,
-                        span.1,
-                        term.clone(),
-                        BAND_EXACT,
-                        Source::Dict,
-                    ));
+                    found.push((span.0, span.1, *kind));
                 }
                 start = next_boundary(text, idx);
             }
         }
-        found.sort_by_key(|e| e.start);
+        found.sort_by_key(|(start, _, _)| *start);
         found
     }
+}
+
+/// True when `span` lies entirely inside one of `regions`.
+///
+/// Containment, not overlap, is the precedence rule: a keep may only suppress a
+/// decision it fully covers. Half-overlapping decisions stay decisions, which is
+/// the fail-closed direction — `山田` kept never unmasks the `太郎` inside
+/// `山田太郎`.
+pub fn contained_in(regions: &[(usize, usize)], span: (usize, usize)) -> bool {
+    regions
+        .iter()
+        .any(|&(start, end)| start <= span.0 && span.1 <= end)
 }
 
 /// Add a term to `path`, or correct its type in place. Creates the file when
@@ -281,7 +397,12 @@ impl UserDictionary {
 /// The rewrite is atomic (temp file in the same directory, then rename) and
 /// keeps comments, unrelated lines and their line endings: an editing typo
 /// cannot leave a reader with a truncated dictionary.
-pub fn append_or_update(path: &Path, term: &str, kind: EntityType) -> io::Result<AddOutcome> {
+pub fn append_or_update(
+    path: &Path,
+    term: &str,
+    kind: impl Into<TermKind>,
+) -> io::Result<AddOutcome> {
+    let kind: TermKind = kind.into();
     let term = validate_term(term)
         .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
     let existing = match std::fs::read_to_string(path) {
@@ -304,7 +425,7 @@ pub fn append_or_update(path: &Path, term: &str, kind: EntityType) -> io::Result
 
     let mut matched = false;
     let mut changed = false;
-    let mut first_from: Option<EntityType> = None;
+    let mut first_from: Option<TermKind> = None;
     let mut out = String::with_capacity(bom.len() + existing.len() + canonical.len() + 2);
     out.push_str(bom);
     for line in existing.split_inclusive('\n') {
@@ -314,7 +435,7 @@ pub fn append_or_update(path: &Path, term: &str, kind: EntityType) -> io::Result
         let is_entry = !trimmed.is_empty() && !trimmed.starts_with('#');
         let first = body.split('\t').next().unwrap_or("").trim();
         if is_entry && first == term {
-            let from = body.split('\t').nth(1).and_then(EntityType::from_name);
+            let from = body.split('\t').nth(1).and_then(TermKind::from_name);
             if !matched {
                 matched = true;
                 first_from = from;
@@ -437,16 +558,17 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Convenience: build a dictionary from an iterator of `(term, type name)`.
+/// Convenience: build a dictionary from an iterator of `(term, type name)`,
+/// where the type name may also be `keep`.
 pub fn from_named_terms<I, S>(terms: I) -> UserDictionary
 where
     I: IntoIterator<Item = (S, S)>,
     S: AsRef<str>,
 {
-    let map: HashMap<String, EntityType> = terms
+    let map: HashMap<String, TermKind> = terms
         .into_iter()
         .filter_map(|(term, kind)| {
-            EntityType::from_name(kind.as_ref()).map(|k| (term.as_ref().to_string(), k))
+            TermKind::from_name(kind.as_ref()).map(|k| (term.as_ref().to_string(), k))
         })
         .collect();
     UserDictionary::from_terms(map)

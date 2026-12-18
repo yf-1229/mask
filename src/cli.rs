@@ -38,7 +38,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::detect::dictionary::{append_or_update, AddOutcome, ParseReport, UserDictionary};
+use crate::detect::dictionary::{
+    append_or_update, AddOutcome, ParseReport, TermKind, UserDictionary,
+};
 use crate::detect::suspect::{scan as scan_suspicions, Suspicion};
 use crate::detect::Explanation;
 use crate::judge::confirm::{Confirmer, NonInteractive, TerminalConfirmer};
@@ -1092,8 +1094,9 @@ fn cmd_dict_add(
     config: &Config,
     colorize: bool,
 ) -> Result<i32> {
-    let Some(kind) = EntityType::from_name(kind) else {
-        let names: Vec<&str> = EntityType::ALL.iter().map(|kind| kind.as_str()).collect();
+    let Some(kind) = TermKind::from_name(kind) else {
+        let mut names: Vec<&str> = EntityType::ALL.iter().map(|kind| kind.as_str()).collect();
+        names.push(TermKind::KEEP);
         eprintln!(
             "error: unknown type {kind:?}; expected one of {}",
             names.join(", ")
@@ -1166,7 +1169,7 @@ fn cmd_dict_list(file: Option<&Path>, config: &Config, colorize: bool) -> Result
         eprintln!("(no terms in {})", path.display());
         return Ok(0);
     }
-    let mut entries: Vec<(&str, EntityType)> = dictionary.entries().collect();
+    let mut entries: Vec<(&str, TermKind)> = dictionary.entries().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (term, kind) in entries {
         println!("{term}\t{kind}");
@@ -1795,6 +1798,9 @@ const SETUP_DICTIONARY_STUB: &str = "\
 #
 # `mask dict add <term> --type person` appends here. Anything the detector
 # misses (`mask audit` points at the likely ones) belongs here.
+#
+# `--type keep` is the other direction: that term is *not* sensitive and stays
+# visible (a product name, a role title, a word the detector misreads as a name).
 ";
 
 /// Where `mask setup` writes: the config already in use, else the operator's

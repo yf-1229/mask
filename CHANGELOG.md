@@ -4,6 +4,30 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
+### New — the dictionary's other direction: `keep`
+
+`dictionary.tsv` used to answer one question: mask this. A term typed `keep`
+answers the other: this one is **not** sensitive — a product name, a public role
+title, a word the built-in detector keeps reading as a person. The operator
+writes it, the masker obeys it.
+
+- **One file, two directions.** `<term>\tkeep` is the second column's reserved
+  word; no entity type can shadow it, and an entity type is still parsed exactly
+  as before. `mask dict add <term> --type keep` writes it, `mask dict list` shows
+  it, `mask dict check` accepts it
+- **A keep subtracts; it does not vote.** `detect`/`explain` drop an entity only
+  when its span is **entirely inside** a kept window, so keeping `山田` still
+  masks `太郎` in `山田太郎`. Partial overlap stays masked — over-masking is this
+  project's failure direction
+- **`mask structure` obeys the same decision.** A kept noun survives the
+  all-noun mask and the union layer's additions are subtracted after the union,
+  so one claim governs every layer; the noun and kana gates stop refusing a kept
+  term (their fixpoint re-locates the windows on the masked text each pass), and
+  the registration gate no longer reports a keep entry as a leaked term
+- **A reload can flip it.** Changing a line from `person` to `keep` counts as an
+  update in the additive merge, and back again likewise, so a live table cannot
+  use a keep to quietly erase coverage
+
 ### New — `mask structure`, a second question to ask
 
 The detector answers "is this PII?", an open set, so its recall can never be
