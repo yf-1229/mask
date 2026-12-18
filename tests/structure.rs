@@ -44,6 +44,7 @@ fn the_default_build_refuses_instead_of_pretending() {
 }
 
 /// A config whose dictionary carries registered terms (never the operator's).
+#[cfg(feature = "structure")]
 fn config_with(terms: &[(&str, &str)]) -> std::path::PathBuf {
     let dictionary = common::dict_file(terms);
     common::config_file("structure.toml", &dictionary, "")
@@ -84,6 +85,64 @@ mod with_the_feature {
         // Numbers-only report: the value appears in neither stream.
         assert!(stderr.contains("nouns          2"), "{stderr}");
         assert!(!stderr.contains("鰐淵"), "{stderr}");
+    }
+
+    #[test]
+    fn the_kana_gate_masks_an_interjection_shaped_name() {
+        // まあ is 感動詞, so the honourific anchor has nothing to hold onto;
+        // the character-level kana gate masks the run instead.
+        let (output, stdout, stderr) = run("まあちゃんが来た。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("まあ"), "{stdout}");
+        assert!(stderr.contains("kana           masked"), "{stderr}");
+    }
+
+    /// Rule-family canaries: `(text, must disappear, must survive)`.
+    ///
+    /// One row per family — the honourific anchor, the kana gate, its grammar
+    /// side, predicate stems, the honourific outside a masked name, the place
+    /// suffix inside one, and numbers. Data, not code: adding a case needs no
+    /// Rust.
+    const CANARY: &[(&str, &[&str], &[&str])] = &[
+        ("ののかちゃんが来た。", &["ののか"], &["が来た"]),
+        ("まあちゃんが来た。", &["まあ"], &["来た"]),
+        ("来たのか分からない。", &[], &["来たのか", "分からない"]),
+        ("退院したので確認します。", &[], &["退院", "確認", "します"]),
+        ("山田太郎さんに確認します。", &["山田太郎"], &["さん"]),
+        ("東京都港区へ行く。", &["東京都港区"], &[]),
+        ("3件の注文。", &["3"], &["の"]),
+    ];
+
+    #[test]
+    fn the_rule_families_hold() {
+        for (text, must_mask, must_keep) in CANARY {
+            let (output, stdout, stderr) = run(text);
+            assert_eq!(output.status.code(), Some(0), "{text}: {stderr}");
+            for value in *must_mask {
+                assert!(
+                    !stdout.contains(value),
+                    "{text}: {value} survived: {stdout}"
+                );
+                assert!(!stderr.contains(value), "{text}: {value} in the report");
+            }
+            for value in *must_keep {
+                assert!(
+                    stdout.contains(value),
+                    "{text}: {value} was masked: {stdout}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_kana_name_is_masked_without_a_structurer() {
+        // ののかちゃん: every token is a kept class, and the honourific anchor
+        // folds the run. No union layer, no dictionary.
+        let (output, stdout, stderr) = run("ののかちゃんが来た。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("⟦人名"), "{stdout}");
+        assert!(!stdout.contains("ののか"), "{stdout}");
     }
 
     #[test]
@@ -235,6 +294,76 @@ esac
         (output, stdout, stderr)
     }
 
+    /// A config whose `[structure]` block carries an extra key, e.g.
+    /// `verify_pass = true`.
+    fn config_with_key(script: &Path, key: &str) -> PathBuf {
+        let dictionary = common::dict_file::<&str, &str>(&[]);
+        let command = format!(
+            "\n[structure]\ncommand = [\"sh\", {:?}]\n{key}\n",
+            script.display().to_string()
+        );
+        common::config_file("structure-union-key.toml", &dictionary, &command)
+    }
+
+    #[test]
+    fn the_verification_pass_unions_what_the_first_pass_missed() {
+        // Answers only when asked to re-read ("already listed"): the first
+        // pass misses the name, the second adds it, and the union keeps both.
+        let script = structurer(
+            "verify.sh",
+            "#!/bin/sh\ntext=$(cat)\ncase \"$text\" in\n  *\"already listed\"*) printf '{\"nouns\":[{\"surface\":\"ののか\",\"label\":\"人名\"}]}\\n' ;;\n  *) printf '{\"nouns\":[]}\\n' ;;\nesac\n",
+        );
+        // Without the second pass: the name survives (の+の+か is grammar too).
+        let (output, stdout, stderr) = run_with(&script, "ののかが確認した。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("ののか"), "{stdout}");
+        // With it: the second answer is unioned in, never substituted.
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(config_with_key(&script, "verify_pass = true"))
+            .args(["structure", "ののかが確認した。"])
+            .output()
+            .expect("cannot run mask");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(!stdout.contains("ののか"), "{stdout}");
+    }
+
+    #[test]
+    fn calibrate_reports_numbers_only() {
+        let script = structurer("calibrate.sh", ANSWERS_CONTRACT);
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(config_for(&script))
+            .args(["structure", "--calibrate"])
+            .output()
+            .expect("cannot run mask");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.is_empty(), "calibration writes nothing to stdout");
+        assert!(stderr.contains("calibrate      cases 5"), "{stderr}");
+        assert!(stderr.contains("missed 5"), "{stderr}");
+        // No values, and no dictionary contents: the numbers are the report.
+        for value in ["ののか", "なのか", "ここな", "ことは", "そのか"] {
+            assert!(!stderr.contains(value), "{value} leaked into the report");
+        }
+    }
+
+    #[test]
+    fn calibrate_with_no_structurer_says_so() {
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(config())
+            .args(["structure", "--calibrate"])
+            .output()
+            .expect("cannot run mask");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stderr.contains("tokenizer only"), "{stderr}");
+    }
+
     #[test]
     fn the_union_masks_a_compound_the_tokenizer_kept() {
         let script = structurer("contract.sh", ANSWERS_CONTRACT);
@@ -258,7 +387,7 @@ esac
         // the text would still look identical here, so the negative direction
         // is what proves the pipe.
         let script = structurer("contract.sh", ANSWERS_CONTRACT);
-        let (output, stdout, stderr) = run_with(&script, "在庫を数えた。");
+        let (output, stdout, stderr) = run_with(&script, "在庫を確認した。");
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         assert!(!stdout.contains('⟦'), "{stdout}");
         assert!(

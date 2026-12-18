@@ -1,0 +1,310 @@
+//! The kana gate: a character-level rule the tagger cannot corrupt.
+//!
+//! Every other rule in this module reads IPADIC's part of speech, and the
+//! tagger is exactly what fails on a name it has never seen — `ののかちゃん`
+//! came out as 助詞 + 名詞,非自立 + 助詞 + 名詞,接尾,人名. A gate built on those
+//! tags would share the blind spot it is meant to catch.
+//!
+//! This gate does not consult the tagger at all. A maximal hiragana run may
+//! survive in the output only if it **decomposes completely** into a closed
+//! list of function-word spellings: `来たのか` is `た` + `の` + `か` and stays;
+//! `ののかちゃん` fails on `ちゃん`, so the run is masked whole. The list below
+//! *is* the kana part of the predicate frame (`する` `た` `ので`), which is why
+//! this gate cannot eat the frame it protects.
+//!
+//! What is left is the **failure set**: kana strings that consist only of
+//! function words (`ののか`). Those are grammar as well as names — no
+//! morphological rule can separate them — so they are enumerated instead of
+//! guessed at: `tests/structure_kana.rs` pins the complete set for the lengths
+//! the test can walk, and the union layer and the operator's dictionary are
+//! their keepers.
+//!
+//! The list is a closed constant (like the built-in type table) and a
+//! calibration knob, not a model: growing it keeps more common words readable
+//! and grows the failure set, shrinking it masks more. The snapshot is what
+//! makes that trade visible.
+
+/// Decomposition candidates: function words and the most common function-like
+/// kana words, by **spelling**.
+///
+/// Multi-character entries matter as much as single ones: `ので` and `から`
+/// must be insertable as units, or `来たので` would fail and a conjunction
+/// would be masked on every run.
+pub const KEEP_KANA: &[&str] = &[
+    "の",
+    "に",
+    "を",
+    "は",
+    "が",
+    "と",
+    "で",
+    "も",
+    "や",
+    "へ",
+    "ね",
+    "よ",
+    "か",
+    "さ",
+    "な",
+    "ぞ",
+    "ぜ",
+    "わ",
+    "ろ",
+    "ば",
+    "から",
+    "まで",
+    "より",
+    "だけ",
+    "しか",
+    "ほど",
+    "くらい",
+    "ぐらい",
+    "など",
+    "なんか",
+    "なんて",
+    "こそ",
+    "さえ",
+    "ばかり",
+    "ので",
+    "のに",
+    "けど",
+    "けれど",
+    "けれども",
+    "ながら",
+    "たり",
+    "だり",
+    "って",
+    "では",
+    "には",
+    "とは",
+    "でも",
+    "にも",
+    "のが",
+    "のは",
+    "のも",
+    "のを",
+    "への",
+    "からの",
+    "までに",
+    "ように",
+    "ために",
+    "た",
+    "だ",
+    "です",
+    "ます",
+    "ませ",
+    "まし",
+    "ん",
+    "ない",
+    "ぬ",
+    "う",
+    "よう",
+    "らしい",
+    "そう",
+    "べき",
+    "はず",
+    "でしょ",
+    "でしょう",
+    "だろう",
+    "だっ",
+    "ましょ",
+    "ましょう",
+    "なの",
+    "なかっ",
+    "なけれ",
+    "これ",
+    "それ",
+    "あれ",
+    "どれ",
+    "ここ",
+    "そこ",
+    "あそこ",
+    "どこ",
+    "この",
+    "その",
+    "あの",
+    "どの",
+    "こんな",
+    "そんな",
+    "あんな",
+    "どんな",
+    "こちら",
+    "そちら",
+    "あちら",
+    "どちら",
+    "する",
+    "し",
+    "され",
+    "せ",
+    "ある",
+    "あり",
+    "あっ",
+    "いる",
+    "い",
+    "いっ",
+    "なる",
+    "なり",
+    "なっ",
+    "いく",
+    "くる",
+    "き",
+    "こと",
+    "もの",
+    "ため",
+    "ところ",
+    "とき",
+    "うち",
+    "わけ",
+    "つもり",
+    "ら",
+    "ごろ",
+    "ころ",
+    "ほう",
+    "とおり",
+    "どおり",
+    "まま",
+    "ついで",
+    "たび",
+    "そして",
+    "しかし",
+    "また",
+    "まだ",
+    "もう",
+    "よく",
+    "とても",
+    "ちょっと",
+    "すぐ",
+    "きっと",
+    "ぜひ",
+    "たぶん",
+    "もちろん",
+    "やはり",
+    "もし",
+    "だから",
+    "ところで",
+    "つまり",
+    "なお",
+    "ただし",
+    "さらに",
+    "それで",
+    "それに",
+    "いい",
+    "よい",
+    "ほしい",
+    "すごい",
+    "うれしい",
+    "かなしい",
+    "たのしい",
+    "おいしい",
+    "かわいい",
+    "きれい",
+    "だめ",
+    "いや",
+    "あまり",
+    "すこし",
+    "たくさん",
+    "みんな",
+    "ほか",
+];
+
+/// Suffixes that make a failed run a person's name rather than a plain noun.
+/// Only the kana ones can ever appear inside a hiragana run.
+pub const HONORIFICS: &[&str] = &["ちゃん", "さん", "くん", "さま", "たん"];
+
+/// Hiragana, or the prolonged sound mark that can sit inside a kana name.
+fn is_hiragana(c: char) -> bool {
+    ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー'
+}
+
+/// Can `run` be spelled entirely with [`KEEP_KANA`] entries?
+///
+/// Ambiguity does not matter for the decision: if **one** complete
+/// decomposition exists, the run may stay. The DP is over character
+/// boundaries, so a partial match never counts.
+pub fn is_kept(run: &str) -> bool {
+    let chars: Vec<char> = run.chars().collect();
+    let mut reachable = vec![false; chars.len() + 1];
+    reachable[0] = true;
+    for start in 0..chars.len() {
+        if !reachable[start] {
+            continue;
+        }
+        for word in KEEP_KANA {
+            let len = word.chars().count();
+            let end = start + len;
+            if end > chars.len() || reachable[end] {
+                continue;
+            }
+            if chars[start..end].iter().copied().eq(word.chars()) {
+                reachable[end] = true;
+            }
+        }
+    }
+    reachable[chars.len()]
+}
+
+/// Every maximal hiragana run that cannot be explained by the keep list.
+///
+/// Each entry is `(start, end, label)`; the label is `人名` when the run ends
+/// in a person's suffix and the fallback label otherwise. Callers drop the runs
+/// that fall inside a mask token (a label may itself contain kana).
+pub fn violations(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if is_hiragana(ch) {
+            run_start.get_or_insert(index);
+        } else if let Some(start) = run_start.take() {
+            push(&mut out, text, start, index);
+        }
+    }
+    if let Some(start) = run_start {
+        push(&mut out, text, start, text.len());
+    }
+    out
+}
+
+fn push(out: &mut Vec<(usize, usize, String)>, text: &str, start: usize, end: usize) {
+    let run = &text[start..end];
+    if is_kept(run) {
+        return;
+    }
+    // A run carries the particles that follow the name, so `contains` rather
+    // than `ends_with`: ののかちゃんが is still a person's name.
+    let label = if HONORIFICS.iter().any(|suffix| run.contains(suffix)) {
+        "人名"
+    } else {
+        crate::structure::FALLBACK
+    };
+    out.push((start, end, label.to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grammar_decomposes_and_a_name_does_not() {
+        // 来たのか = た + の + か: the sentence stays readable.
+        assert!(is_kept("たのか"));
+        assert!(is_kept("の"));
+        assert!(is_kept("する"));
+        assert!(is_kept("さん"));
+        // The name does not: ちゃん is not a function word.
+        assert!(!is_kept("ののかちゃん"));
+        assert!(!is_kept("のかちゃん"));
+        assert!(!is_kept("まあ"));
+        // And the failure set is honest about its own shape: a name spelled
+        // only in function words is indistinguishable from grammar.
+        assert!(is_kept("ののか"));
+    }
+
+    #[test]
+    fn a_violation_carries_a_label() {
+        let name = violations("ののかちゃんが来た");
+        assert_eq!(name.len(), 1);
+        assert_eq!(name[0].2, "人名");
+        let plain = violations("まあ、そう");
+        assert!(plain.iter().any(|(_, _, label)| label == "その他名詞"));
+    }
+}

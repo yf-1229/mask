@@ -48,6 +48,32 @@
 //! disappears is the one failure this mode will not have. With no structurer
 //! configured, the tokenizer is the whole answer — a supported way to run.
 //!
+//! ## The projection (an answer is a surface, not a span)
+//!
+//! A model asked for nouns still answers with phrases, and a phrase contains the
+//! predicate. Every answer is projected onto the original segmentation: the
+//! covered tokens are cut at predicates and symbols, the remaining runs of nouns
+//! and particles are masked whole, a stem that heads a predicate (`退院`+`し`)
+//! stays in the frame, and two independent nouns joined by a particle
+//! (`山田と佐藤`) are a list — the particle becomes a boundary instead of
+//! bridging them into one token. A proposal that covers no noun at all is masked
+//! raw: a garbage proposal and a name the tagger split into non-nouns look the
+//! same, and dropping it would let the name out.
+//!
+//! The **frame gate** re-checks that: a refined span may carry no predicate
+//! bytes, and a fallback span may only exist where its proposal had no noun to
+//! refine. A breach is a projection bug, so it refuses the run like the others.
+//!
+//! ## The kana gate
+//!
+//! Every rule above reads IPADIC's part of speech, and the tagger is what misses
+//! an unseen name. This one does not read it: a maximal hiragana run survives
+//! only when it decomposes completely into the closed function-word list of
+//! [`kana`]. `来たのか` stays (`た`+`の`+`か`); `ののかちゃん` cannot. What is left
+//! — kana strings made only of function words, where grammar and names are the
+//! same bytes — is enumerated by `tests/structure_kana.rs`, and the union layer
+//! and the operator's dictionary are its keepers.
+//!
 //! ## Registered terms (`dictionary.tsv`)
 //!
 //! A term the operator registered is masked **whatever its part of speech**:
@@ -76,6 +102,7 @@ use lindera::dictionary::load_dictionary;
 use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 
+pub mod kana;
 mod table;
 
 pub use table::{ProjectTypes, TypeTable, BUILT_IN, FALLBACK};
@@ -84,6 +111,7 @@ use crate::detect::dictionary::UserDictionary;
 use crate::gate;
 use crate::normalize::normalize_key;
 use crate::types::EntityType;
+use unicode_normalization::UnicodeNormalization;
 
 const TOKEN_OPEN: char = '⟦';
 const TOKEN_CLOSE: char = '⟧';
@@ -131,6 +159,47 @@ fn is_place_suffix(details: &[&str]) -> bool {
         && details.get(2).copied() == Some("地域")
 }
 
+/// Hiragana, katakana or a prolonged sound mark: the classes a name can be
+/// written in without a kanji. The anchor and the projection both ask whether a
+/// token's surface is kana.
+fn is_kana(c: char) -> bool {
+    ('\u{3041}'..='\u{3096}').contains(&c)
+        || ('\u{30a1}'..='\u{30fa}').contains(&c)
+        || c == 'ー'
+        || ('\u{ff66}'..='\u{ff9d}').contains(&c)
+}
+
+/// One token of the original segmentation, reduced to the facts the projection,
+/// the honourific anchor and the gates need.
+///
+/// Everything is read off IPADIC's detail fields once, so the rules below never
+/// re-query the segmenter and stay deterministic. Labels are resolved through
+/// the project's type table at the same moment.
+#[derive(Clone, Debug)]
+struct TokenMeta {
+    start: usize,
+    end: usize,
+    /// 名詞 (any subclass).
+    noun: bool,
+    /// Structure label for a maskable noun (`None` = kept class).
+    label: Option<&'static str>,
+    /// 名詞,サ変接続 or 名詞,形容動詞語幹: a stem that can head a predicate.
+    stem: bool,
+    /// 固有名詞・一般・数・サ変接続: an independent noun. Two of them joined
+    /// by a particle are a list, not a name.
+    independent: bool,
+    /// 助詞.
+    particle: bool,
+    /// 動詞・形容詞・助動詞: the predicate frame, never masked by the model.
+    predicate: bool,
+    /// 名詞,接尾,地域: folded into the place name in front of it.
+    place_suffix: bool,
+    /// 名詞,接尾,人名: the anchor a kana name can hang off.
+    personal_suffix: bool,
+    /// The surface is kana only.
+    kana: bool,
+}
+
 /// One merged noun span and the label it is masked as.
 ///
 /// Adjacent maskable tokens merge into one span (`山田` + `太郎` →
@@ -171,6 +240,12 @@ pub struct Outcome {
     pub noun_leaks: Vec<NounLeak>,
     /// Registered terms that survived masking, located by line.
     pub registered_leaks: Vec<NounLeak>,
+    /// Predicate bytes the projection let into a refined span (a bug signal).
+    pub frame_leaks: Vec<NounLeak>,
+    /// Unexplainable kana runs the gate could not settle (a refusal).
+    pub kana_leaks: Vec<NounLeak>,
+    /// Kana runs the gate masked (report material; never values).
+    pub kana_masked: usize,
     /// What the union layer contributed, when one was configured.
     pub union: Option<UnionStats>,
 }
@@ -186,6 +261,10 @@ pub struct UnionStats {
     pub added: usize,
     /// Spans only the tokenizer proposed (the structurer did not name them).
     pub missed_by_model: usize,
+    /// Predicate stems the projection kept out of the model's phrases.
+    pub predicate: usize,
+    /// Proposals that covered no noun and were masked raw (fail-closed).
+    pub fallback: usize,
 }
 
 impl Outcome {
@@ -194,6 +273,8 @@ impl Outcome {
         !self.value_hits.is_empty()
             || !self.noun_leaks.is_empty()
             || !self.registered_leaks.is_empty()
+            || !self.frame_leaks.is_empty()
+            || !self.kana_leaks.is_empty()
     }
 }
 
@@ -219,38 +300,99 @@ impl StructureMasker {
         })
     }
 
-    /// Every maskable noun span, merged where neighbours touch.
-    pub fn noun_spans(&self, text: &str) -> Result<Vec<NounSpan>> {
+    /// The original text's tokens, reduced to [`TokenMeta`].
+    fn tokens(&self, text: &str) -> Result<Vec<TokenMeta>> {
         let mut tokens = self
             .segmenter
             .segment(Cow::Borrowed(text))
             .map_err(|e| anyhow!("structure mode: segmentation failed: {e}"))?;
-        let mut spans: Vec<NounSpan> = Vec::new();
+        let mut metas = Vec::with_capacity(tokens.len());
         for token in tokens.iter_mut() {
             let (start, end) = (token.byte_start, token.byte_end);
             let details = token.details();
-            // A place suffix belongs to the name in front of it. Left outside,
-            // `東京都港区` came back as `⟦場所…⟧都⟦場所…⟧区`: one name cut in
-            // two, with a dangling 都/区 neither half explains.
-            if is_place_suffix(&details) {
-                if let Some(last) = spans.last_mut() {
-                    if last.end == start {
-                        last.end = end;
+            let pos = details.first().copied().unwrap_or("*");
+            let sub = details.get(1).copied().unwrap_or("*");
+            let noun = pos == "名詞";
+            let surface = &text[start..end];
+            metas.push(TokenMeta {
+                start,
+                end,
+                noun,
+                label: label_for(&details),
+                stem: noun && matches!(sub, "サ変接続" | "形容動詞語幹"),
+                independent: noun && matches!(sub, "固有名詞" | "一般" | "数" | "サ変接続"),
+                particle: pos == "助詞",
+                predicate: matches!(pos, "動詞" | "形容詞" | "助動詞"),
+                place_suffix: is_place_suffix(&details),
+                personal_suffix: noun && sub == "接尾" && details.get(2).copied() == Some("人名"),
+                kana: !surface.is_empty() && surface.chars().all(is_kana),
+            });
+        }
+        Ok(metas)
+    }
+
+    /// Every maskable noun span, merged where neighbours touch.
+    pub fn noun_spans(&self, text: &str) -> Result<Vec<NounSpan>> {
+        let metas = self.tokens(text)?;
+        let mut spans: Vec<NounSpan> = Vec::new();
+        for (index, meta) in metas.iter().enumerate() {
+            // The honourific anchor: a kana name the tagger split into kept
+            // classes (`の`[助詞] + `の`[非自立] + `か`[助詞] + `ちゃん`)
+            // hangs off the personal suffix, so the run is folded into one
+            // span. `山田太郎さん` is untouched — `太郎` is maskable, so the
+            // span already ends where the suffix starts and there is nothing
+            // to claim (the honourific stays outside, as pinned).
+            if meta.personal_suffix {
+                let touches = spans.last().is_some_and(|last| last.end == meta.start);
+                if !touches {
+                    let mut start = meta.start;
+                    let mut left = index;
+                    while left > 0 {
+                        let prev = &metas[left - 1];
+                        let kept_noun = prev.noun && prev.label.is_none();
+                        if prev.end != start || !prev.kana || !(prev.particle || kept_noun) {
+                            break;
+                        }
+                        start = prev.start;
+                        left -= 1;
+                    }
+                    if start < meta.start {
+                        spans.push(NounSpan {
+                            label: self.table.display("人名").to_string(),
+                            start,
+                            end: meta.end,
+                        });
+                        continue;
                     }
                 }
                 continue;
             }
-            let Some(category) = label_for(&details) else {
+            // A place suffix belongs to the name in front of it. Left outside,
+            // `東京都港区` came back as `⟦場所…⟧都⟦場所…⟧区`: one name cut in
+            // two, with a dangling 都/区 neither half explains.
+            if meta.place_suffix {
+                if let Some(last) = spans.last_mut() {
+                    if last.end == meta.start {
+                        last.end = meta.end;
+                    }
+                }
+                continue;
+            }
+            let Some(category) = meta.label else {
                 continue;
             };
             let label = self.table.display(category).to_string();
             if let Some(last) = spans.last_mut() {
-                if last.end == start {
-                    last.end = end;
+                if last.end == meta.start {
+                    last.end = meta.end;
                     continue;
                 }
             }
-            spans.push(NounSpan { label, start, end });
+            spans.push(NounSpan {
+                label,
+                start: meta.start,
+                end: meta.end,
+            });
         }
         Ok(spans)
     }
@@ -366,12 +508,24 @@ pub fn run(
         spans = merge_registered(text, spans, dictionary, &masker.table);
     }
     let mut union_stats = None;
+    let mut frame_leaks = Vec::new();
     if let Some(structurer) = structurer {
         let proposals = structurer.propose(text, &masker.table)?;
         let model = locate_proposals(text, &proposals);
-        let (merged, stats) = union_spans(spans, model);
+        let tokens = masker.tokens(text)?;
+        let (refined, fallback, projection) = project_model_spans(model, &tokens);
+        // The frame gate checks the projection before anything is written:
+        // refined spans must carry no predicate bytes, fallback spans must have
+        // had no noun to refine.
+        frame_leaks = frame_violations(text, &tokens, &refined, &fallback);
+        let additions: Vec<NounSpan> = refined.into_iter().chain(fallback).collect();
+        let (merged, stats) = union_spans(spans, additions);
         spans = merged;
-        union_stats = Some(stats);
+        union_stats = Some(UnionStats {
+            predicate: projection.predicate,
+            fallback: projection.fallback,
+            ..stats
+        });
     }
     let mut pseudonyms = NounPseudonyms::new(masker.capacity);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -386,10 +540,12 @@ pub fn run(
     // refusing would make the mode unusable on its own transformations. A
     // bounded number of passes, and a refusal when it does not settle.
     let mut leaks = masker.maskable_outside_tokens(&masked_text)?;
+    let mut kana = kana_leaks_of(&masked_text);
+    let mut kana_masked = 0usize;
     let mut passes = 0usize;
-    while !leaks.is_empty() && passes < MAX_GATE_PASSES {
+    while (!leaks.is_empty() || !kana.is_empty()) && passes < MAX_GATE_PASSES {
         passes += 1;
-        let extra: Vec<NounSpan> = leaks
+        let mut extra: Vec<NounSpan> = leaks
             .iter()
             .map(|(start, end, label)| NounSpan {
                 label: label.clone(),
@@ -397,6 +553,13 @@ pub fn run(
                 end: *end,
             })
             .collect();
+        extra.extend(kana.iter().map(|(start, end, label)| NounSpan {
+            label: label.clone(),
+            start: *start,
+            end: *end,
+        }));
+        kana_masked += kana.len();
+        let extra = merge_spans(extra.into_iter().map(|span| (0u8, span)).collect());
         masked_text = masker.mask_with(
             &masked_text,
             &extra,
@@ -405,6 +568,7 @@ pub fn run(
             &mut values,
         )?;
         leaks = masker.maskable_outside_tokens(&masked_text)?;
+        kana = kana_leaks_of(&masked_text);
     }
 
     let value_hits = gate::scan("structure", &masked_text, &values);
@@ -421,6 +585,16 @@ pub fn run(
         }
         _ => Vec::new(),
     };
+    let kana_refusals = if value_hits.is_empty() {
+        kana.into_iter()
+            .map(|(start, _, label)| NounLeak {
+                line: line_of(&masked_text, start),
+                label,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Outcome {
         masked: MaskedText {
             text: masked_text,
@@ -430,8 +604,31 @@ pub fn run(
         value_hits,
         noun_leaks,
         registered_leaks,
+        frame_leaks,
+        kana_leaks: kana_refusals,
+        kana_masked,
         union: union_stats,
     })
+}
+
+// --- the kana gate -----------------------------------------------------------
+
+/// Unexplainable kana runs still standing in the output.
+///
+/// Runs whose start lies inside a mask token are dropped: a label may itself
+/// contain kana (`types = [...]` is operator input), and masking the token that
+/// carries it would be nonsense. The bracket characters are not hiragana, so a
+/// run never straddles a token boundary.
+fn kana_leaks_of(masked_text: &str) -> Vec<(usize, usize, String)> {
+    let regions = token_regions(masked_text);
+    kana::violations(masked_text)
+        .into_iter()
+        .filter(|(start, _, _)| {
+            !regions
+                .iter()
+                .any(|(region_start, region_end)| start >= region_start && start < region_end)
+        })
+        .collect()
 }
 
 // --- registered terms --------------------------------------------------------
@@ -539,6 +736,10 @@ struct Proposal {
 pub struct Structurer {
     argv: Vec<String>,
     timeout_seconds: f64,
+    /// Ask a second time for what the first answer missed (union, never
+    /// replacement). Off by default: it doubles the call count and the refusal
+    /// probability with it.
+    verify_pass: bool,
 }
 
 impl Structurer {
@@ -546,7 +747,14 @@ impl Structurer {
         Structurer {
             argv,
             timeout_seconds,
+            verify_pass: false,
         }
+    }
+
+    /// Turn on the verification pass (`[structure] verify_pass`).
+    pub fn with_verify_pass(mut self, verify: bool) -> Self {
+        self.verify_pass = verify;
+        self
     }
 
     /// Ask the local model for its nouns.
@@ -555,20 +763,63 @@ impl Structurer {
     /// tokenizer here would make a configured safety layer disappear without
     /// a word, which is exactly the failure this mode refuses.
     fn propose(&self, text: &str, table: &TypeTable) -> Result<Vec<Proposal>> {
-        let answer = self.ask(text, table).ok_or_else(|| {
-            anyhow!(
-                "structure mode: the structurer `{}` did not answer (expected exit 0 and one \
-                 JSON object on stdout). Nothing was written — fix `[structure] command`, or \
-                 remove it to run tokenizer-only",
-                self.argv.join(" ")
-            )
-        })?;
-        parse_proposals(&answer, table)
+        let mut proposals = self.ask_parsed(&prompt(text, table), table, None)?;
+        if self.verify_pass {
+            // The second pass asks only for what the first missed, and the two
+            // answers are unioned: asking again may add coverage, never take a
+            // previous answer back.
+            let mut extra = self.ask_parsed(
+                &verify_prompt(text, table, &proposals),
+                table,
+                Some("the verification pass"),
+            )?;
+            proposals.append(&mut extra);
+        }
+        Ok(proposals)
     }
 
-    /// Run the command with the prompt on stdin; `None` on any failure,
+    /// Ask, parse, and re-ask once on a malformed answer before refusing.
+    ///
+    /// The re-ask is an availability measure (a transient bit of junk should
+    /// not fail the run); it does not add recall.
+    fn ask_parsed(
+        &self,
+        question: &str,
+        table: &TypeTable,
+        pass: Option<&str>,
+    ) -> Result<Vec<Proposal>> {
+        let mut malformed = None;
+        let mut answered = false;
+        for _ in 0..2 {
+            let Some(answer) = self.ask(question) else {
+                continue;
+            };
+            answered = true;
+            match parse_proposals(&answer, table) {
+                Ok(proposals) => return Ok(proposals),
+                Err(error) => malformed = Some(error),
+            }
+        }
+        if !answered {
+            return Err(self.silent(pass));
+        }
+        Err(malformed.expect("an answered run recorded its parse error"))
+    }
+
+    /// The refusal a configured-but-silent structurer earns.
+    fn silent(&self, pass: Option<&str>) -> anyhow::Error {
+        let pass = pass.map(|name| format!(" ({name})")).unwrap_or_default();
+        anyhow!(
+            "structure mode: the structurer `{}` did not answer{pass} (expected exit 0 and one \
+             JSON object on stdout). Nothing was written — fix `[structure] command`, or \
+             remove it to run tokenizer-only",
+            self.argv.join(" ")
+        )
+    }
+
+    /// Run the command with the question on stdin; `None` on any failure,
     /// including the timeout (the child is killed).
-    fn ask(&self, text: &str, table: &TypeTable) -> Option<String> {
+    fn ask(&self, question: &str) -> Option<String> {
         let (program, args) = self.argv.split_first()?;
         let mut child = Command::new(program)
             .args(args)
@@ -580,7 +831,7 @@ impl Structurer {
         if let Some(mut stdin) = child.stdin.take() {
             // A structurer that closes stdin early is answering from its own
             // args; a write error is not fatal on its own.
-            let _ = stdin.write_all(prompt(text, table).as_bytes());
+            let _ = stdin.write_all(question.as_bytes());
         }
         let deadline = Instant::now() + Duration::from_secs_f64(self.timeout_seconds.max(0.1));
         loop {
@@ -610,10 +861,33 @@ impl Structurer {
 fn prompt(text: &str, table: &TypeTable) -> String {
     format!(
         "You extract Japanese nouns. List every noun in the text below, including compound \
-         nouns a part-of-speech tagger would split (e.g. 契約書). Answer with ONE JSON object \
-         and nothing else, choosing each label from: {}.\n\
+         nouns a part-of-speech tagger would split (e.g. 契約書), and including names you have \
+         never seen: a run of kana that reads like a nickname or a given name (it ends in \
+         ちゃん/さん/くん/さま) is one entry, honourific included (e.g. ののかちゃん), and a \
+         bare kana sequence that could be a name on its own is an entry too. Answer with ONE \
+         JSON object and nothing else, choosing each label from: {}.\n\
          {{\"nouns\":[{{\"surface\":\"…\",\"label\":\"{}\"}}]}}\n\
          Text:\n{text}\n",
+        table.prompt_labels().join(" "),
+        FALLBACK
+    )
+}
+
+/// The second pass: the same text plus the first answer, asking only for what is
+/// missing. Its answers are unioned with the first pass, never substituted.
+fn verify_prompt(text: &str, table: &TypeTable, first: &[Proposal]) -> String {
+    let listed: Vec<&str> = first
+        .iter()
+        .map(|proposal| proposal.surface.as_str())
+        .collect();
+    format!(
+        "You already listed these nouns: {}. Re-read the text below and list ONLY the nouns \
+         that are missing from that list — especially names written in kana, honourifics \
+         included. Answer with ONE JSON object and nothing else, choosing each label from: \
+         {}. An empty list is a valid answer.\n\
+         {{\"nouns\":[{{\"surface\":\"…\",\"label\":\"{}\"}}]}}\n\
+         Text:\n{text}\n",
+        listed.join(", "),
         table.prompt_labels().join(" "),
         FALLBACK
     )
@@ -664,6 +938,7 @@ fn locate_proposals(text: &str, proposals: &[Proposal]) -> Vec<NounSpan> {
     for proposal in proposals {
         let surface = proposal.surface.as_str();
         let mut from = 0usize;
+        let mut found = false;
         while let Some(offset) = text[from..].find(surface) {
             let start = from + offset;
             spans.push(NounSpan {
@@ -671,15 +946,96 @@ fn locate_proposals(text: &str, proposals: &[Proposal]) -> Vec<NounSpan> {
                 start,
                 end: start + surface.len(),
             });
+            found = true;
             from = start + surface.len();
             if from >= text.len() {
                 break;
+            }
+        }
+        if !found {
+            // A model that re-rendered the surface (width, normalisation) would
+            // otherwise lose its answer: try NFKC first, then the window search
+            // (the bi-gram trick from full-text search). Either way a wrong
+            // place is an over-mask, not a leak.
+            let located = nfkc_locate(text, surface).or_else(|| fuzzy_locate(text, surface));
+            if let Some((start, end)) = located {
+                spans.push(NounSpan {
+                    label: proposal.label.clone(),
+                    start,
+                    end,
+                });
             }
         }
     }
     spans.sort_by_key(|span| (span.start, span.end));
     spans.dedup_by(|a, b| a.start == b.start && a.end == b.end);
     spans
+}
+
+/// Where a width/normalisation variant of the surface still lands.
+///
+/// Folds the text char by char (keeping each folded character's original byte
+/// range) and looks the folded surface up in it, so `ＡＢＣ` finds `ABC` and the
+/// answer lands on the bytes the operator's text actually has.
+fn nfkc_locate(text: &str, surface: &str) -> Option<(usize, usize)> {
+    let needle: String = surface.nfkc().collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut folded = String::new();
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    for (index, ch) in text.char_indices() {
+        for piece in ch.to_string().nfkc() {
+            folded.push(piece);
+            map.push((index, index + ch.len_utf8()));
+        }
+    }
+    let position = folded.find(&needle)?;
+    let start_char = folded[..position].chars().count();
+    let needle_len = needle.chars().count();
+    let start = map.get(start_char)?.0;
+    let end = map.get(start_char + needle_len - 1)?.1;
+    Some((start, end))
+}
+
+/// Where a surface that is not in the text verbatim still lands.
+///
+/// Slides a window of the surface's character length and keeps the position
+/// with the highest share of matching adjacent character pairs, above a high
+/// threshold (so a short or generic surface cannot be pinned to the wrong
+/// place). `None` when nothing is close enough.
+fn fuzzy_locate(text: &str, surface: &str) -> Option<(usize, usize)> {
+    let needle: Vec<char> = surface.chars().collect();
+    if needle.len() < 3 {
+        return None;
+    }
+    let haystack: Vec<(usize, char)> = text.char_indices().collect();
+    let pairs: Vec<(char, char)> = needle.windows(2).map(|pair| (pair[0], pair[1])).collect();
+    let mut best: Option<(usize, f64, usize)> = None;
+    for start in 0..haystack.len() {
+        let end_index = start + needle.len();
+        if end_index > haystack.len() {
+            break;
+        }
+        let window: Vec<char> = haystack[start..end_index]
+            .iter()
+            .map(|&(_, ch)| ch)
+            .collect();
+        let matches = window
+            .windows(2)
+            .filter(|pair| pairs.contains(&(pair[0], pair[1])))
+            .count();
+        let ratio = matches as f64 / pairs.len() as f64;
+        if ratio >= 0.8
+            && best
+                .map(|(_, best_ratio, _)| ratio > best_ratio)
+                .unwrap_or(true)
+        {
+            let (last_index, last_char) = haystack[end_index - 1];
+            best = Some((haystack[start].0, ratio, last_index + last_char.len_utf8()));
+        }
+    }
+    best.map(|(start, _, end)| (start, end))
 }
 
 /// Union the two layers: mask the union, count the disagreement.
@@ -702,6 +1058,8 @@ fn union_spans(tokenizer: Vec<NounSpan>, model: Vec<NounSpan>) -> (Vec<NounSpan>
         model: model.len(),
         added,
         missed_by_model,
+        predicate: 0,
+        fallback: 0,
     };
     let all: Vec<(u8, NounSpan)> = tokenizer
         .into_iter()
@@ -709,6 +1067,182 @@ fn union_spans(tokenizer: Vec<NounSpan>, model: Vec<NounSpan>) -> (Vec<NounSpan>
         .chain(model.into_iter().map(|span| (1u8, span)))
         .collect();
     (merge_spans(all), stats)
+}
+
+// --- the projection (model spans → token-aligned spans) ----------------------
+
+/// What the projection did, for the report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProjectStats {
+    /// Stems kept as the head of a predicate (`退院`+`し`).
+    pub predicate: usize,
+    /// Proposals whose covered tokens held no noun at all (masked raw).
+    pub fallback: usize,
+}
+
+/// Maximal runs of `noun || particle` tokens among the covered indices.
+///
+/// A predicate or a symbol cuts a run: the model's phrase proposal loses its
+/// verb to the frame, and the nouns stay candidates.
+fn pieces(covered: &[usize], tokens: &[TokenMeta]) -> Vec<Vec<usize>> {
+    let mut pieces: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    for &index in covered {
+        if tokens[index].noun || tokens[index].particle {
+            current.push(index);
+        } else if !current.is_empty() {
+            pieces.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    pieces
+}
+
+/// A stem at the right edge of a piece, directly followed by a predicate token,
+/// heads that predicate: it is part of the frame, not a noun the model may hide.
+fn trim_predicate_stem(piece: &mut Vec<usize>, tokens: &[TokenMeta]) -> bool {
+    let Some(&last) = piece.last() else {
+        return false;
+    };
+    if !tokens[last].stem {
+        return false;
+    }
+    let Some(next) = tokens.get(last + 1) else {
+        return false;
+    };
+    if !next.predicate {
+        return false;
+    }
+    piece.pop();
+    true
+}
+
+/// Split a piece where a particle joins two **independent** nouns (`山田と佐藤`).
+///
+/// That shape is a list, not a name: the two nouns get their own spans and the
+/// particle stays visible. A name's particle looks different — its neighbours
+/// are non-independent classes (`の`[非自立], `ちゃん`[接尾]), so it bridges.
+fn split_at_list_particles(piece: Vec<usize>, tokens: &[TokenMeta]) -> Vec<Vec<usize>> {
+    let nouns: Vec<usize> = piece
+        .iter()
+        .enumerate()
+        .filter(|(_, &index)| tokens[index].noun)
+        .map(|(position, _)| position)
+        .collect();
+    let boundary = |position: usize| {
+        let left = nouns.iter().copied().rev().find(|&p| p < position);
+        let right = nouns.iter().copied().find(|&p| p > position);
+        match (left, right) {
+            (Some(left), Some(right)) => {
+                tokens[piece[left]].independent && tokens[piece[right]].independent
+            }
+            _ => false,
+        }
+    };
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    for (position, &index) in piece.iter().enumerate() {
+        if tokens[index].particle && boundary(position) {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(index);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Project the model's byte spans onto the segmentation.
+///
+/// The pieces are masked whole (a leading particle is not trimmed away — the
+/// first character of `ののかちゃん` is tagged 助詞 and trimming would leak it),
+/// a predicate stem at the edge is kept for the frame, a list boundary splits,
+/// and a proposal that covers no noun at all is masked raw: a garbage proposal
+/// and a name the tagger split into non-nouns look identical, and dropping it
+/// would let the name out.
+fn project_model_spans(
+    model: Vec<NounSpan>,
+    tokens: &[TokenMeta],
+) -> (Vec<NounSpan>, Vec<NounSpan>, ProjectStats) {
+    let mut refined: Vec<NounSpan> = Vec::new();
+    let mut fallback: Vec<NounSpan> = Vec::new();
+    let mut stats = ProjectStats::default();
+    for span in model {
+        let covered: Vec<usize> = (0..tokens.len())
+            .filter(|&index| tokens[index].start < span.end && span.start < tokens[index].end)
+            .collect();
+        if covered.is_empty() {
+            continue;
+        }
+        if !covered.iter().any(|&index| tokens[index].noun) {
+            stats.fallback += 1;
+            fallback.push(span);
+            continue;
+        }
+        for piece in pieces(&covered, tokens) {
+            for piece in split_at_list_particles(piece, tokens) {
+                let mut piece = piece;
+                if trim_predicate_stem(&mut piece, tokens) {
+                    stats.predicate += 1;
+                }
+                if !piece.iter().any(|&index| tokens[index].noun) {
+                    continue;
+                }
+                let start = tokens[piece[0]].start;
+                let end = tokens[*piece.last().expect("non-empty piece")].end;
+                refined.push(NounSpan {
+                    label: span.label.clone(),
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+    (refined, fallback, stats)
+}
+
+/// The frame gate: a positive control over the projection itself.
+///
+/// A refined span must be free of predicate bytes — the projection is what
+/// makes that structurally true, so a breach is a bug and refuses the run. A
+/// fallback span is exempt only because its proposal covered no noun at all,
+/// which is re-checked here.
+fn frame_violations(
+    text: &str,
+    tokens: &[TokenMeta],
+    refined: &[NounSpan],
+    fallback: &[NounSpan],
+) -> Vec<NounLeak> {
+    let mut leaks: Vec<NounLeak> = Vec::new();
+    for span in refined {
+        let damaged = tokens
+            .iter()
+            .any(|token| token.predicate && token.start >= span.start && token.end <= span.end);
+        if damaged {
+            leaks.push(NounLeak {
+                line: line_of(text, span.start),
+                label: "用言".to_string(),
+            });
+        }
+    }
+    for span in fallback {
+        let has_noun = tokens
+            .iter()
+            .any(|token| token.noun && token.start < span.end && span.start < token.end);
+        if has_noun {
+            leaks.push(NounLeak {
+                line: line_of(text, span.start),
+                label: "fallback".to_string(),
+            });
+        }
+    }
+    leaks
 }
 
 // --- pseudonyms --------------------------------------------------------------
@@ -821,12 +1355,8 @@ fn line_of(text: &str, index: usize) -> usize {
 }
 
 /// Render the stderr report: counts and line numbers, never values.
-pub fn render_report(
-    masked: &MaskedText,
-    leaks: &[NounLeak],
-    registered: &[NounLeak],
-    union: Option<&UnionStats>,
-) -> String {
+pub fn render_report(outcome: &Outcome) -> String {
+    let masked = &outcome.masked;
     let mut lines = Vec::new();
     let total: usize = masked.counts.values().sum();
     let parts: Vec<String> = masked
@@ -835,25 +1365,111 @@ pub fn render_report(
         .map(|(label, count)| format!("{label} {count}"))
         .collect();
     lines.push(format!("  nouns          {total}  ({})", parts.join(", ")));
-    if let Some(union) = union {
+    if let Some(union) = outcome.union {
         lines.push(format!(
             "  union          tokenizer {}, model {}, new {}, missed_by_model {}",
             union.tokenizer, union.model, union.added, union.missed_by_model
         ));
+        lines.push(format!(
+            "  projection     predicate {}, fallback {}",
+            union.predicate, union.fallback
+        ));
     }
-    for leak in leaks {
+    if outcome.kana_masked > 0 {
+        lines.push(format!("  kana           masked {}", outcome.kana_masked));
+    }
+    for leak in &outcome.noun_leaks {
         lines.push(format!(
             "  noun survived  line {}  ({})",
             leak.line, leak.label
         ));
     }
-    for leak in registered {
+    for leak in &outcome.kana_leaks {
+        lines.push(format!(
+            "  kana survived  line {}  ({})",
+            leak.line, leak.label
+        ));
+    }
+    for leak in &outcome.registered_leaks {
         lines.push(format!(
             "  registered     line {}  ({})",
             leak.line, leak.label
         ));
     }
+    for leak in &outcome.frame_leaks {
+        lines.push(format!(
+            "  frame damaged  line {}  ({})",
+            leak.line, leak.label
+        ));
+    }
     lines.join("\n")
+}
+
+// --- calibration -------------------------------------------------------------
+
+/// Synthetic cases for `mask structure --calibrate`: `(text, item)`.
+///
+/// Each item is a name spelled only in function words — the family the
+/// deterministic layers keep (it sits in the kana gate's enumerated failure
+/// set), so the union layer is the only layer that can catch it. Synthetic; no
+/// real values, and the report is numbers only.
+const CALIBRATION_CASES: &[(&str, &str)] = &[
+    ("ののかが確認した。", "ののか"),
+    ("なのかに渡した。", "なのか"),
+    ("ここなも参加する。", "ここな"),
+    ("ことはが説明した。", "ことは"),
+    ("そのかは欠席です。", "そのか"),
+];
+
+/// What one calibration measured. Numbers only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CalibrationReport {
+    /// Cases in the synthetic corpus.
+    pub cases: usize,
+    /// Cases the deterministic layers left visible (the model's job).
+    pub missed: usize,
+    /// Of those, how many the structurer's answer covered.
+    pub found: usize,
+}
+
+/// Measure the structurer's recall on the family the rules cannot catch.
+///
+/// A case the deterministic layers already cover is not the model's job and is
+/// skipped. What remains is measured against the model's own proposals, located
+/// and projected the same way a real run does — so the number says what this
+/// installation's model actually adds, instead of what a model might.
+pub fn calibrate(
+    structurer: &Structurer,
+    table: TypeTable,
+    capacity: u32,
+) -> Result<CalibrationReport> {
+    let masker = StructureMasker::new(capacity, table.clone())?;
+    let mut report = CalibrationReport {
+        cases: CALIBRATION_CASES.len(),
+        missed: 0,
+        found: 0,
+    };
+    for (text, item) in CALIBRATION_CASES {
+        let deterministic = run(text, capacity, None, table.clone(), None)?;
+        if !deterministic.masked.text.contains(item) {
+            continue;
+        }
+        report.missed += 1;
+        let item_start = text.find(item).expect("each case names its item");
+        let item_end = item_start + item.len();
+        let proposals = structurer.propose(text, &masker.table)?;
+        let model = locate_proposals(text, &proposals);
+        let tokens = masker.tokens(text)?;
+        let (refined, fallback, _) = project_model_spans(model, &tokens);
+        let covered = refined
+            .iter()
+            .chain(fallback.iter())
+            .any(|span| span.start <= item_start && item_end <= span.end);
+        if covered {
+            report.found += 1;
+        }
+    }
+    Ok(report)
 }
 
 // --- tests -------------------------------------------------------------------
@@ -999,7 +1615,16 @@ mod tests {
     fn the_report_carries_no_values() {
         let masker = masker();
         let masked = masker.mask("山田太郎さん").unwrap();
-        let report = render_report(&masked, &[], &[], None);
+        let report = render_report(&Outcome {
+            masked,
+            value_hits: Vec::new(),
+            noun_leaks: Vec::new(),
+            registered_leaks: Vec::new(),
+            frame_leaks: Vec::new(),
+            kana_leaks: Vec::new(),
+            kana_masked: 0,
+            union: None,
+        });
         assert!(!report.contains("山田"));
         assert!(report.contains("人名 1"));
     }
@@ -1025,6 +1650,77 @@ mod tests {
         // token cannot be matched against a dictionary of candidate values.
         let again = masker.mask("山田太郎と鈴木一郎。").unwrap();
         assert_ne!(masked.text, again.text);
+    }
+
+    #[test]
+    fn a_kana_name_is_masked_because_of_its_honorific() {
+        // ののかちゃん: every token is a kept class (助詞 / 非自立 / 助詞 /
+        // 接尾). The honourific anchors the run, so the tokenizer alone masks
+        // it — no union layer, no dictionary.
+        let masker = masker();
+        let masked = masker.mask("ののかちゃんが来た。").unwrap();
+        assert!(masked.text.contains("⟦人名"), "{}", masked.text);
+        assert!(!masked.text.contains("ののか"), "{}", masked.text);
+        assert!(masked.text.contains("が来た"), "{}", masked.text);
+    }
+
+    #[test]
+    fn the_anchor_does_not_claim_an_honorific_after_a_masked_name() {
+        // 山田太郎さん: 太郎 is maskable, so the span already ends where the
+        // honourific starts and `さん` stays outside (the pinned behaviour).
+        let masker = masker();
+        let masked = masker.mask("山田太郎さんに確認します。").unwrap();
+        assert!(masked.text.contains("さん"), "{}", masked.text);
+        assert!(!masked.text.contains("山田太郎"), "{}", masked.text);
+    }
+
+    #[test]
+    fn the_anchor_does_not_fold_kanji_kept_tokens() {
+        // 契約 is a kanji サ変接続 stem: kept, and not the kind of run a kana
+        // name is made of. Folding it would invent masks for common words.
+        let masker = masker();
+        let masked = masker.mask("契約さんに聞く。").unwrap();
+        assert!(masked.text.contains("契約さん"), "{}", masked.text);
+    }
+
+    #[test]
+    fn the_kana_gate_masks_an_interjection_shaped_name() {
+        // まあ is 感動詞: the honourific anchor has nothing to hook onto (the
+        // fold walks kept nouns and particles only), so the character-level
+        // gate is the layer that catches まあちゃん.
+        let outcome = run("まあちゃんが来た。", 64, None, TypeTable::built_in(), None).unwrap();
+        assert!(
+            outcome.masked.text.contains("⟦人名"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(
+            !outcome.masked.text.contains("まあ"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(outcome.kana_masked >= 1);
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn the_kana_gate_leaves_grammar_alone() {
+        // 来たのか = た + の + か: the sentence is still readable, and nothing
+        // was added by the gate.
+        let outcome = run(
+            "来たのか分からない。",
+            64,
+            None,
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            outcome.masked.text.contains("来たのか"),
+            "{}",
+            outcome.masked.text
+        );
+        assert_eq!(outcome.kana_masked, 0, "{}", outcome.masked.text);
     }
 
     #[test]
@@ -1239,5 +1935,265 @@ mod union_tests {
         assert_eq!(stats.model, 0);
         assert_eq!(stats.missed_by_model, 1);
         assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn a_predicate_stem_named_by_the_model_stays_in_the_frame() {
+        // 退院 + し, 確認 + し: the model named the stems, and the projection
+        // keeps them, because the following token makes them predicate heads.
+        let script = r#"printf '%s' '{"nouns":["退院","確認"]}'"#;
+        let text = "退院したので確認します。";
+        let outcome = run(
+            text,
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        for kept in ["退院", "確認", "した", "します"] {
+            assert!(
+                outcome.masked.text.contains(kept),
+                "{kept} was masked: {}",
+                outcome.masked.text
+            );
+        }
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.predicate, 2, "both stems counted");
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn a_phrase_proposal_loses_its_verb_to_the_frame() {
+        // "を確認する" is a phrase: する is a predicate, and 確認 heads it, so
+        // nothing of the phrase is masked beyond what the tokenizer already had.
+        let script = r#"printf '%s' '{"nouns":["を確認する"]}'"#;
+        let outcome = run(
+            "山田太郎を確認する。",
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        // The phrase added nothing: 確認 heads する, を belongs to it, and the
+        // name is the tokenizer's own span.
+        assert!(
+            outcome.masked.text.contains("を確認する"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(!outcome.masked.text.contains("山田太郎"));
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.added, 0, "a predicate phrase adds no mask");
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn two_independent_names_are_not_merged_into_one_token() {
+        // 山田と佐藤 is a list: the particle is a boundary, so the two names
+        // keep their own tokens and `と` stays visible.
+        let script = r#"printf '%s' '{"nouns":["山田と佐藤"]}'"#;
+        let outcome = run(
+            "山田と佐藤が来た。",
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            outcome.masked.text.contains('と'),
+            "{}",
+            outcome.masked.text
+        );
+        assert_eq!(
+            outcome.masked.text.matches("⟦人名").count(),
+            2,
+            "{}",
+            outcome.masked.text
+        );
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn a_name_shaped_run_is_masked_as_one_span() {
+        // The model names the name; the piece rule keeps the particle-tagged
+        // characters inside it (か sits between non-independent flanks).
+        let script = r#"printf '%s' '{"nouns":[{"surface":"ののかちゃん","label":"人名"}]}'"#;
+        let outcome = run(
+            "ののかちゃんが来た。",
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            outcome.masked.text.contains("⟦人名"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(
+            !outcome.masked.text.contains("ののか"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn a_proposal_with_no_noun_is_masked_raw() {
+        // Standalone のかちゃん segments as 助詞 + 動詞 + 助動詞 — no noun to
+        // refine. Dropping it would leak the name, so it is masked raw.
+        let script = r#"printf '%s' '{"nouns":[{"surface":"のかちゃん","label":"人名"}]}'"#;
+        let outcome = run(
+            "のかちゃん",
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !outcome.masked.text.contains("のか"),
+            "{}",
+            outcome.masked.text
+        );
+        let stats = outcome.union.expect("union ran");
+        assert_eq!(stats.fallback, 1);
+        assert!(!outcome.refused());
+    }
+
+    #[test]
+    fn a_width_variant_surface_still_lands() {
+        // The model re-rendered ＡＢＣ株式会社 as ABC株式会社: NFKC finds it.
+        let text = "ＡＢＣ株式会社の件";
+        let proposal = Proposal {
+            surface: "ABC株式会社".to_string(),
+            label: "組織".to_string(),
+        };
+        let spans = locate_proposals(text, &[proposal]);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(&text[spans[0].start..spans[0].end], "ＡＢＣ株式会社");
+    }
+
+    #[test]
+    fn a_near_copy_surface_still_lands() {
+        // One character wrong in an eleven-character surface: the window search
+        // finds the place (8 of 10 pairs match, at the threshold), so the
+        // answer is not lost. Short surfaces are refused — a couple of matching
+        // pairs could pin any place.
+        let text = "先方の佐藤次郎さんと申します。";
+        let proposal = Proposal {
+            surface: "佐籐次郎さんと申します".to_string(),
+            label: "人名".to_string(),
+        };
+        let spans = locate_proposals(text, &[proposal]);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert!(text[spans[0].start..spans[0].end].contains("佐藤次郎"));
+    }
+
+    #[test]
+    fn the_verification_pass_unions_what_the_first_pass_missed() {
+        let script = r#"input=$(cat); case "$input" in *"already listed"*) printf '%s' '{"nouns":[{"surface":"ののか","label":"人名"}]}';; *) printf '%s' '{"nouns":[]}';; esac"#;
+        let text = "ののかが確認した。";
+        // Without the second pass the name survives: の+の+か is grammar as
+        // well as a name, so the deterministic layers keep it.
+        let outcome = run(
+            text,
+            64,
+            Some(&structurer(script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            outcome.masked.text.contains("ののか"),
+            "{}",
+            outcome.masked.text
+        );
+        // With it, the second answer is unioned in — never substituted.
+        let verifying = Structurer::new(
+            vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+            5.0,
+        )
+        .with_verify_pass(true);
+        let outcome = run(text, 64, Some(&verifying), TypeTable::built_in(), None).unwrap();
+        assert!(
+            !outcome.masked.text.contains("ののか"),
+            "{}",
+            outcome.masked.text
+        );
+    }
+
+    #[test]
+    fn a_malformed_answer_is_asked_once_more() {
+        let counter =
+            std::env::temp_dir().join(format!("mask-structure-retry-{}", std::process::id()));
+        let _ = std::fs::remove_file(&counter);
+        let script = format!(
+            r#"cat >/dev/null; n=$(cat "{path}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{path}"; if [ "$n" -lt 2 ]; then printf '%s' 'not-json'; else printf '%s' '{{"nouns":["契約書"]}}'; fi"#,
+            path = counter.display()
+        );
+        let outcome = run(
+            "契約書を送る。",
+            64,
+            Some(&structurer(&script)),
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !outcome.masked.text.contains("契約書"),
+            "{}",
+            outcome.masked.text
+        );
+        let _ = std::fs::remove_file(&counter);
+    }
+
+    #[test]
+    fn calibration_measures_what_the_model_adds() {
+        // A structurer that answers every case item: the report says how many
+        // of the deterministic layers' blind spots it covered.
+        let script = r#"printf '%s' '{"nouns":["ののか","なのか","ここな","ことは","そのか"]}'"#;
+        let report = calibrate(&structurer(script), TypeTable::built_in(), 64).unwrap();
+        assert_eq!(report.cases, 5);
+        assert_eq!(report.missed, 5, "all items are function-word names");
+        // Three of the five are covered whole. The other two are honest
+        // partials: なのか starts with な[助動詞] and ここな marks な the same
+        // way, so the projection masks the noun-bearing part and not the last
+        // character — measured, not assumed.
+        assert_eq!(report.found, 3);
+    }
+
+    #[test]
+    fn calibration_counts_a_model_that_adds_nothing() {
+        let script = r#"printf '%s' '{"nouns":[]}'"#;
+        let report = calibrate(&structurer(script), TypeTable::built_in(), 64).unwrap();
+        assert_eq!(report.missed, 5);
+        assert_eq!(report.found, 0);
+    }
+
+    #[test]
+    fn the_frame_gate_flags_a_refined_span_that_carries_a_verb() {
+        let masker = StructureMasker::new(64, TypeTable::built_in()).expect("embedded dictionary");
+        let text = "退院した。";
+        let tokens = masker.tokens(text).unwrap();
+        // A hand-built violation: 退院した as one refined span would hide the
+        // predicate, which the projection can no longer produce.
+        let bad = NounSpan {
+            label: "その他名詞".to_string(),
+            start: 0,
+            end: text.len(),
+        };
+        let leaks = frame_violations(text, &tokens, std::slice::from_ref(&bad), &[]);
+        assert_eq!(leaks.len(), 1);
+        assert_eq!(leaks[0].label, "用言");
+        // And a fallback span whose coverage does hold a noun is refused too.
+        let leaks = frame_violations(text, &tokens, &[], std::slice::from_ref(&bad));
+        assert_eq!(leaks.len(), 1);
+        assert_eq!(leaks[0].label, "fallback");
+        assert!(frame_violations(text, &tokens, &[], &[]).is_empty());
     }
 }

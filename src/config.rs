@@ -131,6 +131,7 @@ struct StructureSection {
     timeout_seconds: Option<f64>,
     types: Option<Vec<String>>,
     coarsen: Option<Vec<String>>,
+    verify_pass: Option<bool>,
 }
 
 /// The optional local structurer behind `mask structure`.
@@ -148,6 +149,10 @@ pub struct StructureConfig {
     pub types: Vec<String>,
     /// Built-in labels collapsed to `その他名詞` (less disclosure, never more).
     pub coarsen: Vec<String>,
+    /// Ask the structurer a second time for what the first answer missed and
+    /// union the two. Off by default: it doubles the call count, and with it
+    /// the chance a configured layer fails to answer and refuses the run.
+    pub verify_pass: bool,
 }
 
 impl Default for StructureConfig {
@@ -157,6 +162,7 @@ impl Default for StructureConfig {
             timeout_seconds: 10.0,
             types: Vec::new(),
             coarsen: Vec::new(),
+            verify_pass: false,
         }
     }
 }
@@ -276,6 +282,9 @@ impl Config {
             }
             if let Some(coarsen) = structure.coarsen {
                 config.structure.coarsen = coarsen;
+            }
+            if let Some(verify) = structure.verify_pass {
+                config.structure.verify_pass = verify;
             }
         }
         if let Some(judge) = file.judge {

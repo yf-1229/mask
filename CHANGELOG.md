@@ -34,8 +34,36 @@ speech and the output can be re-checked by machine.
 - **`[structure] types` / `coarsen`** extend or coarsen the closed label list, and
   a project-local `mask.types.toml` may add and coarsen only. Environment
   overrides: `MASK_STRUCTURE_COMMAND`, `MASK_STRUCTURE_TIMEOUT_SECONDS`
-- `tests/structure.rs` pins both builds and the union layer end to end, and CI
-  gained a `--features structure` job
+- **The dictionary now reaches `mask structure`.** A registered term is masked
+  whatever its part of speech — the dictionary is an exact rule, so it outranks
+  every keep decision of the mode (`退院` registered as a person is masked inside
+  `退院した`). A **registration gate** refuses the output (line and label, exit 1)
+  when a registered term survives, exact or NFKC-normalised, per line
+- **The honourific anchor.** A kana name the tagger split into kept classes
+  (`の`+`の`+`か`+`ちゃん`) is folded into one `人名` span, so `ののかちゃん` is
+  masked by the tokenizer alone. `山田太郎さん` is untouched — the `さん` stays
+  outside, as pinned
+- **The projection and the frame gate.** A model answer is a surface, not a span:
+  answers are projected onto the segmentation (cut at predicates and symbols, a
+  predicate-heading stem kept for the frame, two independent nouns joined by a
+  particle split into a list rather than merged, a noun-less answer masked raw).
+  A **frame gate** re-checks that no refined span carries predicate bytes and
+  refuses a run where it does — a projection bug, reported as one
+- **The kana gate.** A character-level rule that does not consult the tagger: a
+  maximal hiragana run survives only if it decomposes completely into a closed
+  function-word list. `来たのか` stays, `ののかちゃん` and `まあちゃん` do not. The
+  kana strings that *are* only function words (`ののか`) are grammar as well as
+  names; the complete set is enumerated and pinned by `tests/structure_kana.rs`
+  instead of guessed at
+- **Structurer recall knobs**: `[structure] verify_pass` asks a second time for
+  what the first answer missed and unions the two (off by default — two calls,
+  two chances to refuse); a malformed answer is re-asked once; a surface the model
+  re-rendered is located by NFKC, then by a bi-gram window search; and
+  `mask structure --calibrate` measures this installation's model on synthetic
+  kana names the rules cannot catch, numbers only, writing nothing
+- `tests/structure.rs` pins both builds, the union layer, the registration and
+  kana gates, and the rule families end to end, and CI gained a
+  `--features structure` job
 
 ## 2.0.0 — 2026-12-09
 

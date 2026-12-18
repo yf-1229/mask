@@ -88,6 +88,14 @@ capacity = 256     # entities one command can bind before it refuses more. Going
 # timeout_seconds = 10
 #   Per call to the structurer above.
 
+# verify_pass = false
+#   Ask the structurer a second time for what the first answer missed, and union
+#   the two answers — a re-ask may add coverage, never take one back. Off by
+#   default: it doubles the call count, and with it the chance that a configured
+#   layer does not answer and the run refuses (the safe direction, but a slow
+#   one). `mask structure --calibrate` measures what the configured structurer
+#   actually adds, numbers only.
+
 # types = ["疾患", "検査", "薬剤"]
 #   Labels this project adds to the closed list handed to the structurer. The
 #   built-in labels are fixed and cannot be redefined: 人名 / 組織 / 場所 / 数 /

@@ -290,6 +290,24 @@ mask structure < notes.md                      # …or on stdin
 - **What it masks.** Proper nouns (`人名` `組織` `場所` `その他名詞`), common
   nouns (`その他名詞`) and numbers (`数`). A label the type table does not know
   lands on `その他名詞`, so a confused answer adds coverage and never removes it
+- **Registered terms outrank the analysis.** A term in the dictionary is masked
+  whatever its part of speech — `退院` registered as a person is masked inside
+  `退院した` — and a **registration gate** refuses the output (line and label,
+  exit 1) when a registered term survives, exact or NFKC-normalised. Detection is
+  the net for names nobody registered yet; registration is the guarantee
+- **Three rules against the tagger's blind spot.** An *honourific anchor* folds a
+  kana name the tagger split into kept classes (`の`+`の`+`か`+`ちゃん`) into one
+  span, so `ののかちゃん` is masked without any model. A *kana gate* keeps a
+  hiragana run only when it decomposes completely into a closed function-word
+  list — `来たのか` stays, `まあちゃん` does not — and the strings that are only
+  function words (`ののか`, grammar and name at once) are enumerated by a test
+  rather than guessed at. A *frame gate* keeps a model's phrase answers from
+  swallowing the predicate: `を確認する` masks nothing, `退院`+`した` stays
+  readable, `山田と佐藤` stays two names
+- **`mask structure --calibrate`** measures what the configured structurer adds on
+  synthetic names the rules cannot catch — numbers only, nothing written.
+  `[structure] verify_pass = true` asks a second time for what the first answer
+  missed and unions the two (off by default: two calls, two chances to refuse)
 - **Two gates, both fail closed.** The value gate, exactly as everywhere else,
   and a **noun gate**: the output is re-segmented, and a maskable noun outside a
   `⟦…⟧` token refuses the run with a line number and a label, exit 1. Masking

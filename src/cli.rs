@@ -227,6 +227,9 @@ enum Command {
     Structure {
         /// text to structure (or pipe via stdin)
         text: Vec<String>,
+        /// measure the configured structurer's recall and exit (numbers only)
+        #[arg(long)]
+        calibrate: bool,
     },
     /// restore pseudonyms to real values from the vault (a human's terminal)
     Restore {
@@ -392,7 +395,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                         cmd_dict_check(file.as_deref(), &config, colorize)
                     }
                 },
-                Command::Structure { text } => cmd_structure(&text, &config, colorize),
+                Command::Structure { text, calibrate } => {
+                    cmd_structure(&text, calibrate, &config, colorize)
+                }
                 Command::Restore {
                     file,
                     original,
@@ -810,16 +815,11 @@ fn report_gate(hits: &[crate::gate::GateHit], colorize: bool) -> bool {
 /// or a noun the masker skipped refuses the whole output (exit 1) — the mode
 /// is the strict end of the tool, not the convenient one.
 #[cfg(feature = "structure")]
-fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32> {
-    let Some(text) = read_prompt(args) else {
-        eprintln!("error: no text given (pass it as an argument or pipe via stdin)");
-        return Ok(1);
-    };
-    let structurer = config
-        .structure
-        .command
-        .clone()
-        .map(|argv| crate::structure::Structurer::new(argv, config.structure.timeout_seconds));
+fn cmd_structure(args: &[String], calibrate: bool, config: &Config, colorize: bool) -> Result<i32> {
+    let structurer = config.structure.command.clone().map(|argv| {
+        crate::structure::Structurer::new(argv, config.structure.timeout_seconds)
+            .with_verify_pass(config.structure.verify_pass)
+    });
     let mut table = crate::structure::TypeTable::from_config(
         &config.structure.types,
         &config.structure.coarsen,
@@ -829,6 +829,25 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
     {
         table.merge_project(project)?;
     }
+    if calibrate {
+        // The calibration measures the configured structurer against the family
+        // the deterministic layers keep; it writes nothing and never sends text
+        // anywhere but the operator's own command.
+        let Some(structurer) = structurer.as_ref() else {
+            eprintln!("  calibrate      tokenizer only — nothing to calibrate");
+            return Ok(0);
+        };
+        let report = crate::structure::calibrate(structurer, table, config.session_capacity)?;
+        eprintln!(
+            "  calibrate      cases {}, missed {}, found {}",
+            report.cases, report.missed, report.found
+        );
+        return Ok(0);
+    }
+    let Some(text) = read_prompt(args) else {
+        eprintln!("error: no text given (pass it as an argument or pipe via stdin)");
+        return Ok(1);
+    };
     // Registered terms outrank every keep decision of the mode, and the
     // registration gate re-checks the output: a term the operator listed must
     // not survive, whatever its part of speech.
@@ -856,15 +875,7 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
     }
     if !outcome.noun_leaks.is_empty() {
         eprintln!("{}", paint("[noun gate] refusing to write", RED, colorize));
-        eprintln!(
-            "{}",
-            crate::structure::render_report(
-                &outcome.masked,
-                &outcome.noun_leaks,
-                &outcome.registered_leaks,
-                outcome.union.as_ref()
-            )
-        );
+        eprintln!("{}", crate::structure::render_report(&outcome));
         eprintln!("  next            register the term or report the span; nothing was written");
         return Ok(1);
     }
@@ -873,16 +884,20 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
             "{}",
             paint("[registered gate] refusing to write", RED, colorize)
         );
-        eprintln!(
-            "{}",
-            crate::structure::render_report(
-                &outcome.masked,
-                &[],
-                &outcome.registered_leaks,
-                outcome.union.as_ref()
-            )
-        );
+        eprintln!("{}", crate::structure::render_report(&outcome));
         eprintln!("  next            a registered term survived; nothing was written");
+        return Ok(1);
+    }
+    if !outcome.frame_leaks.is_empty() {
+        eprintln!("{}", paint("[frame gate] refusing to write", RED, colorize));
+        eprintln!("{}", crate::structure::render_report(&outcome));
+        eprintln!("  next            the projection damaged the frame; nothing was written");
+        return Ok(1);
+    }
+    if !outcome.kana_leaks.is_empty() {
+        eprintln!("{}", paint("[kana gate] refusing to write", RED, colorize));
+        eprintln!("{}", crate::structure::render_report(&outcome));
+        eprintln!("  next            a kana run survived the gate; nothing was written");
         return Ok(1);
     }
     print!("{}", outcome.masked.text);
@@ -891,10 +906,7 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
         light(true, colorize),
         text.chars().count()
     );
-    eprintln!(
-        "{}",
-        crate::structure::render_report(&outcome.masked, &[], &[], outcome.union.as_ref())
-    );
+    eprintln!("{}", crate::structure::render_report(&outcome));
     eprintln!(
         "  one-way: this table lives in this process only — the masked text cannot be restored."
     );
@@ -902,7 +914,12 @@ fn cmd_structure(args: &[String], config: &Config, colorize: bool) -> Result<i32
 }
 
 #[cfg(not(feature = "structure"))]
-fn cmd_structure(_args: &[String], _config: &Config, _colorize: bool) -> Result<i32> {
+fn cmd_structure(
+    _args: &[String],
+    _calibrate: bool,
+    _config: &Config,
+    _colorize: bool,
+) -> Result<i32> {
     eprintln!(
         "error: this build has no structure mode — rebuild with `cargo build --features structure`"
     );
