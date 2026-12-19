@@ -417,7 +417,11 @@ async fn run(mut cli: Cli) -> Result<i32> {
                         original,
                         out,
                         vault_path,
-                        allow_agent_host,
+                        // The top-level flag's help says "export/restore", so
+                        // it governs restore too — it used to be silently
+                        // ignored here, and only the subcommand's own flag
+                        // (which must follow `restore`) worked.
+                        allow_agent_host: allow_agent_host || global_flags.allow_agent_host,
                     },
                     &config,
                     colorize,

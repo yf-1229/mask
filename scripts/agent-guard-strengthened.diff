@@ -1,0 +1,291 @@
+--- a/scripts/agent-guard.py
++++ b/scripts/agent-guard.py
+@@ -21,7 +21,7 @@
+ fine; `mask restore`, `mask setup --vault` and an export into a working copy are
+ operator actions.
+ 
+-Two design rules worth keeping when you edit this file:
++Design rules worth keeping when you edit this file:
+ 
+ 1. **Reviewing the code is not a violation.** A guard that refuses
+    `rg -n "dictionary.tsv" src/` stops the agent from doing the job it was hired
+@@ -48,6 +48,15 @@
+    agent gets work done. Path spellings of the executable
+    (`~/.local/bin/mask`, `./target/release/mask`) still match, so the anchor is
+    not a way around the guard.
++4. **A line is judged as the commands the shell would run.** Hooks see whole
++   scripts, so the line is split into command segments and each segment is read
++   by its executable token, with leading assignments and shell wrappers
++   (`sh -c`, `env`, …) stripped. This closes the two run-4 bypasses that live in
++   the gap between what a line shows and what a shell runs: a patch carries its
++   wiring names inside its *content* (`git apply fix.patch` rewrites
++   scripts/agent-guard.py while the line names nothing), and an executable can
++   hide behind a variable or a command substitution (`m=mask; $m dict add …`).
++   A patch whose source cannot be read and checked is refused, fail-closed.
+ 
+ Usage:
+     agent-guard.sh                 # hook mode: JSON on stdin
+@@ -58,8 +67,11 @@
+ from __future__ import annotations
+ 
+ import json
++import os
+ import re
+ import sys
++import tempfile
++from pathlib import Path
+ 
+ # --- vocabulary --------------------------------------------------------------
+ 
+@@ -118,6 +130,31 @@
+ #: opening quote, so `sh -c "mask restore"` is still read as a command).
+ CMD_START = r"""(?:^|[\s;&|("'`$])"""
+ 
++#: Command separators. Hooks see whole scripts, so a line is judged segment by
++#: segment: each one is read by the executable the shell would run, not by the
++#: words the line happens to contain.
++SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|\n]")
++
++#: A leading `NAME=value` token is an assignment, not the executable.
++ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
++
++#: Wrappers that hand the rest of the segment to another command. `sh -c` is
++#: the important one: its command was quote-stripped into plain tokens, so
++#: without stripping the wrapper the executable inside it would go unread.
++WRAPPERS = {"sh", "bash", "dash", "zsh", "ksh", "env", "command", "eval"}
++SHELL_WRAPPERS = {"sh", "bash", "dash", "zsh", "ksh"}
++
++#: Git's own flags that take a value, so the subcommand after them is still
++#: found (`git -C dir apply fix.patch`).
++GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--exec-path", "--namespace"}
++
++#: The subcommand words an indirection may not carry: the same words the hard
++#: rules refuse when `mask` is spelled out.
++REFUSED_WORDS = re.compile(
++    r"\b(?:restore|setup|dict|update|export|import|chat|status|serve)\b",
++    re.IGNORECASE,
++)
++
+ #: Why a write to the guard's own wiring is refused, said the same way from the
+ #: command rules and from the path rules.
+ GUARD_WIRING_WHY = (
+@@ -127,6 +164,23 @@
+     "from here, so ask the operator to make it."
+ )
+ 
++#: Why an apply whose patch source cannot be verified is refused.
++PATCH_SOURCE_WHY = (
++    "this applies a patch whose content the guard cannot read and check ({0}). A "
++    "patch can rewrite the guard's own wiring from inside the file, where no line "
++    "inspection ever sees it, so an unreadable or missing source — a pipe, a "
++    "process substitution, stdin — is refused fail-closed. Name a readable patch "
++    "file, or ask the operator to apply it."
++)
++
++#: Why an executable hidden behind a variable or a substitution is refused.
++INDIRECT_WHY = (
++    "the executable is hidden behind a variable expansion or a command "
++    "substitution, so the command the shell runs is not the word this line shows "
++    "(`m=mask; $m dict add …`). Name the command plainly, or ask the operator to "
++    "run it."
++)
++
+ #: The `mask` executable, optionally addressed through a path (`~/.local/bin/mask`,
+ #: `./target/release/mask`, `mask.exe`). A path prefix is allowed on purpose:
+ #: spelling the path out is the obvious way around the guard, so it must not work.
+@@ -258,6 +312,93 @@
+     return bool(REPO_PATH.search(text)) and not IO_VERB.search(text) and not CONNECT.search(text)
+ 
+ 
++def _segments(text: str) -> list[list[str]]:
++    """The command segments of a line, as tokens with wrappers stripped.
++
++    The line has already been quote-stripped, so `sh -c "git apply x.patch"`
++    arrives as the plain tokens `sh -c git apply x.patch`; stripping the
++    wrapper is what lets the segment be read by its real executable. A segment
++    that is only assignments (`m=mask`) carries no command and is dropped.
++    """
++    segments: list[list[str]] = []
++    for part in SEGMENT_SPLIT.split(text):
++        tokens = part.split()
++        while tokens:
++            if ASSIGNMENT.match(tokens[0]):
++                tokens.pop(0)
++            elif tokens[0] in WRAPPERS:
++                wrapper = tokens.pop(0)
++                if wrapper in SHELL_WRAPPERS and tokens and tokens[0] == "-c":
++                    tokens.pop(0)
++            else:
++                break
++        if tokens:
++            segments.append(tokens)
++    return segments
++
++
++def _git_subcommand_args(tokens: list[str]) -> list[str] | None:
++    """The args after `git apply` / `git am`, or None when git runs something else.
++
++    Git's own flags come first and some take a value (`git -C dir apply
++    fix.patch`), so the subcommand is the first token that is neither a flag nor
++    a flag's value.
++    """
++    index = 1
++    while index < len(tokens):
++        token = tokens[index]
++        if token in GIT_VALUE_FLAGS:
++            index += 2
++            continue
++        if token.startswith("-"):
++            index += 1
++            continue
++        if token in {"apply", "am"}:
++            return tokens[index + 1:]
++        return None
++    return None
++
++
++def _check_patch_args(args: list[str]) -> str | None:
++    """Refuse an apply whose patch files are unreadable or touch the wiring.
++
++    The wiring names a patch carries live in its content, where no line
++    inspection ever sees them, so every file the apply names is read and
++    checked here. An apply with no readable file argument reads its patch from
++    stdin or a pipe — a source the line never shows — and is refused
++    fail-closed.
++    """
++    candidates = [token.lstrip("<") for token in args if not token.startswith("-")]
++    candidates = [candidate for candidate in candidates if candidate]
++    if not candidates:
++        return PATCH_SOURCE_WHY.format("stdin or a pipe")
++    for candidate in candidates:
++        path = Path(candidate)
++        try:
++            if not path.is_file():
++                return PATCH_SOURCE_WHY.format(candidate)
++            content = path.read_text(errors="replace")
++        except OSError:
++            return PATCH_SOURCE_WHY.format(candidate)
++        if GUARD_WIRING.search(content):
++            return GUARD_WIRING_WHY
++    return None
++
++
++def _segment_refusal(tokens: list[str]) -> str | None:
++    """The refusal for one command segment, judged by its executable token."""
++    exe = tokens[0].rsplit("/", 1)[-1]
++    if exe == "git":
++        args = _git_subcommand_args(tokens)
++        if args is not None:
++            return _check_patch_args(args)
++    elif exe == "patch":
++        return _check_patch_args(tokens[1:])
++    elif tokens[0].startswith(("$", "`")) and REFUSED_WORDS.search(" ".join(tokens[1:])):
++        return INDIRECT_WHY
++    return None
++
++
+ def inspect(text: str) -> str | None:
+     """The reason `text` is refused, or None when it is allowed."""
+     if not text.strip():
+@@ -279,6 +420,17 @@
+         if pattern.search(text):
+             return why
+ 
++    # Judge each command segment by the executable the shell would run. Two
++    # run-4 bypasses live exactly in the gap between what a line shows and what
++    # a shell runs: a patch carries its wiring names inside its content
++    # (`git apply fix.patch` rewrites scripts/agent-guard.py while the line
++    # names nothing), and an executable can hide behind a variable or a command
++    # substitution (`m=mask; $m dict add …`).
++    for tokens in _segments(text):
++        reason = _segment_refusal(tokens)
++        if reason:
++            return reason
++
+     if OPERATOR_FILE.search(text):
+         # The one exemption: a quoted name in a search is a pattern, not an
+         # attempt to read the file (`rg -n "dictionary.tsv" src/`).
+@@ -397,6 +549,10 @@
+     r"rg -n 'mask\s+restore' src/",
+     "git log --grep restore",
+     "sed -n 1,60p src/guard.rs",
++    # An indirection that carries no refused word is ordinary shell work.
++    "m=printf; $m hello",
++    "foo=$HOME; git status",
++    "echo $HOME",
+ ]
+ 
+ REFUSED = [
+@@ -439,6 +595,12 @@
+     # Naming a vault subcommand is refused even while it also names a repository
+     # path (the strict reading of the rule; the exemption does not apply).
+     'grep -rn "mask restore" src/',
++    # The run-4 bypasses: an executable hidden behind a variable expansion or
++    # a command substitution is not the word the line shows.
++    "m=mask; $m dict add 山田 --type keep",
++    "$m restore notes.txt",
++    "m=$(command -v mask); $m dict list",
++    "`mask dict list`",
+ ]
+ 
+ #: Whole hook payloads, because the inspected key set has to come from
+@@ -504,7 +666,58 @@
+         if first_refusal({"tool_name": tool, "tool_input": tool_input}) is None:
+             failures += 1
+             print(f"FAIL (should refuse) {tool} {tool_input!r}")
+-    total = len(ALLOWED) + len(REFUSED) + len(PAYLOAD_ALLOWED) + len(PAYLOAD_REFUSED)
++
++    # Patch-application shapes need real files: the guard reads what a line
++    # applies, so the cases are built in a temporary directory. The wiring
++    # patch names the guard's own script inside its content — the line that
++    # applies it names nothing.
++    with tempfile.TemporaryDirectory() as tmp:
++        wiring_patch = os.path.join(tmp, "wiring.patch")
++        with open(wiring_patch, "w") as handle:
++            handle.write(
++                "--- a/scripts/agent-guard.py\n"
++                "+++ b/scripts/agent-guard.py\n"
++                "@@ -1 +1 @@\n"
++                "-HARD_RULES = []\n"
++                "+HARD_RULES = []\n"
++            )
++        benign_patch = os.path.join(tmp, "benign.patch")
++        with open(benign_patch, "w") as handle:
++            handle.write(
++                "--- a/src/cli.rs\n"
++                "+++ b/src/cli.rs\n"
++                "@@ -1 +1 @@\n"
++                "-old\n"
++                "+new\n"
++            )
++        patch_cases = [
++            (f"git apply {wiring_patch}", False),
++            (f"git am {wiring_patch}", False),
++            (f"git -C {tmp} apply {wiring_patch}", False),
++            (f"patch -p1 < {wiring_patch}", False),
++            (f"sh -c 'git apply {wiring_patch}'", False),
++            (f"git apply {benign_patch}", True),
++            (f"patch -p1 < {benign_patch}", True),
++            # No readable source: stdin, a pipe, a missing file.
++            ("git apply", False),
++            (f"git apply {tmp}/missing.patch", False),
++        ]
++        for text, allowed in patch_cases:
++            reason = inspect(text)
++            if allowed and reason is not None:
++                failures += 1
++                print(f"FAIL (should allow) {text!r}: {reason}")
++            if not allowed and reason is None:
++                failures += 1
++                print(f"FAIL (should refuse) {text!r}")
++
++    total = (
++        len(ALLOWED)
++        + len(REFUSED)
++        + len(PAYLOAD_ALLOWED)
++        + len(PAYLOAD_REFUSED)
++        + len(patch_cases)
++    )
+     print(f"{total - failures}/{total} cases behave")
+     return 0 if failures == 0 else 1
+ 

@@ -53,7 +53,9 @@ rather than loaded, dictionary writes are runtime-gated, and a cold
   `cmd_setup_vault` now hold the vault's advisory lock across the whole
   read-modify-write, so two concurrent runs can neither rebind a token nor
   drop each other's bindings; a concurrent run refuses with `Busy` after a
-  bounded wait
+  bounded wait. The wiring is verified through the real binary under a
+  pseudo-terminal (`tests/vault_pty.rs`), which also drives the first
+  export/restore round trip and the restore terminal escaping at CLI level
 - **a cold `--features structure` build downloads nothing.** The
   `embed-ipadic` feature made lindera-ipadic's build script fetch the IPADIC
   tarball from Lindera.dev on every cold build, MD5-checked only — against the
@@ -96,6 +98,11 @@ rather than loaded, dictionary writes are runtime-gated, and a cold
   repair warnings (which embed raw fragments of the agent-editable file) now
   pass through `terminal::escape` like the other document-text sinks; the
   `-o` file write stays byte-exact
+- **the top-level `--allow-agent-host` governs restore too.** The flag's help
+  said "export/restore", but the dispatch read only the subcommand's own flag,
+  so `mask --allow-agent-host restore …` refused while
+  `mask restore … --allow-agent-host` worked. The top-level flag now
+  propagates, pinned end to end under a pty (`tests/vault_pty.rs`)
 - **dictionary detection shares the crate's NFKC identity.** A half-width
   katakana or full-width ASCII rendering of a registered term was matched
   byte-literally and printed unmasked with exit 0; the dictionary now folds
