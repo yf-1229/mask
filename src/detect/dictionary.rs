@@ -1,8 +1,10 @@
 //! User-attested dictionary detection layer.
 //!
 //! The dictionary holds known pseudonyms/real names discovered during
-//! operation (detection misses registered by the operator). Entries are exact
-//! matches, highest trust after rules.
+//! operation (detection misses registered by the operator). Entries match by
+//! the crate's value identity — NFKC, the same identity binding and the output
+//! gate use — so a half-width katakana or full-width ASCII rendering of a
+//! registered term is the same term. Highest trust after rules.
 //!
 //! A term carries a [`TermKind`]: `person` (mask it) or `keep` (this string is
 //! *not* sensitive — leave it visible). The keep direction is a claim the
@@ -27,7 +29,9 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::normalize::next_boundary;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::normalize::normalize_key;
 use crate::types::{Entity, EntityType, Source, BAND_EXACT};
 
 /// What a registered term asks for when it matches.
@@ -356,27 +360,117 @@ impl UserDictionary {
     }
 
     /// Occurrences of every term in `text`, longest term first, no overlap.
+    ///
+    /// Matching shares the crate's NFKC value identity with binding
+    /// (`PseudonymMap::assign`) and the output gate: the text is folded
+    /// cluster by cluster — each folded character keeps the byte range of the
+    /// original text it came from, the technique `structure`'s `nfkc_locate`
+    /// uses — and each term is folded the same way, so a width variant of a
+    /// registered term is found at the bytes the text actually has. A match
+    /// that begins or ends inside one cluster's folding covers that whole
+    /// cluster: over-masking, the fail-closed direction.
     fn find_spans(&self, text: &str) -> Vec<(usize, usize, TermKind)> {
+        let (folded, map) = fold_with_offsets(text);
+        // Byte offset of every character in `folded`, to map a match back.
+        let offsets: Vec<usize> = folded.char_indices().map(|(index, _)| index).collect();
+
         let mut found: Vec<(usize, usize, TermKind)> = Vec::new();
         let mut taken: Vec<(usize, usize)> = Vec::new();
-        for (term, kind) in &self.terms {
-            let mut start = 0usize;
-            while start <= text.len() {
-                let Some(pos) = text[start..].find(term.as_str()) else {
+
+        // Longest folded term first, so the longest rendering wins the window. On
+        // a folded tie — two spellings NFKC folds to one string — the masking
+        // direction wins over a keep: contradictory entries read fail-closed.
+        let mut terms: Vec<(TermKind, String)> = self
+            .terms
+            .iter()
+            .map(|(term, kind)| (*kind, normalize_key(term)))
+            .collect();
+        terms.sort_by(|a, b| {
+            b.1.chars()
+                .count()
+                .cmp(&a.1.chars().count())
+                .then_with(|| a.0.is_keep().cmp(&b.0.is_keep()))
+        });
+
+        for (kind, needle) in &terms {
+            // NFKC folds some characters to nothing (a soft hyphen), so a
+            // registered term can fold to an empty needle; it matches nothing.
+            if needle.is_empty() {
+                continue;
+            }
+            let needle_chars = needle.chars().count();
+            let mut from = 0usize;
+            while from < folded.len() {
+                let Some(position) = folded[from..].find(needle.as_str()) else {
                     break;
                 };
-                let idx = start + pos;
-                let span = (idx, idx + term.len());
+                let at = from + position;
+                // A UTF-8 match starts on a character boundary; map it back to the
+                // original bytes through the folding map.
+                let start_char = offsets.partition_point(|&offset| offset <= at) - 1;
+                let end_char = start_char + needle_chars;
+                let (Some(&(start, _)), Some(&(_, end))) =
+                    (map.get(start_char), map.get(end_char - 1))
+                else {
+                    break;
+                };
+                let span = (start, end);
                 if !taken.iter().any(|&(s, e)| s < span.1 && span.0 < e) {
                     taken.push(span);
                     found.push((span.0, span.1, *kind));
                 }
-                start = next_boundary(text, idx);
+                // One character past the match start, so a term can match again
+                // inside its own previous occurrence ("aa" in "aaa").
+                from = offsets.get(start_char + 1).copied().unwrap_or(folded.len());
             }
         }
         found.sort_by_key(|(start, _, _)| *start);
         found
     }
+}
+
+/// NFKC-fold `text`, keeping for every folded character the byte range of the
+/// original text it came from (the technique `structure`'s `nfkc_locate`
+/// uses, extended to characters that compose across a character boundary).
+///
+/// Characters are folded one cluster at a time: a character that composes or
+/// reorders with the cluster before it — a half-width voiced sound mark
+/// (`ﾊﾞ` folds to `バ`, not `ハ` + a loose mark), a Hangul jamo, a combining
+/// mark — is folded together with that cluster, so the folded text is the
+/// same string `normalize_key` produces for the whole text and a width
+/// variant of a registered term is found in any of its renderings.
+fn fold_with_offsets(text: &str) -> (String, Vec<(usize, usize)>) {
+    // (original string, its folding, original byte range)
+    let mut clusters: Vec<(String, String, (usize, usize))> = Vec::new();
+    for (index, ch) in text.char_indices() {
+        let end = index + ch.len_utf8();
+        let piece: String = ch.to_string().nfkc().collect();
+        let interacts = match clusters.last() {
+            Some((orig, folded, _)) => {
+                let mut combined = orig.clone();
+                combined.push(ch);
+                normalize_key(&combined) != format!("{folded}{piece}")
+            }
+            None => false,
+        };
+        if interacts {
+            let (orig, folded, range) = clusters.last_mut().expect("checked above");
+            orig.push(ch);
+            *folded = normalize_key(orig);
+            range.1 = end;
+        } else {
+            clusters.push((ch.to_string(), piece, (index, end)));
+        }
+    }
+    let mut folded = String::new();
+    let mut map = Vec::new();
+    for (_, cluster, range) in &clusters {
+        for ch in cluster.chars() {
+            folded.push(ch);
+            map.push(*range);
+        }
+    }
+    (folded, map)
 }
 
 /// True when `span` lies entirely inside one of `regions`.

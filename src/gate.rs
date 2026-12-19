@@ -159,9 +159,27 @@ fn hits<'a>(hay: &str, candidates: &'a [String]) -> Vec<(usize, &'a String)> {
 /// Returns one hit per offending value per output, with the first line it was
 /// found on: a value repeated twenty times is one finding, not twenty.
 pub fn scan(output: &str, text: &str, values: &[String]) -> Vec<GateHit> {
+    scan_with_min_len(output, text, values, MIN_VALUE_LEN)
+}
+
+/// [`scan`] with an explicit minimum value length.
+///
+/// The ordinary-mode floor ([`MIN_VALUE_LEN`]) guards prose matching from
+/// noise — single characters match everywhere — but a mode whose bindings can
+/// legitimately be one character long (structure mode masks one-kanji nouns
+/// and lone digits, and pushes every bound value here whatever its length)
+/// needs the floor lowered to 1, so a bound value never goes unsearched.
+/// Existing call sites keep [`scan`]'s behaviour; this variant exists for the
+/// mode that needs the stricter floor.
+pub fn scan_with_min_len(
+    output: &str,
+    text: &str,
+    values: &[String],
+    min_value_len: usize,
+) -> Vec<GateHit> {
     let candidates: Vec<String> = values
         .iter()
-        .filter(|value| value.chars().count() >= MIN_VALUE_LEN)
+        .filter(|value| value.chars().count() >= min_value_len)
         .cloned()
         .collect();
     if candidates.is_empty() {
@@ -359,6 +377,35 @@ mod tests {
     fn full_and_half_width_variants_collapse() {
         let hits = scan("out.txt", "ＡＢＣ１２３", &values(&["ABC123"]));
         assert_eq!(hits.len(), 1, "{hits:?}");
+    }
+
+    #[test]
+    fn an_explicit_floor_of_one_searches_single_character_values() {
+        // The run-4 finding: structure mode binds one-character values (a
+        // one-kanji noun, a lone digit) and pushes them here whatever their
+        // length, but the default floor never searched for them, so a bound
+        // value observably survived. The variant with an explicit floor of 1
+        // closes that; the default `scan` keeps its ordinary-mode behaviour.
+        let single = values(&["案"]);
+        let text = "⟦その他名詞1⟧案";
+        assert!(
+            scan("out.txt", text, &single).is_empty(),
+            "the default floor still skips single-character values"
+        );
+        let hits = scan_with_min_len("out.txt", text, &single, 1);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 1);
+        // The explicit floor is the only difference.
+        assert_eq!(
+            scan_with_min_len("out.txt", text, &single, MIN_VALUE_LEN),
+            scan("out.txt", text, &single)
+        );
+        // A multi-character value behaves the same under both.
+        let many = values(&["山田太郎"]);
+        assert_eq!(
+            scan_with_min_len("out.txt", "山田太郎", &many, 1),
+            scan("out.txt", "山田太郎", &many)
+        );
     }
 
     #[test]

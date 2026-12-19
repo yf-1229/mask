@@ -93,15 +93,15 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
-use lindera::dictionary::load_dictionary;
 use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 
+mod ipadic;
 pub mod kana;
 mod table;
 
@@ -220,6 +220,11 @@ pub struct MaskedText {
     pub counts: BTreeMap<String, usize>,
     /// NFKC-normalized raw values this run bound, for the value gate.
     pub values: Vec<String>,
+    /// Byte ranges of the tokens this run wrote (brackets included), in
+    /// `text`'s coordinates. The gates exempt exactly these ranges — never
+    /// `⟦…⟧` pairs re-derived from the text, which the untrusted document
+    /// can supply to blind them.
+    pub regions: Vec<(usize, usize)>,
 }
 
 /// A maskable noun the masker failed to cover, located by line.
@@ -286,12 +291,15 @@ pub struct StructureMasker {
 }
 
 impl StructureMasker {
-    /// Load the embedded IPADIC dictionary.
+    /// Load the IPADIC dictionary.
     ///
     /// Fails closed: no dictionary means no output, never a pass-through.
+    /// The source is the vendored files embedded at compile time, or the
+    /// runtime directory named by `MASK_STRUCTURE_DICTIONARY` when the
+    /// vendored files are not part of the build (see `ipadic`).
     pub fn new(capacity: u32, table: TypeTable) -> Result<Self> {
-        let dictionary = load_dictionary("embedded://ipadic")
-            .map_err(|e| anyhow!("structure mode: cannot load the embedded dictionary: {e}"))?;
+        let dictionary = ipadic::load()
+            .map_err(|e| anyhow!("structure mode: cannot load the IPADIC dictionary: {e}"))?;
         let segmenter = Segmenter::new(Mode::Normal, dictionary, None);
         Ok(StructureMasker {
             segmenter,
@@ -408,17 +416,37 @@ impl StructureMasker {
         let mut pseudonyms = NounPseudonyms::new(self.capacity);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut values: Vec<String> = Vec::new();
-        let text = self.mask_with(text, spans, &mut pseudonyms, &mut counts, &mut values)?;
+        // No gate runs over this entrance, so the tracked token regions are
+        // kept on the result for the caller's own gates rather than discarded.
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        let text = self.mask_with(
+            text,
+            spans,
+            &mut pseudonyms,
+            &mut counts,
+            &mut values,
+            &mut regions,
+        )?;
         Ok(MaskedText {
             text,
             counts,
             values,
+            regions,
         })
     }
 
     /// Apply spans to `text`, accumulating into the caller's table, counters
     /// and bound-value list. The same pseudonym table is threaded through the
     /// gate passes, so one value keeps one token across the whole run.
+    ///
+    /// `regions` carries the byte ranges of the tokens *this run* wrote, in
+    /// `text`'s coordinates on the way in and in the returned string's on the
+    /// way out. Tracking them (rather than re-deriving `⟦…⟧` pairs from the
+    /// text) is what lets a gate tell mask's own tokens apart from bracket
+    /// pairs the untrusted document supplied. A tracked region that intersects
+    /// a span this pass replaces is dropped, not mapped: its interior bytes no
+    /// longer exist as they were, and an untracked region fails closed — the
+    /// gates scan what remains instead of exempting it.
     fn mask_with(
         &self,
         text: &str,
@@ -426,19 +454,52 @@ impl StructureMasker {
         pseudonyms: &mut NounPseudonyms,
         counts: &mut BTreeMap<String, usize>,
         values: &mut Vec<String>,
+        regions: &mut Vec<(usize, usize)>,
     ) -> Result<String> {
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0usize;
+        let mut written: Vec<(usize, usize)> = Vec::new();
+        let mut surviving: Vec<(usize, usize)> = Vec::new();
+        let mut pending = regions.iter().peekable();
         for span in spans {
+            // The verbatim chunk [cursor, span.start): tracked regions fully
+            // inside it keep their identity, shifted by the tokens written so
+            // far; any region touching the chunk's edges or the replaced span
+            // is dropped (see the doc comment).
+            let chunk_out = out.len();
             out.push_str(&text[cursor..span.start]);
+            while let Some(&&(start, end)) = pending.peek() {
+                if end <= cursor {
+                    pending.next();
+                    continue;
+                }
+                if start >= span.start {
+                    break;
+                }
+                if start >= cursor && end <= span.start {
+                    surviving.push((chunk_out + (start - cursor), chunk_out + (end - cursor)));
+                }
+                pending.next();
+            }
             let raw = &text[span.start..span.end];
             let token = pseudonyms.assign(&span.label, raw)?;
+            let token_start = out.len();
             out.push_str(&token);
+            written.push((token_start, out.len()));
             *counts.entry(span.label.clone()).or_insert(0) += 1;
             values.push(normalize_key(raw));
             cursor = span.end;
         }
+        let chunk_out = out.len();
         out.push_str(&text[cursor..]);
+        for &(start, end) in pending {
+            if start >= cursor {
+                surviving.push((chunk_out + (start - cursor), chunk_out + (end - cursor)));
+            }
+        }
+        surviving.extend(written);
+        surviving.sort_unstable();
+        *regions = surviving;
         Ok(out)
     }
 
@@ -447,9 +508,19 @@ impl StructureMasker {
     /// This is the mode's own positive control: the tokenizer that did the
     /// masking re-reads the result, so a span the masker skipped appears here
     /// as a refusal instead of a silent miss.
-    pub fn noun_leaks(&self, masked_text: &str) -> Result<Vec<NounLeak>> {
+    ///
+    /// `regions` are the byte ranges of the tokens the run wrote (carried on
+    /// [`MaskedText`]): the exemption is granted to mask's own tokens only.
+    /// Deriving them from the text instead would let a document-supplied
+    /// `⟦…⟧` pair exempt its own content from this gate (the run-4 finding
+    /// structure-document-brackets-blind-kana-gate).
+    pub fn noun_leaks(
+        &self,
+        masked_text: &str,
+        regions: &[(usize, usize)],
+    ) -> Result<Vec<NounLeak>> {
         Ok(self
-            .maskable_outside_tokens(masked_text)?
+            .maskable_outside_tokens(masked_text, regions)?
             .into_iter()
             .map(|(start, _, label)| NounLeak {
                 line: line_of(masked_text, start),
@@ -459,8 +530,11 @@ impl StructureMasker {
     }
 
     /// The leaking spans themselves, for the gate's fixpoint pass.
-    fn maskable_outside_tokens(&self, masked_text: &str) -> Result<Vec<(usize, usize, String)>> {
-        let regions = token_regions(masked_text);
+    fn maskable_outside_tokens(
+        &self,
+        masked_text: &str,
+        regions: &[(usize, usize)],
+    ) -> Result<Vec<(usize, usize, String)>> {
         let mut tokens = self
             .segmenter
             .segment(Cow::Borrowed(masked_text))
@@ -539,8 +613,18 @@ pub fn run(
     let mut pseudonyms = NounPseudonyms::new(masker.capacity);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut values: Vec<String> = Vec::new();
-    let mut masked_text =
-        masker.mask_with(text, &spans, &mut pseudonyms, &mut counts, &mut values)?;
+    // The byte ranges of the tokens this run writes, tracked across every
+    // pass so the gates can tell mask's own tokens apart from `⟦…⟧` pairs
+    // the document supplied.
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut masked_text = masker.mask_with(
+        text,
+        &spans,
+        &mut pseudonyms,
+        &mut counts,
+        &mut values,
+        &mut regions,
+    )?;
 
     // The noun gate is a fixpoint, not a single check. Masking a span can
     // change the part of speech of its neighbour (`⟦数…⟧件`: 件 stops being a
@@ -549,11 +633,11 @@ pub fn run(
     // refusing would make the mode unusable on its own transformations. A
     // bounded number of passes, and a refusal when it does not settle.
     let mut leaks = drop_kept(
-        masker.maskable_outside_tokens(&masked_text)?,
+        masker.maskable_outside_tokens(&masked_text, &regions)?,
         &kept_windows(registered, &masked_text),
     );
     let mut kana = drop_kept(
-        kana_leaks_of(&masked_text),
+        kana_leaks_of(&masked_text, &regions),
         &kept_windows(registered, &masked_text),
     );
     let mut kana_masked = 0usize;
@@ -581,17 +665,71 @@ pub fn run(
             &mut pseudonyms,
             &mut counts,
             &mut values,
+            &mut regions,
         )?;
         // Located again on the current text: masking shifts offsets, and a
         // window is only kept where the term actually survived.
         let keeps = kept_windows(registered, &masked_text);
-        leaks = drop_kept(masker.maskable_outside_tokens(&masked_text)?, &keeps);
-        kana = drop_kept(kana_leaks_of(&masked_text), &keeps);
+        leaks = drop_kept(
+            masker.maskable_outside_tokens(&masked_text, &regions)?,
+            &keeps,
+        );
+        kana = drop_kept(kana_leaks_of(&masked_text, &regions), &keeps);
     }
 
-    let value_hits = gate::scan("structure", &masked_text, &values);
+    // The floor is 1 here, not the ordinary-mode MIN_VALUE_LEN: structure mode
+    // binds one-character values (a one-kanji noun, a lone digit) and pushes
+    // every bound value into `values` whatever its length, and invariant 1 is
+    // that no bound value survives — so a bound value must never go unsearched
+    // (the run-4 finding structure-value-gate-skips-single-character-spans:
+    // '案案' used to print '⟦その他名詞…⟧案' with exit 0). The noise floor
+    // stays in ordinary mode, where single characters match everywhere.
+    //
+    // The scan reads the text outside the tokens ([`outside_tokens`]): a
+    // token's interior is its label and random suffix, not text — the claim
+    // the canary has made since it started stripping ⟦…⟧ — and a one-character
+    // digit value would otherwise match inside a suffix and fire the digit-edge
+    // rule on mask's own pseudonym. A value straddling a token cannot match
+    // across the kept brackets either.
+    let mut value_hits = gate::scan_with_min_len(
+        "structure",
+        &outside_tokens(&masked_text, &regions),
+        &values,
+        1,
+    );
+    // A token's label is type vocabulary, never a value — but a configured
+    // label that normalizes to a value this run bound would print that value
+    // verbatim inside ⟦…⟧ (the run-4 finding
+    // structure-token-label-reproduces-value-and-gate-excuses-it: with
+    // types=["ABC"] and a bound value ABC, the output carried '⟦ABCyrpfs78t⟧'
+    // with exit 0, the gate's whole-word rule excusing the value flanked by
+    // the suffix's word characters). The value gate cannot see token interiors
+    // — they are mask's own pseudonyms — so the collision is checked here,
+    // against the labels this run actually used. A collision refuses the output
+    // rather than printing the value.
+    let mut checked_labels: Vec<String> = Vec::new();
+    for ((label, _), suffix) in &pseudonyms.bound {
+        let normalized = normalize_key(label);
+        if normalized.is_empty() || checked_labels.contains(&normalized) {
+            continue;
+        }
+        checked_labels.push(normalized.clone());
+        if !values.contains(&normalized) {
+            continue;
+        }
+        let token_text = token(label, suffix);
+        let line = masked_text
+            .find(&token_text)
+            .map(|at| line_of(&masked_text, at))
+            .unwrap_or(1);
+        value_hits.push(gate::GateHit {
+            output: "structure".to_string(),
+            line,
+            value_sha256_prefix: gate::hash_prefix(normalized.as_bytes()),
+        });
+    }
     let noun_leaks = if value_hits.is_empty() && !leaks.is_empty() {
-        masker.noun_leaks(&masked_text)?
+        masker.noun_leaks(&masked_text, &regions)?
     } else {
         // A surviving value already refuses the output; re-parsing would only
         // add noise to the report.
@@ -618,6 +756,7 @@ pub fn run(
             text: masked_text,
             counts,
             values,
+            regions,
         },
         value_hits,
         noun_leaks,
@@ -633,12 +772,16 @@ pub fn run(
 
 /// Unexplainable kana runs still standing in the output.
 ///
-/// Runs whose start lies inside a mask token are dropped: a label may itself
-/// contain kana (`types = [...]` is operator input), and masking the token that
-/// carries it would be nonsense. The bracket characters are not hiragana, so a
-/// run never straddles a token boundary.
-fn kana_leaks_of(masked_text: &str) -> Vec<(usize, usize, String)> {
-    let regions = token_regions(masked_text);
+/// Runs whose start lies inside a token *this run wrote* are dropped: a label
+/// may itself contain kana (`types = [...]` is operator input), and masking
+/// the token that carries it would be nonsense. The bracket characters are not
+/// hiragana, so a run never straddles a token boundary.
+///
+/// The regions come from the run's own tracking, not from re-reading `⟦…⟧`
+/// pairs out of the text: a document that wraps a kana name in its own
+/// brackets used to exempt that name from this gate (the run-4 finding
+/// structure-document-brackets-blind-kana-gate).
+fn kana_leaks_of(masked_text: &str, regions: &[(usize, usize)]) -> Vec<(usize, usize, String)> {
     kana::violations(masked_text)
         .into_iter()
         .filter(|(start, _, _)| {
@@ -855,8 +998,28 @@ impl Structurer {
         )
     }
 
+    /// The most a structurer answer may hold: a noun list, not a document.
+    /// A cap breach is treated as "did not answer" — the run refuses rather
+    /// than buffer whatever the pipe delivers (the run-4 finding
+    /// structure-structurer-output-collection-unbounded: a grandchild
+    /// streaming into the held pipe drove peak RSS to 404 MB with no cap).
+    const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
     /// Run the command with the question on stdin; `None` on any failure,
     /// including the timeout (the child is killed).
+    ///
+    /// The deadline governs the *whole* interaction — handing over the
+    /// question, the child's lifetime, and collecting its answer — not only
+    /// the wait loop. Two run-4 findings lived in the gap: the question was
+    /// written with a blocking `write_all` *before* the deadline existed
+    /// (structure-structurer-timeout-does-not-cover-stdin-write: a structurer
+    /// that never reads stdin blocked the parent past its configured timeout),
+    /// and the answer was collected with `wait_with_output` *after* the loop,
+    /// reading the pipe to EOF with no bound in time or bytes
+    /// (structure-structurer-output-collection-unbounded: a grandchild holding
+    /// the pipe open kept the run alive ~4 s past its own deadline). The write
+    /// and the read now happen on helper threads, and the one loop below polls
+    /// the child, the answer channel and the clock together.
     fn ask(&self, question: &str) -> Option<String> {
         let (program, args) = self.argv.split_first()?;
         let mut child = Command::new(program)
@@ -866,30 +1029,96 @@ impl Structurer {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // A structurer that closes stdin early is answering from its own
-            // args; a write error is not fatal on its own.
-            let _ = stdin.write_all(question.as_bytes());
-        }
         let deadline = Instant::now() + Duration::from_secs_f64(self.timeout_seconds.max(0.1));
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
+
+        // The writer thread: a structurer that never reads stdin must not block
+        // the parent past the deadline. A write error (the child closed stdin
+        // early, answering from its own args) is not fatal on its own. The
+        // thread is detached: when the child is killed the pipe closes and the
+        // write fails, ending it.
+        let question = question.as_bytes().to_vec();
+        if let Some(mut stdin) = child.stdin.take() {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&question);
+            });
+        }
+
+        // The reader thread: stdout is collected into a capped buffer. `None`
+        // on the channel means the cap was breached; a disconnected channel
+        // with no message means the reader died, which also fails closed.
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<Option<String>>();
+        if let Some(mut stdout) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match stdout.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buffer.extend_from_slice(&chunk[..n]);
+                            if buffer.len() > Self::MAX_ANSWER_BYTES {
+                                let _ = answer_tx.send(None);
+                                return;
+                            }
+                        }
+                        Err(_) => break,
+                    }
                 }
-                Ok(None) | Err(_) => {
+                let _ = answer_tx.send(Some(String::from_utf8_lossy(&buffer).to_string()));
+            });
+        }
+
+        // One loop, one deadline: the child's exit, the answer's arrival and
+        // the clock are polled together. A grandchild holding the pipe open
+        // after the child exited cannot extend the run past the deadline, and
+        // a child that exits without draining its stdout cannot either.
+        let mut answer: Option<String> = None;
+        let mut reader_gone = false;
+        let status = loop {
+            if answer.is_none() && !reader_gone {
+                match answer_rx.try_recv() {
+                    Ok(Some(text)) => answer = Some(text),
+                    Ok(None) => {
+                        // The answer cap was breached: refuse now rather than
+                        // waiting out the deadline — a streamer must not cost
+                        // the full timeout, and must never be buffered whole.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => reader_gone = true,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            let exited = match child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => None,
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
+            };
+            if let Some(status) = exited {
+                if answer.is_some() || reader_gone {
+                    break status;
+                }
+                // The child exited but its stdout has not drained yet: a
+                // grandchild may still hold the pipe. Wait for the reader, but
+                // not past the deadline.
             }
-        }
-        let output = child.wait_with_output().ok()?;
-        if !output.status.success() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let answer = answer?;
+        if !status.success() {
             return None;
         }
-        Some(String::from_utf8_lossy(&output.stdout).to_string())
+        Some(answer)
     }
 }
 
@@ -1371,20 +1600,28 @@ fn random_suffix() -> String {
 
 // --- helpers -----------------------------------------------------------------
 
-/// Byte ranges of `⟦…⟧` tokens (inclusive of the brackets).
-fn token_regions(text: &str) -> Vec<(usize, usize)> {
-    let mut regions = Vec::new();
-    let mut open: Option<usize> = None;
-    for (index, ch) in text.char_indices() {
-        if ch == TOKEN_OPEN {
-            open = Some(index);
-        } else if ch == TOKEN_CLOSE {
-            if let Some(start) = open.take() {
-                regions.push((start, index + ch.len_utf8()));
-            }
-        }
+/// The text with every tracked token's interior removed, the brackets kept.
+///
+/// The value gate scans this rather than the raw masked text: a token's
+/// interior is its label and random suffix — mask's own pseudonym, not text
+/// the document wrote — and a one-character bound value (a lone digit) would
+/// otherwise match inside a suffix and fire the gate on mask's own output.
+/// Only the regions `mask_with` tracked are blanked, so `⟦…⟧` pairs the
+/// document supplied stay fully visible to the scan; keeping the brackets
+/// means a value cannot match *across* a token either (`山⟦…⟧田` does not read
+/// as `山田`), and no token contains a newline, so the line numbers the gate
+/// reports are the masked text's own.
+fn outside_tokens(text: &str, regions: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for &(start, end) in regions {
+        out.push_str(&text[cursor..start]);
+        out.push(TOKEN_OPEN);
+        out.push(TOKEN_CLOSE);
+        cursor = end;
     }
-    regions
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// 1-based line number of a byte offset.
@@ -1527,7 +1764,10 @@ mod tests {
         assert!(masked.text.contains("⟦人名"));
         assert!(masked.text.contains("さん"));
         assert!(!masked.text.contains("山田太郎"));
-        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+        assert!(masker
+            .noun_leaks(&masked.text, &masked.regions)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1559,7 +1799,10 @@ mod tests {
             "{}",
             masked.text
         );
-        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+        assert!(masker
+            .noun_leaks(&masked.text, &masked.regions)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1574,7 +1817,10 @@ mod tests {
         );
         assert!(!masked.text.contains('区'), "{}", masked.text);
         assert!(!masked.text.contains('市'), "{}", masked.text);
-        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+        assert!(masker
+            .noun_leaks(&masked.text, &masked.regions)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1586,7 +1832,10 @@ mod tests {
         assert!(!masked.text.contains("価格"));
         // 見直す is a verb: the frame the analysis needs stays.
         assert!(masked.text.contains("見直す"));
-        assert!(masker.noun_leaks(&masked.text).unwrap().is_empty());
+        assert!(masker
+            .noun_leaks(&masked.text, &masked.regions)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1624,7 +1873,8 @@ mod tests {
     fn a_skipped_noun_is_reported_not_ignored() {
         let masker = masker();
         // Hand-made output with the noun left bare: the re-parse must see it.
-        let leaks = masker.noun_leaks("顧客の要望です。").unwrap();
+        // No tokens were written, so no region is exempt.
+        let leaks = masker.noun_leaks("顧客の要望です。", &[]).unwrap();
         assert!(!leaks.is_empty());
     }
 

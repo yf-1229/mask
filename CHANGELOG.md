@@ -4,6 +4,103 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
+### Security — the fourth audit, closed fail-closed
+
+Every confirmed finding of the run-4 audit that this code could fix is fixed
+here. The guarantees that changed, stated plainly: **a bound value never goes
+unsearched, a gate exempts only what mask itself wrote, the structurer's
+timeout governs the whole interaction, a config in a checkout is refused
+rather than loaded, dictionary writes are runtime-gated, and a cold
+`--features structure` build downloads nothing.**
+
+- **a bound value never goes unsearched.** Structure mode binds one-character
+  values (a one-kanji noun, a lone digit) but the value gate's `MIN_VALUE_LEN`
+  floor never searched for them, so `案案` printed `⟦その他名詞…⟧案` with exit 0.
+  The gate now scans with a floor of 1 over the text outside mask's own
+  tokens — token interiors are blanked from the *tracked* ranges `mask_with`
+  records, so a suffix digit cannot fire the gate on mask's own pseudonym and
+  a document-supplied `⟦…⟧` cannot hide a surviving value either
+- **a gate exempts only what mask wrote.** The kana and noun gates re-derived
+  their token regions from the text, so a document that wrapped a name in its
+  own `⟦…⟧` exempted that name (`⟦ひかる⟧` printed verbatim, exit 0). The
+  regions now come from the run's own tracking, threaded through every
+  fixpoint pass
+- **a token label never prints a bound value.** A configured label that
+  normalizes to a value the run bound (`types = ["ABC"]` with a bound `ABC`)
+  printed that value verbatim inside `⟦ABC…⟧`, excused by the gate's
+  whole-word rule. The collision now refuses the output
+- **the structurer's timeout governs the whole interaction.** The question was
+  written with a blocking `write_all` before the deadline existed, and the
+  answer was collected with `wait_with_output` after the loop — a structurer
+  that never reads stdin hung the run past its timeout, and a grandchild
+  holding the stdout pipe kept it alive (or streamed 404 MB into it) with no
+  bound. Write and read now happen on helper threads inside one deadline, the
+  answer is capped at 64 KiB, and a cap breach refuses at once
+- **a project type file is a small regular file or a refusal.** The
+  working-directory `mask.types.toml` was read through symlinks with no size
+  bound (a link to /dev/zero hung the command at ~1 GB/s). It is now lstat-ed,
+  size-capped at 64 KiB, re-judged on the open descriptor and read through a
+  cap
+- **a config in the working directory is refused, not loaded.** A config an
+  agent planted in a checkout chose the dictionary (its `keep` lines leave
+  real values visible, invisible to the output gate) and the judge command
+  (which receives real values on stdin). The refusal names the migration path:
+  `--config <path>` explicitly, or `mask setup` outside the checkout
+- **dictionary writes are runtime-gated.** `mask dict add` had no
+  `refuse_agent_host` call, leaving the repository hook as the only control on
+  a write that can flip a term to `keep` and unmask it in every later run
+- **two vault commands never interleave.** `cmd_export`, `cmd_restore` and
+  `cmd_setup_vault` now hold the vault's advisory lock across the whole
+  read-modify-write, so two concurrent runs can neither rebind a token nor
+  drop each other's bindings; a concurrent run refuses with `Busy` after a
+  bounded wait
+- **a cold `--features structure` build downloads nothing.** The
+  `embed-ipadic` feature made lindera-ipadic's build script fetch the IPADIC
+  tarball from Lindera.dev on every cold build, MD5-checked only — against the
+  documented no-network promise. The dictionary is now vendored as compiled
+  files under `packaging/vendor/ipadic/` (sha256-pinned, verified by a test
+  over the embedded bytes), both lindera crates are pinned to `=6.2.0`, and a
+  cold `--offline --locked` build was verified to succeed and mask correctly
+- **the audit report matches the masking.** `detect` subtracted keep windows
+  before the merge while `explain` subtracted after, so `mask check --explain`
+  reported spans that were not masked and omitted spans that were; both now
+  share one `accepted` function
+- **overlapping suspect spans never panic.** Stacked honorifics (`丼丼君様`)
+  handed overlapping spans to the replacement slicing and aborted the process
+  with exit 101; the suspect extension re-runs the overlap merge, and
+  `apply_replacements` merges overlaps into their union as defense in depth
+- **the judge's answer is read only where it is claimed.** Three
+  claiming-looking positions (the word after a separator on any line, a
+  quoted or bulleted line, the first ASCII run mid-line) read `Reject` before
+  the line naming the actual verdict, dropping the span and printing the real
+  value with exit 0. Verdicts are read only from a verdict label, a line
+  opening with the word, or a JSON member — and conflicting claims fail closed
+  to ambiguous
+- **the export destination is the path that is written.** Validation judged a
+  lexically normalized spelling while the kernel resolved symlinks before
+  `..`, so `link/../out` could land the working copy inside the source tree
+  and overwrite originals with no `--force`. A `..` component is refused
+  outright and the destination controls re-run against the kernel-resolved
+  root; every written name is re-checked against the final bindings before
+  the report goes out
+- **export temp files are private from creation.** The mode-600 contract was
+  enforced only after write+fsync, leaving a group/other-readable window over
+  the bytes; the mode is now set on the creation handle, and a destination
+  directory this run creates is placed at 0700
+- **the agent-host gate survives re-parenting.** Orphaning a command onto a
+  subreaper (`setsid -f` → `systemd --user`) made the ancestry walk report
+  `Proven`; a re-parented link (a parent that started after its child, or a
+  chain reaching init with no terminal session in it) is now `Unproven`, and a
+  surviving terminal never vouches for a reset chain
+- **restore prints text, not terminal commands.** The restored text and the
+  repair warnings (which embed raw fragments of the agent-editable file) now
+  pass through `terminal::escape` like the other document-text sinks; the
+  `-o` file write stays byte-exact
+- **dictionary detection shares the crate's NFKC identity.** A half-width
+  katakana or full-width ASCII rendering of a registered term was matched
+  byte-literally and printed unmasked with exit 0; the dictionary now folds
+  text and terms the same way binding and the gate do
+
 ### New — the dictionary's other direction: `keep`
 
 `dictionary.tsv` used to answer one question: mask this. A term typed `keep`
@@ -36,9 +133,11 @@ predicate frame. "Is this a noun?" is closed, so the judgement moves to part of
 speech and the output can be re-checked by machine.
 
 - **A build feature, not a flag**: `--features structure` adds a pure-Rust
-  segmenter (Lindera with an embedded IPADIC dictionary) — no model download, no
-  runtime. A build without it answers `error: this build has no structure mode`
-  and exits 1 rather than masking less
+  segmenter (Lindera + IPADIC). Builds from this repository embed the vendored
+  dictionary (`packaging/vendor/ipadic/`, sha256-pinned) — no model download,
+  no network, no runtime; packages without it load the directory named by
+  `MASK_STRUCTURE_DICTIONARY`. A build without the feature answers
+  `error: this build has no structure mode` and exits 1 rather than masking less
 - **Kept on purpose**: predicates and their noun stems (`退院` `解雇` `確認`),
   demonstratives, suffixes and non-independent nouns (`さん` `こと`), and
   adverbs-as-nouns (`来週`). A place suffix now joins the name it belongs to, so

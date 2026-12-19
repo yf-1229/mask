@@ -154,15 +154,20 @@ AI that gets a second opinion on ambiguous candidates.
   human's deliberate choice
 - **An agent told to do operator work, or one that detaches from a terminal.**
   Nothing here distinguishes "the human asked for the table" from "the agent
-  decided to". A process that re-parents itself *and* drops its controlling
-  terminal is refused as unproven, but a detached process that keeps a terminal
-  — and any `--allow-agent-host` a human agreed to — passes. `AGENTS.md` and
-  `scripts/agent-guard.sh` make the boundary explicit for coding agents working
-  in this repository; they are a contract plus a hook, not a sandbox
+  decided to". A process that re-parents itself is refused as unproven — the
+  walk compares parent and child start times and treats a chain that reaches
+  init with no live terminal session in it as reset — and a terminal that
+  survived the detachment was inherited, not earned, so it vouches for
+  nothing. Any `--allow-agent-host` a human agreed to still passes. `AGENTS.md`
+  and `scripts/agent-guard.sh` make the boundary explicit for coding agents
+  working in this repository; they are a contract plus a hook, not a sandbox
 - **Anything running as your user.** A process with your uid can read your
   dictionary and your vault file if it decides to. Keeping the config out of the
   checkout (`~/.config/mask`, mode 600) raises the cost and closes the accidental
-  paths; it is not an isolation boundary
+  paths; it is not an isolation boundary. A config file sitting in the working
+  directory is refused outright (the refusal names the migration path), because
+  a checkout is where an agent writes and a planted config chooses the
+  dictionary and the judge command
 
 ## AI agents work on the code, not on the vault
 

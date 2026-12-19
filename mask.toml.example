@@ -61,8 +61,10 @@ capacity = 256     # entities one command can bind before it refuses more. Going
 [structure]
 # Structure mode: `mask structure` masks EVERY noun and keeps the predicate
 # frame, instead of looking for PII. Read only by that command, and only in a
-# build with `--features structure` (Lindera + an embedded IPADIC dictionary,
-# pure Rust, no model download).
+# build with `--features structure` (Lindera + IPADIC, pure Rust). Builds from
+# the repository embed the vendored dictionary (packaging/vendor/ipadic/, no
+# download); packages without it read the directory named by the
+# MASK_STRUCTURE_DICTIONARY environment variable.
 #
 # Why it exists: "is this a noun?" is a closed morphological question a
 # deterministic segmenter can answer, while "is this PII?" is an open one no

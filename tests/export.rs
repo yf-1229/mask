@@ -386,3 +386,218 @@ fn restore_and_export_refuse_an_agents_shell() {
         "{stderr}"
     );
 }
+
+/// Regression: the destination was validated on a lexically normalized
+/// spelling but created and written through the kernel's resolution, which
+/// expands a symlinked component *before* applying `..` — the opposite order.
+/// `link/../out` (with `link` -> `src/sub`) was validated as `<root>/out` but
+/// written as `<src>/out`, silently replacing source files with no `--force`
+/// while the report claimed the source was untouched. A `..` in the
+/// destination spelling is now refused outright, and the destination controls
+/// are re-run against the kernel-resolved root.
+#[cfg(unix)]
+#[test]
+fn refuses_a_destination_spelled_through_a_symlinked_component_and_parent_dir() {
+    let root = tree("export-dst-parent-dir");
+    let src = root.join("raw");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(src.join("out")).unwrap();
+    std::fs::write(src.join("note.txt"), "hello world\n").unwrap();
+    std::fs::write(src.join("out/note.txt"), "ORIGINAL\n").unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(src.join("sub"), &link).unwrap();
+
+    let mut session = session();
+    let error = export_tree(
+        &mut session,
+        &src,
+        &root.join("link/../out"),
+        &ExportOptions::default(),
+    )
+    .expect_err("a '..' after a symlinked component is refused");
+    let message = format!("{error:#}");
+    assert!(message.contains(".."), "{message}");
+
+    // The source tree is untouched and nothing was created anywhere: not at
+    // the kernel-resolved target inside the source, not at the lexical one.
+    assert_eq!(
+        std::fs::read_to_string(src.join("out/note.txt")).unwrap(),
+        "ORIGINAL\n"
+    );
+    assert_eq!(std::fs::read_dir(src.join("out")).unwrap().count(), 1);
+    assert!(
+        !root.join("out").exists(),
+        "the lexical target was never created"
+    );
+}
+
+/// A `..` in the destination spelling is refused even when nothing symlinked
+/// is involved: the kernel and the lexical normalizer apply it in different
+/// orders whenever any component on the way is a symlink, and the export
+/// cannot tell which world it is in from the spelling alone.
+#[test]
+fn refuses_a_destination_spelling_that_contains_a_parent_dir_component() {
+    let root = tree("export-dst-dotdot");
+    let src = root.join("raw");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), "hello\n").unwrap();
+
+    let mut session = session();
+    let error = export_tree(
+        &mut session,
+        &src,
+        &root.join("work/../work2"),
+        &ExportOptions::default(),
+    )
+    .expect_err("a '..' component is refused");
+    assert!(format!("{error:#}").contains(".."), "{error:#}");
+    assert!(!root.join("work").exists());
+    assert!(!root.join("work2").exists());
+}
+
+/// The working copy's stated contract is owner-only: mode-600 files, and
+/// directories this run creates at mode 0700 — from the moment of creation,
+/// not as a chmod after the bytes are on disk.
+#[cfg(unix)]
+#[test]
+fn created_files_and_directories_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tree("export-modes");
+    let src = root.join("raw");
+    let dst = root.join("work");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("note.txt"), "山田太郎\n").unwrap();
+    std::fs::write(src.join("sub/list.txt"), "hello\n").unwrap();
+
+    let mut session = session();
+    export_tree(&mut session, &src, &dst, &ExportOptions::default()).expect("exports");
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dst.join("note.txt")), 0o600, "files are owner-only");
+    assert_eq!(mode(&dst.join("sub/list.txt")), 0o600);
+    assert_eq!(
+        mode(&dst),
+        0o700,
+        "a destination this run creates is mode 0700"
+    );
+    assert_eq!(
+        mode(&dst.join("sub")) & 0o077,
+        0,
+        "a created subdirectory owes nothing to group/other"
+    );
+}
+
+/// Regression: the temp file used to be created at the umask mode and chmodded
+/// 600 only after write+fsync, leaving the payload group/other readable for
+/// the whole window. A watcher stats every temp file mid-write; not one
+/// sample may carry a group/other bit.
+#[cfg(unix)]
+#[test]
+fn temp_files_are_never_group_or_other_readable_mid_write() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let root = tree("export-temp-mode");
+    let src = root.join("raw");
+    let dst = root.join("work");
+    std::fs::create_dir_all(&src).unwrap();
+    // Many files, so many temp files, each alive for its own write+fsync: the
+    // window is wide enough for a polling watcher to observe it.
+    for index in 0..64 {
+        std::fs::write(
+            src.join(format!("blob{index:02}.bin")),
+            vec![0xFFu8; 1024 * 1024],
+        )
+        .unwrap();
+    }
+
+    let observing = Arc::new(AtomicBool::new(true));
+    let samples: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let watcher = {
+        let observing = Arc::clone(&observing);
+        let samples = Arc::clone(&samples);
+        let dst = dst.clone();
+        std::thread::spawn(move || {
+            while observing.load(Ordering::Relaxed) {
+                if let Ok(entries) = std::fs::read_dir(&dst) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name.starts_with('.') && name.ends_with(".masktmp") {
+                            if let Ok(meta) = entry.metadata() {
+                                samples
+                                    .lock()
+                                    .unwrap()
+                                    .push(meta.permissions().mode() & 0o777);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let mut session = Session::new(UserDictionary::new(), false);
+    let options = ExportOptions {
+        copy_unknown: true,
+        ..ExportOptions::default()
+    };
+    let report = export_tree(&mut session, &src, &dst, &options).expect("exports");
+    observing.store(false, Ordering::Relaxed);
+    watcher.join().unwrap();
+
+    assert_eq!(report.copied_unknown.len(), 64, "{report:?}");
+    let samples = samples.lock().unwrap();
+    assert!(
+        !samples.is_empty(),
+        "the watcher never observed a temp file mid-write"
+    );
+    for mode in samples.iter() {
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "a temp file was group/other readable mid-write (mode {mode:o})"
+        );
+    }
+}
+
+/// Regression: the name gate ran per file against the bindings current at
+/// that moment, so a value first detected in a later-processed file survived
+/// in an earlier file's delivered name, with a clean report. Byte-sorted
+/// order puts an ASCII-led name before the file whose content first binds the
+/// value; the gate now re-runs over every written name against the session's
+/// final bindings before the report goes out.
+#[test]
+fn refuses_a_name_that_only_a_later_processed_file_binds() {
+    let root = tree("export-name-gate-delivery");
+    let src = root.join("raw");
+    let dst = root.join("work");
+    std::fs::create_dir_all(&src).unwrap();
+    // 'A' (0x41) sorts before 'b' (0x62): this file is processed while nothing
+    // has bound 山田太郎 yet, so its per-file name check sees an empty table.
+    std::fs::write(src.join("A-山田太郎.txt"), "hello world\n").unwrap();
+    // The honorific layer binds 山田太郎 here, for the first time in the run.
+    std::fs::write(src.join("b.txt"), "山田太郎さんに連絡する\n").unwrap();
+
+    let mut session = Session::new(UserDictionary::new(), false);
+    let error = export_tree(&mut session, &src, &dst, &ExportOptions::default())
+        .expect_err("the delivery-time name gate refuses the export");
+    let text = format!("{error:#}");
+    assert!(text.contains("output gate"), "{text}");
+    assert!(text.contains("file name this export wrote"), "{text}");
+    assert!(
+        !text.contains("山田太郎"),
+        "the report must not carry the value: {text}"
+    );
+    // The value really was bound — by the later file's content.
+    assert!(
+        session
+            .pseudonyms
+            .raw_values()
+            .iter()
+            .any(|value| value == "山田太郎"),
+        "the session should have bound the value from b.txt"
+    );
+}

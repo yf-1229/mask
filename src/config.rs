@@ -8,7 +8,19 @@
 //! - `--config <path>`
 //! - `$MASK_CONFIG`
 //! - `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default)
-//! - `./mask.toml`
+//!
+//! A config sitting in the working directory is **not** read: a checkout is
+//! somewhere an AI agent writes, and a planted config chooses the dictionary
+//! (whose `keep` lines would leave real values visible in every later run) and
+//! the judge command (which receives real candidate values on stdin) — the
+//! run-4 finding dictionary-keep-unmask-via-config-provenance. Its presence is
+//! a loud refusal with the migration path, never a silent load and never a
+//! silent ignore. The operator names the file explicitly (`--config`) or runs
+//! `mask setup`; both are the operator's own trust decision, which is the
+//! provenance this resolution exists to bind. The `MASK_*` overrides are
+//! treated as the operator's own environment (set by their shell or
+//! deployment); influencing another process's environment is a different
+//! principal position than writing files in a checkout.
 //!
 //! The operator's config directory outranks the working directory on purpose:
 //! a checkout is somewhere an AI agent writes, and the dictionary should not be
@@ -182,8 +194,9 @@ impl StructureConfig {
 }
 
 impl Config {
-    /// Load config from `path`, `MASK_CONFIG`, the user config directory, or
-    /// `./mask.toml` (if present).
+    /// Load config from `path`, `MASK_CONFIG`, or the user config directory.
+    /// A config in the working directory is refused, not loaded (see the module
+    /// doc).
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let resolved = Self::resolve_path(path)?;
         match resolved {
@@ -373,6 +386,10 @@ impl Config {
     ///
     /// Public because `mask setup` answers the same question: it writes to the
     /// file in use rather than creating a second one that would shadow it.
+    ///
+    /// A config file in the working directory is a refusal, not a fallback (see
+    /// the module doc): the message names the migration path, because a silent
+    /// ignore would read as "my project config applied" when it did not.
     pub fn resolve_path(path: Option<&Path>) -> Result<Option<PathBuf>> {
         if let Some(path) = path {
             if !path.exists() {
@@ -393,12 +410,20 @@ impl Config {
         if let Some(path) = user_config_path().filter(|path| path.exists()) {
             return Ok(Some(path));
         }
-        let default = PathBuf::from(DEFAULT_CONFIG_NAME);
-        Ok(if default.exists() {
-            Some(default)
-        } else {
-            None
-        })
+        let local = PathBuf::from(DEFAULT_CONFIG_NAME);
+        if local.exists() {
+            bail!(
+                "refusing to load {} from the working directory: a checkout is where an agent \
+                 writes, and a planted config chooses the dictionary (its `keep` lines would \
+                 leave real values visible in every later run) and the judge command (which \
+                 receives real candidate values on stdin). Pass --config {} explicitly if you \
+                 trust this file, or run `mask setup` to write the operator config outside the \
+                 checkout",
+                local.display(),
+                local.display()
+            );
+        }
+        Ok(None)
     }
 }
 

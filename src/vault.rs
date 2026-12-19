@@ -15,12 +15,18 @@
 //! <vault>/
 //! ├── table.maskbox          sealed {"v": 1, "records": [{token, value, ...}]}
 //! ├── attempts.json          failed-passphrase counter (metadata, no secrets)
+//! ├── lock                   advisory lock file (flock(2)); holds no data
 //! └── originals/
 //!     ├── index.json         [{"path", "file", "bytes"}] (names only)
 //!     └── <slug>.maskbox     sealed {"v": 1, "path", "data": "<base64>"}
 //! ```
 //!
 //! Fail-closed properties:
+//! - every command that opens the vault for writing or for export/restore holds
+//!   the exclusive advisory lock ([`Vault::lock`]) across its whole
+//!   read-modify-write; a second run refuses with [`VaultError::Busy`] after a
+//!   bounded wait instead of interleaving, so two runs can neither rebind a
+//!   token to the other run's value nor silently drop each other's bindings
 //! - a wrong passphrase increments the counter; at the limit the vault refuses
 //!   every open until a human removes `attempts.json` by hand (the CLI offers
 //!   no reset command, so an agent cannot script one)
@@ -72,6 +78,15 @@ pub const DEFAULT_ATTEMPT_LIMIT: u32 = 10;
 /// exists before the read, not that it is tight.
 pub const MAX_VAULT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// How long a command waits for another process's vault lock before refusing.
+///
+/// An export over a large tree can take a while, so the wait is not zero — but
+/// it is bounded: a command never queues behind another process indefinitely.
+/// When the wait runs out the command refuses with [`VaultError::Busy`] and
+/// says so, which is the fail-closed direction: two interleaved runs are worse
+/// than one refused one.
+pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultRecord {
     pub token: String,
@@ -115,6 +130,15 @@ pub enum VaultError {
     CounterUnwritable {
         attempts_file: PathBuf,
         reason: String,
+    },
+    /// Another process holds the vault's advisory lock. The command refused
+    /// rather than interleave its read-modify-write with that process — the
+    /// exact failure this lock exists to prevent (two exports rebinding one
+    /// token to different values, or the later save silently dropping the
+    /// earlier run's bindings).
+    Busy {
+        lock_file: PathBuf,
+        waited: Duration,
     },
 }
 
@@ -161,7 +185,24 @@ impl fmt::Display for VaultError {
                 f,
                 "the vault relocked after {ttl_seconds}s — type the passphrase again"
             ),
+            VaultError::Busy { lock_file, waited } => write!(
+                f,
+                "the vault is busy: another mask process holds the lock at {} — waited {} \
+                 and refusing rather than interleave two runs (nothing was read or written; \
+                 retry when the other command finishes)",
+                lock_file.display(),
+                format_wait(*waited)
+            ),
         }
+    }
+}
+
+/// How a bounded lock wait reads in an error message.
+fn format_wait(waited: Duration) -> String {
+    if waited.as_secs() > 0 {
+        format!("{}s", waited.as_secs())
+    } else {
+        format!("{}ms", waited.as_millis())
     }
 }
 
@@ -179,6 +220,50 @@ pub struct Vault {
     params: KdfParams,
     unlock_ttl: Duration,
     unlocked: Arc<Mutex<Option<Unlocked>>>,
+}
+
+/// The vault's exclusive advisory lock, held for the whole of one command.
+///
+/// Acquired with [`Vault::lock`] or [`Vault::lock_waiting`] and released when
+/// the guard is dropped. On unix the lock is flock(2) on the lock file inside
+/// the vault directory, so it dies with the process — a command that panics or
+/// is killed cannot leave the vault locked. On targets without flock(2) the
+/// equivalent is an exclusively-created lock file removed on drop; a hard kill
+/// can leave that file behind, and the [`VaultError::Busy`] message then tells
+/// the human to remove it by hand — the same deliberate-reset posture as
+/// `attempts.json`.
+///
+/// The lock is advisory: it coordinates the mask processes that all take it.
+/// Every command that opens the vault for writing or for export/restore must
+/// hold it from before the first read of the table until after the last write
+/// — in `src/cli.rs` that is `cmd_export` (open → bind → merge → save),
+/// `cmd_restore` and `cmd_setup_vault`. While it is held, the read-modify-write
+/// of both `table.maskbox` and `attempts.json` is serialized against every
+/// other mask process, so two runs can neither rebind a token to another run's
+/// value nor silently drop each other's bindings. A command that cannot take
+/// the lock within its bounded wait refuses with [`VaultError::Busy`]; it
+/// never runs without the lock and never queues indefinitely.
+#[must_use = "the lock is released when the guard is dropped; a guard dropped at once locks nothing"]
+#[derive(Debug)]
+pub struct VaultLock {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl VaultLock {
+    /// The lock file inside the vault directory. It holds no data; on unix it
+    /// is deliberately left in place when the lock is released (unlinking a
+    /// flock'd file would let a third process create a fresh inode and take a
+    /// second lock while another process still holds the first).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        platform::release(&self.path, &self.file);
+    }
 }
 
 /// The passphrase held for the unlock window, and when that window closes.
@@ -323,6 +408,10 @@ impl Vault {
         self.dir.join("table.maskbox")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join("lock")
+    }
+
     fn attempts_path(&self) -> PathBuf {
         self.dir.join("attempts.json")
     }
@@ -337,6 +426,44 @@ impl Vault {
 
     pub fn exists(&self) -> bool {
         self.table_path().is_file()
+    }
+
+    /// Take the vault's exclusive advisory lock with the default bounded wait
+    /// ([`DEFAULT_LOCK_WAIT`]). See [`VaultLock`] for the contract every
+    /// vault-writing or export/restore command must keep: hold the returned
+    /// guard across the whole read-modify-write, not around single calls.
+    pub fn lock(&self) -> Result<VaultLock, VaultError> {
+        self.lock_waiting(DEFAULT_LOCK_WAIT)
+    }
+
+    /// Take the lock, waiting at most `wait` for the current holder to finish,
+    /// then refusing with [`VaultError::Busy`]. `Duration::ZERO` tries once and
+    /// refuses immediately if the lock is held.
+    ///
+    /// Fails closed on every error: a lock file that cannot be created or
+    /// locked is a refusal, never a run without the lock.
+    pub fn lock_waiting(&self, wait: Duration) -> Result<VaultLock, VaultError> {
+        let path = self.lock_path();
+        // The lock file lives inside the vault directory, so the directory
+        // must exist first — including for `setup --vault`, which takes the
+        // lock before `create` has written anything.
+        ensure_private_dir(&self.dir)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match platform::try_acquire(&path) {
+                Ok(Some(file)) => return Ok(VaultLock { path, file }),
+                Ok(None) => {}
+                Err(error) => return Err(io(&path, error)),
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(VaultError::Busy {
+                    lock_file: path,
+                    waited: wait,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50).min(deadline - now));
+        }
     }
 
     /// Create an empty vault. Refuses when one exists: the mapping table is
@@ -652,6 +779,117 @@ fn fingerprint(text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The vault directory itself: owner-only, created on demand. Every write and
+/// every lock acquisition goes through this, so the mode is proven rather than
+/// assumed.
+fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        // The directory holds sealed files, the counter and the lock: nothing
+        // in it is for other accounts, and it is what the random leaf name
+        // relies on.
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir).map_err(|e| io(dir, e))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| io(dir, e))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+mod platform {
+    //! The platform half of the advisory lock: flock(2), declared directly
+    //! against the C library every unix target already links — the crate adds
+    //! no dependency for one system call, and the single-binary promise is
+    //! untouched. The operation constants are the POSIX/BSD values, identical
+    //! on Linux and macOS.
+
+    use std::os::unix::io::{AsRawFd, RawFd};
+    use std::path::Path;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    extern "C" {
+        fn flock(fd: RawFd, operation: i32) -> i32;
+    }
+
+    /// Open the lock file and try to take the exclusive lock without
+    /// blocking. `Ok(None)` means another process holds it.
+    pub fn try_acquire(path: &Path) -> Result<Option<std::fs::File>, std::io::Error> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            // The lock file holds no data and is never written; truncating it
+            // would be pointless, and another process may hold the lock on
+            // this very inode.
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        // SAFETY: `file` holds a valid, open descriptor for the length of the
+        // call, and flock(2) with LOCK_EX|LOCK_NB either takes the lock on this
+        // open file description or fails with EWOULDBLOCK. Locks are per open
+        // file description, so a second mask process — or a second handle in
+        // this one — conflicts with a holder exactly as intended.
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+
+    /// Release the lock. Closing the descriptor right after would release it
+    /// anyway; the explicit unlock keeps the intent visible. The lock file
+    /// itself is deliberately left in place — see [`crate::vault::VaultLock`].
+    pub fn release(_path: &Path, file: &std::fs::File) {
+        // SAFETY: same argument as in `try_acquire`; LOCK_UN on a descriptor
+        // this process holds is valid, and a failure here is not actionable
+        // because closing the descriptor releases the lock regardless.
+        unsafe {
+            flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+/// The platform half of the advisory lock, where there is no flock(2) to
+/// declare: an exclusively-created lock file. Creation is atomic, so at most
+/// one process holds the lock; the file is removed when the guard drops. A
+/// hard kill can leave it behind — the [`crate::vault::VaultError::Busy`]
+/// message tells the human to remove it by hand, the same deliberate-reset
+/// posture as `attempts.json`.
+#[cfg(not(unix))]
+mod platform {
+    use std::path::Path;
+
+    pub fn try_acquire(path: &Path) -> Result<Option<std::fs::File>, std::io::Error> {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn release(path: &Path, _file: &std::fs::File) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Atomic, private write: the vault holds the re-identification key, so the
 /// file must never be readable by anyone else, and a crash must not leave a
 /// half-written table.
@@ -667,19 +905,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        // The directory holds sealed files and the counter: nothing in it is for
-        // other accounts, and it is what the random leaf name relies on.
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(parent).map_err(|e| io(parent, e))?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| io(parent, e))?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+    ensure_private_dir(parent)?;
 
     let name = path.file_name().map_or_else(
         || "vault".to_string(),
@@ -1171,5 +1397,129 @@ mod tests {
             Err(VaultError::Relocked { .. }) => {}
             other => panic!("expected Relocked, got {other:?}"),
         }
+    }
+
+    /// The regression test for the concurrent-exports finding lives in
+    /// tests/vault_cli.rs; these pin the lock's own contract.
+    #[test]
+    fn the_lock_is_exclusive_and_the_refusal_is_bounded_and_clear() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        let held = vault
+            .lock_waiting(Duration::ZERO)
+            .expect("first takes the lock");
+
+        // A second handle on the same directory — another process, as far as
+        // flock is concerned: locks are per open file description.
+        let other = Vault::testing(vault.dir().to_path_buf());
+        let started = Instant::now();
+        match other.lock_waiting(Duration::from_millis(200)) {
+            Err(VaultError::Busy { lock_file, waited }) => {
+                assert_eq!(lock_file, vault.dir().join("lock"));
+                assert_eq!(waited, Duration::from_millis(200));
+                let message = format!("{}", VaultError::Busy { lock_file, waited });
+                assert!(message.contains("busy"), "{message}");
+                assert!(message.contains("another mask process"), "{message}");
+            }
+            other => panic!("expected Busy while the lock is held, got {other:?}"),
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "it waited the bounded time: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "and never queues indefinitely: {elapsed:?}"
+        );
+
+        drop(held);
+        let _reacquired = other
+            .lock_waiting(Duration::ZERO)
+            .expect("dropping the guard releases the lock");
+    }
+
+    #[test]
+    fn the_lock_file_lives_in_the_vault_directory_and_holds_no_data() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        let lock = vault.lock().expect("takes the lock");
+        assert_eq!(lock.path(), vault.dir().join("lock"));
+        let lock_path = lock.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = std::fs::metadata(lock.path()).expect("stat");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600, "owner-only");
+            assert_eq!(metadata.len(), 0, "the lock file holds no data");
+        }
+        drop(lock);
+        #[cfg(unix)]
+        assert!(
+            lock_path.exists(),
+            "on unix the file stays; only the flock is released"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            !lock_path.exists(),
+            "on the create-new fallback the file is removed on drop"
+        );
+        let _reacquired = vault
+            .lock_waiting(Duration::ZERO)
+            .expect("the lock can be taken again");
+    }
+
+    #[test]
+    fn the_lock_can_be_taken_before_the_vault_exists() {
+        // `mask setup --vault` takes the lock before `create`, so the directory
+        // does not exist yet — and must come into being owner-only.
+        let vault = temp_vault();
+        assert!(!vault.dir().exists());
+        let lock = vault
+            .lock_waiting(Duration::ZERO)
+            .expect("lock on a fresh directory");
+        assert!(vault.dir().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(vault.dir())
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "the vault directory is owner-only");
+        }
+        drop(lock);
+        vault
+            .create(Some("right"))
+            .expect("creates once the lock is released");
+    }
+
+    /// The lock covers the attempts.json read-modify-write too: concurrent
+    /// opens that each fail once must count every failure, not lose increments
+    /// to a race between the counter's read and write.
+    #[test]
+    fn the_lock_serializes_the_failed_attempt_counter() {
+        let vault = temp_vault();
+        vault.create(Some("right")).expect("creates");
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let vault = Vault::testing(vault.dir().to_path_buf());
+                std::thread::spawn(move || {
+                    let _lock = vault
+                        .lock_waiting(Duration::from_secs(10))
+                        .expect("takes the lock");
+                    assert!(matches!(
+                        vault.open(Some("wrong")),
+                        Err(VaultError::WrongPassphrase { .. })
+                    ));
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("joins");
+        }
+        let attempts = vault.read_attempts().expect("counter written");
+        assert_eq!(attempts.count, 4, "no increment was lost");
     }
 }

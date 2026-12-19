@@ -389,9 +389,14 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     no_output,
                 } => cmd_audit(&files, strict, no_output, &config, interactive, colorize),
                 Command::Dict { action } => match action {
-                    DictAction::Add { term, kind, file } => {
-                        cmd_dict_add(&term, &kind, file.as_deref(), &config, colorize)
-                    }
+                    DictAction::Add { term, kind, file } => cmd_dict_add(
+                        &term,
+                        &kind,
+                        file.as_deref(),
+                        &config,
+                        global_flags.allow_agent_host,
+                        colorize,
+                    ),
                     DictAction::List { file } => cmd_dict_list(file.as_deref(), &config, colorize),
                     DictAction::Check { file } => {
                         cmd_dict_check(file.as_deref(), &config, colorize)
@@ -432,10 +437,11 @@ async fn run(mut cli: Cli) -> Result<i32> {
 /// The override flag is still the deliberate way out, exactly as it was for
 /// `mask serve` in 1.x.
 ///
-/// An unproven origin is refused too, but only when it also lost its controlling
-/// terminal: a detached process (a double fork, `setsid -f`) has no ancestry left
-/// to read, and refusing every process whose chain reaches init would refuse
-/// every human instead.
+/// An unproven origin is refused too, but only when nothing vouches for it: a
+/// controlling terminal vouches for a chain that was merely unreadable, never
+/// for one that was reset by re-parenting — a detached process keeps the
+/// terminal it inherited, and an inherited terminal says nothing about who
+/// started it (see `guard::terminal_vouches_for`).
 fn refuse_agent_host(action_guard: &str, config: &Config, allow_agent_host: bool) -> Result<()> {
     let _ = config;
     if allow_agent_host {
@@ -447,7 +453,7 @@ fn refuse_agent_host(action_guard: &str, config: &Config, allow_agent_host: bool
             crate::guard::agent_host_refusal_for(action_guard, &origin)
         ),
         crate::guard::Origin::Unproven(reason) => {
-            if crate::guard::has_controlling_terminal() {
+            if crate::guard::terminal_vouches_for(&reason) {
                 return Ok(());
             }
             bail!(
@@ -1092,8 +1098,15 @@ fn cmd_dict_add(
     kind: &str,
     file: Option<&Path>,
     config: &Config,
+    allow_agent_host: bool,
     colorize: bool,
 ) -> Result<i32> {
+    // A dictionary write is an operator action like the vault ones: the keep
+    // direction turns it into an unmasking primitive (a term flipped to `keep`
+    // stays visible in every later run), so the runtime gate covers it too —
+    // the repository hook must not be the only control on dictionary writes
+    // (the run-4 finding agent-guard-hard-rules-bypassed-by-variable-indirection).
+    refuse_agent_host("edit the dictionary", config, allow_agent_host)?;
     let Some(kind) = TermKind::from_name(kind) else {
         let mut names: Vec<&str> = EntityType::ALL.iter().map(|kind| kind.as_str()).collect();
         names.push(TermKind::KEEP);
@@ -1822,11 +1835,28 @@ pub fn setup_target(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = user.as_deref().filter(|path| path.exists()) {
         return Ok(path.to_path_buf());
     }
+    // The same provenance rule as `Config::resolve_path`, on the write side: a
+    // config in the working directory is not the implicit target either —
+    // every later run refuses to load it, so writing it here would create a
+    // file the tool itself will not read.
     let local = PathBuf::from(crate::config::DEFAULT_CONFIG_NAME);
     if local.exists() {
-        return Ok(local);
+        bail!(
+            "refusing to write {} in the working directory implicitly: a checkout is where an \
+             agent writes, and runs refuse to load a config from there. Pass --config {} \
+             explicitly if you trust this file, or run `mask setup` where the operator config \
+             directory is reachable",
+            local.display(),
+            local.display()
+        );
     }
-    Ok(user.unwrap_or(local))
+    match user {
+        Some(path) => Ok(path),
+        None => bail!(
+            "no config directory is reachable (HOME is unset); pass --config explicitly so \
+             the config has a home outside any checkout"
+        ),
+    }
 }
 
 fn absolute_path(path: &Path) -> PathBuf {
@@ -2405,6 +2435,12 @@ fn cmd_setup_vault(
     // action: one process, one passphrase, one sealed table.
     refuse_agent_host("create the vault", &Config::from_env(), allow_agent_host)?;
     let vault = vault_at(dir);
+    // One advisory lock for the whole command, taken at the first moment a
+    // vault read or write is about to happen and held to the end (flock is
+    // per open file description, so taking it twice in one process would
+    // deadlock against itself). Taking it only after the prompts keeps an
+    // aborted setup (passphrases differ) from creating the vault directory.
+    let mut lock_guard = None;
     let mut passphrase = None;
     if vault.exists() {
         eprintln!(
@@ -2436,6 +2472,24 @@ fn cmd_setup_vault(
                 )
             );
         }
+        lock_guard = Some(match vault.lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(1);
+            }
+        });
+        // Re-check inside the lock: two concurrent setups could both have
+        // passed the check above, and `create` must never discard a table
+        // another run sealed while this one was waiting.
+        if vault.exists() {
+            eprintln!(
+                "error: a vault appeared at {} while this setup was waiting — nothing was \
+                 overwritten; run the import against it explicitly if that is what you want",
+                vault.dir().display()
+            );
+            return Ok(1);
+        }
         match vault.create(Some(&first)) {
             Ok(()) => eprintln!(
                 "{}",
@@ -2461,6 +2515,21 @@ fn cmd_setup_vault(
             eprintln!("error: {error}");
             return Ok(1);
         }
+        // One lock per command (flock is per open file description, so a
+        // second take in the same process would deadlock against the first):
+        // the fresh path above already holds it; only an existing vault takes
+        // it here, before the first read of the table.
+        let _import_lock = if lock_guard.is_none() {
+            Some(match vault.lock() {
+                Ok(lock) => lock,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return Ok(1);
+                }
+            })
+        } else {
+            None
+        };
         let table = match vault.open(None) {
             Ok(table) => table,
             Err(error) => {
@@ -2533,6 +2602,19 @@ fn cmd_export(
         return Ok(1);
     }
     unlock_vault(&vault)?;
+    // The advisory lock, held from before the first read of the table until
+    // after the last write: two exports that both read the table before either
+    // saves could rebind one token to the other run's value and silently drop
+    // bindings — a later restore would emit the wrong person's real value.
+    // The wait is bounded, so a concurrent run refuses with `Busy` instead of
+    // interleaving (see `Vault::lock_waiting`).
+    let _lock = match vault.lock() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return Ok(1);
+        }
+    };
     let mut table = match vault.open(None) {
         Ok(table) => table,
         Err(error) => {
@@ -2690,6 +2772,16 @@ fn cmd_restore(opts: RestoreOptions, config: &Config, colorize: bool) -> Result<
         return Ok(1);
     }
     unlock_vault(&vault)?;
+    // The same advisory lock as the export: a restore reads the table (and a
+    // wrong passphrase writes the attempt counter), and it must not interleave
+    // with another command's read-modify-write.
+    let _lock = match vault.lock() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return Ok(1);
+        }
+    };
     if let Some(name) = opts.original.as_deref() {
         let bytes = match vault.open_original(None, name) {
             Ok(bytes) => bytes,
@@ -2748,7 +2840,11 @@ fn cmd_restore(opts: RestoreOptions, config: &Config, colorize: bool) -> Result<
     let restored = crate::restore::restore(&text, &map);
     match &opts.out {
         Some(path) => write_file_atomic(path, &restored.text, 0o600)?,
-        None => println!("{}", restored.text),
+        // The terminal is an executing sink and the restored text carries every
+        // byte of the file being restored — a working copy an agent or model
+        // edited — so it is escaped like the other document-text sinks
+        // (`crate::terminal`). The `-o` file write above stays byte-exact.
+        None => println!("{}", crate::terminal::escape(&restored.text)),
     }
     eprintln!(
         "{}",
@@ -2769,7 +2865,11 @@ fn cmd_restore(opts: RestoreOptions, config: &Config, colorize: bool) -> Result<
         )
     );
     for warning in &restored.warnings {
-        eprintln!("warning: {warning}");
+        // A warning embeds the unresolved fragment verbatim — bytes of the
+        // file being restored — so it is escaped like the restored text
+        // (the run-4 finding restore-unescaped-fragment-terminal-injection:
+        // a fragment carrying ESC/BEL used to reach the terminal raw).
+        eprintln!("warning: {}", crate::terminal::escape(warning));
     }
     Ok(0)
 }
@@ -2784,7 +2884,8 @@ fn cmd_setup_check(config: Option<&Path>, colorize: bool) -> Result<i32> {
     };
     let Some(path) = resolved else {
         eprintln!(
-            "error: no config found (checked --config, $MASK_CONFIG, the config directory and ./mask.toml)"
+            "error: no config found (checked --config, $MASK_CONFIG and the config directory; \
+             a config in the working directory is refused, not read)"
         );
         eprintln!("hint: run `mask setup` from your own terminal to write one");
         return Ok(1);

@@ -9,13 +9,14 @@
 mod common;
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use mask::detect::dictionary::UserDictionary;
 use mask::export::{export_tree, ExportOptions};
 use mask::replace::{ImportStatus, PseudonymMap};
 use mask::session::Session;
 use mask::types::EntityType;
-use mask::vault::{Vault, VaultRecord};
+use mask::vault::{Vault, VaultError, VaultRecord, VaultTable};
 
 fn binary() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mask"));
@@ -305,7 +306,13 @@ fn originals_survive_a_round_trip_and_the_plaintext_stays() {
     std::fs::write(src.join("list.txt"), original).unwrap();
 
     let passphrase = "another long passphrase";
-    let vault = Vault::at(root.join("vault"));
+    // The window is raised above the default only because three MODERATE-KDF
+    // operations (create, import, open) must fit inside it, and on a loaded
+    // machine one argon2id run can take tens of seconds — the default 60s
+    // expired mid-test and read as a `Relocked` failure. The shape under test
+    // is unchanged: the passphrase opens the window once, and the operations
+    // after it ask for nothing.
+    let vault = Vault::at(root.join("vault")).with_unlock_ttl(Duration::from_secs(300));
     // The shape `mask setup --vault --import` uses: the passphrase opens the
     // unlock window once, and the operations after it ask for nothing.
     vault.unlock(passphrase).expect("unlocks");
@@ -319,6 +326,165 @@ fn originals_survive_a_round_trip_and_the_plaintext_stays() {
     assert_eq!(String::from_utf8(bytes).unwrap(), original);
     // A copy, never a move: removing the plaintext is the human's call.
     assert!(src.join("list.txt").is_file());
+}
+
+/// The sequence `mask export` runs against the vault — lock, open, bind, mask,
+/// merge, save — with the advisory lock held across the whole read-modify-write.
+/// This is the discipline `cmd_export` must keep (the CLI wiring is coordinated
+/// separately); the lock itself lives in `mask::vault`, so the command and this
+/// test share one implementation. The only expected error is from the lock or
+/// the vault itself.
+fn export_locked(
+    vault: &Vault,
+    passphrase: &str,
+    src: &Path,
+    dst: &Path,
+    wait: Duration,
+) -> Result<VaultTable, VaultError> {
+    let _lock = vault.lock_waiting(wait)?;
+    let mut table = vault.open(Some(passphrase))?;
+    let mut session = Session::new(dictionary(), false);
+    mask::export::bind_against_vault(&mut session, &table).expect("the vault's ids import");
+    export_tree(&mut session, src, dst, &ExportOptions::default()).expect("exports");
+    mask::export::merge_into_vault(&mut table, &session).expect("no clash under the lock");
+    vault.save(Some(passphrase), &table)?;
+    Ok(table)
+}
+
+/// The run-4 finding `concurrent-exports-lost-update-and-token-rebind`: two
+/// exports that both read the table before either saves could rebind one token
+/// to the other run's value and silently drop bindings — a restore then emits
+/// the wrong person's real value with exit 0. The remediation is an exclusive
+/// advisory lock held across the whole read-modify-write; this one test pins
+/// both halves of it: a concurrent run refuses cleanly (bounded wait, clear
+/// error, nothing written), and the sequential path still works — once the
+/// first run releases the lock the second succeeds, and no binding is lost or
+/// rebound.
+#[test]
+fn a_concurrent_export_refuses_cleanly_and_the_sequential_path_keeps_every_binding() {
+    let root = common::temp_dir("vault-concurrent-exports");
+    let passphrase = "correct horse battery staple";
+    let vault = Vault::at(root.join("vault"));
+    vault.create(Some(passphrase)).expect("creates the vault");
+
+    let first_src = write_tree(&root, "raw-first", "顧客: 山田太郎\n");
+    let second_src = write_tree(&root, "raw-second", "顧客: 鈴木一郎\n");
+
+    // The first export holds the lock across its whole sequence and pauses
+    // after reading and merging but before saving — the exact interleave the
+    // finding reproduced the lost update in.
+    let (holding_tx, holding_rx) = std::sync::mpsc::channel::<()>();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+    let first_root = root.clone();
+    let first = std::thread::spawn(move || {
+        let vault = Vault::at(first_root.join("vault"));
+        let lock = vault
+            .lock_waiting(Duration::from_secs(10))
+            .expect("the first export takes the lock");
+        let mut table = vault.open(Some(passphrase)).expect("opens the table");
+        let mut session = Session::new(dictionary(), false);
+        mask::export::bind_against_vault(&mut session, &table).expect("binds against the vault");
+        export_tree(
+            &mut session,
+            &first_src,
+            &first_root.join("work-first"),
+            &ExportOptions::default(),
+        )
+        .expect("exports");
+        mask::export::merge_into_vault(&mut table, &session).expect("merges");
+        holding_tx.send(()).expect("signals the overlap");
+        proceed_rx.recv().expect("waits for the second attempt");
+        vault.save(Some(passphrase), &table).expect("saves");
+        drop(lock);
+    });
+
+    holding_rx.recv().expect("the first export is mid-sequence");
+
+    // The second export, started now, must refuse — with a bounded wait and a
+    // clear error — before it reads or writes anything.
+    let second_vault = Vault::at(root.join("vault"));
+    let started = Instant::now();
+    let refusal = export_locked(
+        &second_vault,
+        passphrase,
+        &second_src,
+        &root.join("work-second"),
+        Duration::from_millis(300),
+    );
+    match refusal {
+        Err(VaultError::Busy { lock_file, .. }) => {
+            assert_eq!(lock_file, root.join("vault").join("lock"));
+        }
+        Ok(_) => panic!("two concurrent exports must not both succeed"),
+        Err(other) => panic!("expected a Busy refusal, got {other:?}"),
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "it waited the bound: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the wait is bounded, never indefinite: {elapsed:?}"
+    );
+    assert!(
+        !root.join("work-second").exists(),
+        "a refused export writes no working copy"
+    );
+
+    // The first export finishes and releases; the second then runs and
+    // succeeds — the sequential path still works.
+    proceed_tx.send(()).expect("lets the first export save");
+    first.join().expect("the first export finishes");
+
+    export_locked(
+        &second_vault,
+        passphrase,
+        &second_src,
+        &root.join("work-second"),
+        Duration::from_secs(10),
+    )
+    .expect("the second export succeeds once the lock is free");
+
+    // Nothing was lost and nothing was rebound: the vault holds both bindings
+    // under distinct tokens, and each working copy restores to its own value.
+    let final_table = second_vault
+        .open(Some(passphrase))
+        .expect("opens the table");
+    assert_eq!(final_table.records.len(), 2, "{final_table:?}");
+    let mut tokens = std::collections::HashSet::new();
+    for record in &final_table.records {
+        assert!(
+            tokens.insert(record.token.clone()),
+            "one token binds one value: {record:?}"
+        );
+    }
+    let values: std::collections::HashSet<&str> = final_table
+        .records
+        .iter()
+        .map(|record| record.value.as_str())
+        .collect();
+    // The collect target is spelled out: with --features structure the rkyv
+    // crate (pulled in by lindera) adds another PartialEq impl for HashSet,
+    // and an unannotated collect no longer infers.
+    assert_eq!(
+        values,
+        ["山田太郎", "鈴木一郎"]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>(),
+        "both sessions' bindings survived"
+    );
+
+    let first_masked = std::fs::read_to_string(root.join("work-first/notes.txt")).unwrap();
+    let second_masked = std::fs::read_to_string(root.join("work-second/notes.txt")).unwrap();
+    assert_eq!(
+        restore_against(&final_table, &first_masked),
+        "顧客: 山田太郎\n"
+    );
+    assert_eq!(
+        restore_against(&final_table, &second_masked),
+        "顧客: 鈴木一郎\n"
+    );
 }
 
 #[test]

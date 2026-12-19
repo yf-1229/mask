@@ -515,53 +515,100 @@ pub fn prompt(candidate: &Candidate<'_>) -> String {
 /// Read a verdict out of a judge's answer.
 ///
 /// A verdict is only read from a position that *claims* to be the verdict: a
-/// JSON `verdict` member, a `verdict:`/`answer:` line, or a line that opens with
-/// one of the three words (markdown emphasis and quotes stripped). Prose is not
-/// searched for the earliest keyword: "this is not a reject case, … Verdict:
-/// confirm" mentions reject first, and reading that as [`Verdict::Reject`] would
-/// leave the value unmasked. Anything unrecognised is [`Verdict::Ambiguous`],
-/// which masks when no human is there to decide — the same fail-closed
-/// direction as a judge that never answered.
+/// JSON `verdict` member, a line whose label names the verdict (the text before
+/// the first `:`/`=`/`-`, lowercased and trimmed of markup, must be exactly
+/// `verdict`, `answer` or `judgement`), or a line that opens with one of the
+/// three words (markdown emphasis and quotes stripped). Prose is not searched
+/// for the earliest keyword: "this is not a reject case, … Verdict: confirm"
+/// mentions reject first, and reading that as [`Verdict::Reject`] would leave
+/// the value unmasked. Three positions that only *look* like claims are read as
+/// nothing, on purpose:
+///
+/// - the word after a separator on a line whose label names no verdict
+///   (`Note: "reject" …` — `Note` claims nothing, so `reject` stays prose);
+/// - a quoted, bulleted or headed line (`> reject`, `- reject`, `# confirm` —
+///   the marker is kept, so the line does not open with a verdict word);
+/// - the first ASCII run anywhere in a line (`これはrejectです` — a word is
+///   only read at the very start of a line, so non-ASCII prose claims nothing).
+///
+/// When the claiming positions disagree, the answer is ambiguous rather than a
+/// silent "reject": a judge that contradicts itself must not unmask a value.
+/// Anything unrecognised is [`Verdict::Ambiguous`], which masks when no human
+/// is there to decide — the same fail-closed direction as a judge that never
+/// answered.
 pub fn parse_answer(answer: &str) -> Verdict {
     if let Some(verdict) = verdict_member(answer) {
         return verdict;
     }
+    let mut reads: Vec<Verdict> = Vec::new();
     for line in answer.lines() {
-        let line = line.trim();
-        let line = strip_answer_markup(line);
+        let line = strip_answer_markup(line.trim());
         if line.is_empty() {
             continue;
         }
-        let word = first_word(line);
-        let parsed = Verdict::parse(word);
-        if parsed != Verdict::Ambiguous {
-            return parsed;
+        // A line that opens with one of the three words claims the verdict.
+        let opening = Verdict::parse(first_word(line));
+        if opening != Verdict::Ambiguous {
+            reads.push(opening);
         }
-        // `Verdict: confirm` — the label is on this line, the word after it is
-        // the answer, and the line's first word is only the label.
-        if let Some((_, rest)) = line.split_once([':', '=', '-']) {
-            let parsed = Verdict::parse(first_word(rest));
-            if parsed != Verdict::Ambiguous {
-                return parsed;
+        // `Verdict: confirm` — but only when the pre-separator text actually
+        // names the verdict; the word after a separator on any other line is
+        // prose and stays unread.
+        if let Some((label, rest)) = line.split_once([':', '=', '-']) {
+            if is_verdict_label(label) {
+                let labelled = Verdict::parse(first_word(strip_answer_markup(rest)));
+                if labelled != Verdict::Ambiguous {
+                    reads.push(labelled);
+                }
             }
         }
     }
-    Verdict::Ambiguous
+    // One claim, or several that agree, is the verdict. Claims that conflict
+    // fail closed to ambiguous.
+    let Some(&first) = reads.first() else {
+        return Verdict::Ambiguous;
+    };
+    if reads.iter().all(|read| *read == first) {
+        first
+    } else {
+        Verdict::Ambiguous
+    }
 }
 
-/// The first run of ASCII letters in `text`, which is the word a verdict line
-/// opens with (`**Reject**`, `"confirm"`, `  verdict: reject`).
+/// The run of ASCII letters a line opens with, which is the word a verdict
+/// line starts with (`**Reject**`, `"confirm"`, once markup is stripped).
+/// Anchored at the start on purpose: the first ASCII run *anywhere* in a line
+/// would let non-ASCII prose containing a Latin verdict word claim the verdict.
 fn first_word(text: &str) -> &str {
-    text.split(|c: char| !c.is_ascii_alphabetic())
-        .find(|word| !word.is_empty())
-        .unwrap_or("")
+    let end = text
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(text.len());
+    &text[..end]
 }
 
-/// Drop the markdown a judge wraps its one-word answer in, so `**Reject**` and
-/// `"confirm"` are read as the words they are.
+/// Drop the markdown emphasis and quotes a judge wraps its one-word answer
+/// in, so `**Reject**` and `"confirm"` are read as the words they are. Quote,
+/// bullet and heading markers (`>`, `-`, `#`) are kept on purpose: a quoted,
+/// bulleted or headed line must not come to open with a verdict word and pose
+/// as a verdict line.
 fn strip_answer_markup(line: &str) -> &str {
-    line.trim_start_matches(['#', '>', '*', '_', '`', '"', '\'', '-', ' ', '\t'])
+    line.trim_start_matches(['*', '_', '`', '"', '\'', ' ', '\t'])
         .trim_start()
+}
+
+/// Does the pre-separator text of a line name the verdict? Lowercased and
+/// trimmed of whitespace and the emphasis/quote markup a judge wraps its label
+/// in, it must be exactly one of the three label words — `Note: …`,
+/// `my verdict: …` and `> Verdict: …` name nothing, and the words after their
+/// separators stay unread.
+fn is_verdict_label(label: &str) -> bool {
+    matches!(
+        label
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '"' | '\''))
+            .to_ascii_lowercase()
+            .as_str(),
+        "verdict" | "answer" | "judgement"
+    )
 }
 
 /// A JSON answer's `verdict` member, if the reply is JSON (with or without a
@@ -635,6 +682,119 @@ mod tests {
             Verdict::Ambiguous
         );
         assert_eq!(parse_answer("I would not reject it."), Verdict::Ambiguous);
+    }
+
+    #[test]
+    fn a_keyword_in_a_position_that_claims_nothing_never_unmasks() {
+        // Run-4 finding judge-answer-parser-prose-position-inverts-verdict:
+        // each shape below used to read Reject before the line naming the
+        // actual verdict, dropping the span and leaving the value unmasked.
+        // (a) the post-separator word of a line whose label names no verdict
+        assert_eq!(
+            parse_answer("Note: \"reject\" here is a verb, not a verdict. Verdict: confirm"),
+            Verdict::Ambiguous
+        );
+        assert_eq!(parse_answer("Note: reject"), Verdict::Ambiguous);
+        // (b) a quoted or bulleted line keeps its marker, so it does not open
+        // with the verdict word; the labelled line that follows is still read
+        assert_eq!(
+            parse_answer("> reject\nThe span looks like a family name. Verdict: confirm"),
+            Verdict::Ambiguous
+        );
+        assert_eq!(parse_answer("> reject\nVerdict: confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("- reject\nVerdict: confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("> reject"), Verdict::Ambiguous);
+        assert_eq!(parse_answer("- reject"), Verdict::Ambiguous);
+        // (c) a word is only read at the start of a line, so non-ASCII prose
+        // containing a Latin verdict word claims nothing
+        assert_eq!(
+            parse_answer("これはrejectではありません\nVerdict: confirm"),
+            Verdict::Confirm
+        );
+        assert_eq!(
+            parse_answer("これはrejectではありません"),
+            Verdict::Ambiguous
+        );
+    }
+
+    #[test]
+    fn only_a_verdict_label_unlocks_the_post_separator_word() {
+        assert_eq!(parse_answer("Verdict: confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("answer: reject"), Verdict::Reject);
+        assert_eq!(parse_answer("Judgement: confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("Answer = confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("**Verdict**: confirm"), Verdict::Confirm);
+        // Any other label — even one that merely contains a label word — leaves
+        // the word after the separator unread.
+        assert_eq!(parse_answer("my verdict: reject"), Verdict::Ambiguous);
+        assert_eq!(parse_answer("The answer: reject"), Verdict::Ambiguous);
+        assert_eq!(parse_answer("> Verdict: reject"), Verdict::Ambiguous);
+    }
+
+    #[test]
+    fn conflicting_claims_fail_closed() {
+        // Two positions that both claim the verdict but disagree are ambiguous,
+        // never a silent "reject" (or a silent "confirm").
+        assert_eq!(parse_answer("confirm\nVerdict: reject"), Verdict::Ambiguous);
+        assert_eq!(parse_answer("reject\nVerdict: confirm"), Verdict::Ambiguous);
+        assert_eq!(
+            parse_answer("Verdict: confirm\nVerdict: reject"),
+            Verdict::Ambiguous
+        );
+        // Claims that agree still read.
+        assert_eq!(parse_answer("confirm\nVerdict: confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("reject\nVerdict: reject"), Verdict::Reject);
+    }
+
+    #[test]
+    fn plain_one_word_answers_still_read() {
+        // The hardening must not cost the judge its plain answer formats.
+        assert_eq!(parse_answer("confirm"), Verdict::Confirm);
+        assert_eq!(parse_answer("reject"), Verdict::Reject);
+        assert_eq!(parse_answer("\"confirm\""), Verdict::Confirm);
+        assert_eq!(
+            parse_answer("**Reject** — this is a place name."),
+            Verdict::Reject
+        );
+        assert_eq!(
+            parse_answer("confirm\nThe span is a family name."),
+            Verdict::Confirm
+        );
+        assert_eq!(
+            parse_answer("reject\nIt is a place name, not a person."),
+            Verdict::Reject
+        );
+    }
+
+    #[test]
+    fn the_reading_helpers_are_anchored_and_label_gated() {
+        // first_word reads only the run of letters a line opens with.
+        assert_eq!(first_word("confirm"), "confirm");
+        assert_eq!(first_word("Reject** — a place name"), "Reject");
+        assert_eq!(first_word("これはrejectではありません"), "");
+        assert_eq!(first_word("> reject"), "");
+        assert_eq!(first_word("- reject"), "");
+        // strip_answer_markup keeps quote, bullet and heading markers.
+        assert_eq!(strip_answer_markup("**Reject**"), "Reject**");
+        assert_eq!(strip_answer_markup("\"confirm\""), "confirm\"");
+        assert_eq!(strip_answer_markup("> reject"), "> reject");
+        assert_eq!(strip_answer_markup("- reject"), "- reject");
+        assert_eq!(strip_answer_markup("# confirm"), "# confirm");
+        // is_verdict_label accepts exactly the three label words, however
+        // wrapped, and nothing that merely contains one.
+        for good in [
+            "Verdict",
+            " verdict ",
+            "**Verdict**",
+            "VERDICT",
+            "answer",
+            "Judgement",
+        ] {
+            assert!(is_verdict_label(good), "{good:?}");
+        }
+        for bad in ["", "Note", "my verdict", "> Verdict", "verdicts", "reject"] {
+            assert!(!is_verdict_label(bad), "{bad:?}");
+        }
     }
 
     #[test]

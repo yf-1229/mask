@@ -319,9 +319,12 @@ fn cli_dict_add_list_and_check_roundtrip() {
     let config = isolated_config();
     let config = config.to_str().unwrap();
 
+    // The agent-host gate would fire first under a test harness; the documented
+    // override keeps this test on the dictionary write it is about.
     let output = binary()
         .args([
             "--no-color",
+            "--allow-agent-host",
             "--config",
             config,
             "dict",
@@ -390,9 +393,12 @@ fn cli_dict_add_list_and_check_roundtrip() {
 fn cli_dict_add_refuses_an_unknown_type() {
     let path = temp_file("cli-dict-type.tsv", "");
     let config = isolated_config();
+    // The agent-host gate would fire first under a test harness; the documented
+    // override keeps this test on the dictionary write it is about.
     let output = binary()
         .args([
             "--no-color",
+            "--allow-agent-host",
             "--config",
             config.to_str().unwrap(),
             "dict",
@@ -562,9 +568,12 @@ fn cli_dict_add_accepts_keep_and_check_accepts_it_too() {
     let config = isolated_config();
     let config = config.to_str().unwrap();
 
+    // The agent-host gate would fire first under a test harness; the documented
+    // override keeps this test on the dictionary write it is about.
     let output = binary()
         .args([
             "--no-color",
+            "--allow-agent-host",
             "--config",
             config,
             "dict",
@@ -623,5 +632,140 @@ fn a_configured_keep_reaches_mask() {
     assert!(
         stdout.contains("ののか"),
         "the kept term is left alone: {stdout}"
+    );
+}
+
+// --- NFKC value identity ------------------------------------------------------
+//
+// The dictionary shares the crate's value identity — NFKC, the same identity
+// binding (`PseudonymMap::assign`) and the output gate use. A registered term
+// rendered in another width (half-width katakana, full-width ASCII) is the
+// same term: detected and kept identically, at the bytes the text has.
+
+#[test]
+fn width_variants_of_a_registered_term_are_detected() {
+    let dictionary = UserDictionary::from_terms([
+        ("ヤマダ".to_string(), TermKind::Entity(EntityType::Person)),
+        ("ABC123".to_string(), TermKind::Entity(EntityType::Person)),
+        // A voiced half-width rendering composes across characters (`ﾊﾞ` folds
+        // to `バ`, not `ハ` + a loose mark), so it pins the cluster folding.
+        ("バンク".to_string(), TermKind::Entity(EntityType::Person)),
+    ]);
+    for (text, expected) in [
+        ("ﾔﾏﾀﾞです", "ﾔﾏﾀﾞ"),
+        ("ヤマダです", "ヤマダ"),
+        ("ＡＢＣ１２３です", "ＡＢＣ１２３"),
+        ("ABC123です", "ABC123"),
+        ("ﾊﾞﾝｸです", "ﾊﾞﾝｸ"),
+        ("バンクです", "バンク"),
+    ] {
+        let found = dictionary.scan(text);
+        assert_eq!(found.len(), 1, "{text:?}: {found:?}");
+        assert_eq!(found[0].text, expected, "{text:?}");
+        // The span lands on the bytes the text actually has.
+        assert_eq!(&text[found[0].start..found[0].end], expected, "{text:?}");
+    }
+    // Unrelated text still matches nothing.
+    assert!(dictionary.scan("関係ないです").is_empty());
+    // A literal and a variant occurrence in one text are both found.
+    let found = dictionary.scan("ヤマダとﾔﾏﾀﾞ");
+    assert_eq!(
+        found.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        vec!["ヤマダ", "ﾔﾏﾀﾞ"],
+        "{found:?}"
+    );
+}
+
+#[test]
+fn width_variants_keep_longest_first_and_non_overlap() {
+    // The longer term wins its window whole, in any rendering.
+    let dictionary = UserDictionary::from_terms([
+        ("ヤマダ".to_string(), TermKind::Entity(EntityType::Person)),
+        (
+            "ヤマダタロウ".to_string(),
+            TermKind::Entity(EntityType::Person),
+        ),
+    ]);
+    let found = dictionary.scan("ﾔﾏﾀﾞﾀﾛｳです");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].text, "ﾔﾏﾀﾞﾀﾛｳ");
+    assert_eq!((found[0].start, found[0].end), (0, 21));
+
+    // The keep direction finds the same windows in a variant rendering.
+    let keep = UserDictionary::from_terms([
+        ("ヤマダ".to_string(), TermKind::Keep),
+        ("ABC123".to_string(), TermKind::Keep),
+    ]);
+    assert_eq!(keep.keep_spans("ﾔﾏﾀﾞです"), vec![(0, 12)]);
+    assert_eq!(keep.keep_spans("ＡＢＣ１２３です"), vec![(0, 18)]);
+    // Both renderings in one text are protected, non-overlapping.
+    assert_eq!(keep.keep_spans("ヤマダとﾔﾏﾀﾞ"), vec![(0, 9), (12, 24)]);
+}
+
+#[test]
+fn a_width_variant_first_mention_is_masked() {
+    // The run-4 evasion: a variant-width first mention used to print unmasked
+    // with exit 0, because the literal matcher never saw it and the gate had
+    // no bound value to look for.
+    let dictionary = UserDictionary::from_terms([
+        ("ヤマダ".to_string(), TermKind::Entity(EntityType::Person)),
+        ("ABC123".to_string(), TermKind::Entity(EntityType::Person)),
+    ]);
+    let mut session = Session::new(dictionary, false);
+    let (masked, detected) = session.masked("ﾔﾏﾀﾞです").unwrap();
+    assert_eq!(detected.entities.len(), 1, "{detected:?}");
+    assert!(masked.contains('⟦'), "{masked}");
+    assert!(!masked.contains("ﾔﾏﾀﾞ"), "{masked}");
+
+    let dictionary =
+        UserDictionary::from_terms([("ABC123".to_string(), TermKind::Entity(EntityType::Person))]);
+    let mut session = Session::new(dictionary, false);
+    let (masked, _) = session.masked("ＡＢＣ１２３です").unwrap();
+    assert!(masked.contains('⟦'), "{masked}");
+    assert!(!masked.contains("ＡＢＣ１２３"), "{masked}");
+
+    // A term registered in a variant width masks the literal rendering too:
+    // the identity is NFKC in both directions.
+    let dictionary =
+        UserDictionary::from_terms([("ﾔﾏﾀﾞ".to_string(), TermKind::Entity(EntityType::Person))]);
+    let mut session = Session::new(dictionary, false);
+    let (masked, _) = session.masked("明日はヤマダ様が来ます。").unwrap();
+    assert!(!masked.contains("ヤマダ"), "{masked}");
+}
+
+#[test]
+fn a_keep_registered_in_one_width_protects_the_other() {
+    // The keep direction shares the same identity: a keep written in ASCII
+    // protects the full-width rendering from another layer's detection.
+    let text = "０９０-１２３４-５６７８にかけ直します";
+
+    // Control: without the keep, the phone rule masks the full-width number.
+    let mut control = Session::new(UserDictionary::new(), false);
+    let (control_masked, control_detected) = control.masked(text).unwrap();
+    assert!(
+        control_detected
+            .entities
+            .iter()
+            .any(|e| e.kind == EntityType::Phone),
+        "the rule layer sees the full-width number: {:?}",
+        control_detected.entities
+    );
+    assert!(!control_masked.contains("０９０"), "{control_masked}");
+
+    // With the ASCII keep registered, the same number stays visible.
+    let dictionary = UserDictionary::from_terms([("090-1234-5678".to_string(), TermKind::Keep)]);
+    let mut session = Session::new(dictionary, false);
+    let (masked, detected) = session.masked(text).unwrap();
+    assert!(
+        detected
+            .entities
+            .iter()
+            .all(|e| e.kind != EntityType::Phone),
+        "the kept window subtracts the rule's detection: {:?}",
+        detected.entities
+    );
+    assert!(
+        masked.contains("０９０-１２３４-５６７８"),
+        "the kept term stays visible: {masked}"
     );
 }

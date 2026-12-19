@@ -40,9 +40,9 @@ exclude = [
 ocr = ["dep:tract-onnx", "dep:png", "dep:zune-jpeg"]
 # Structure mode (opt-in add-on): mask every noun and keep the predicate
 # frame, using a deterministic pure-Rust morphological segmenter (Lindera +
-# embedded IPADIC). Off by default: the default build's dependency tree,
-# binary size and behavior are unchanged.
-structure = ["dep:lindera"]
+# IPADIC). Off by default: the default build's dependency tree, binary size
+# and behavior are unchanged.
+structure = ["dep:lindera", "dep:lindera-dictionary"]
 
 [lib]
 name = "mask"
@@ -75,9 +75,18 @@ tract-onnx = { version = "0.23", optional = true }
 png = { version = "0.17", optional = true }
 zune-jpeg = { version = "0.4", optional = true }
 # Optional: only pulled in by the `structure` feature. A pure-Rust
-# morphological segmenter with the dictionary embedded in the binary, so the
-# single-binary promise (no model download, no network) holds.
-lindera = { version = "6.2", optional = true, features = ["embed-ipadic"] }
+# morphological segmenter. The IPADIC dictionary is vendored as compiled
+# files under packaging/vendor/ipadic/ (sha256-pinned in SHA256SUMS there)
+# and embedded into the binary from there, so a build from this repository
+# downloads nothing — the single-binary promise (no model download, no
+# network) holds. Both crates are pinned exactly: the loaders walk the
+# vendored files' binary format, and Metadata::validate_format_version()
+# refuses a mismatch at load time. (The former `features = ["embed-ipadic"]`
+# made lindera-ipadic's build script fetch the dictionary tarball from
+# Lindera.dev on every cold build, MD5-checked only — the run-4 audit finding
+# structure-feature-build-downloads-dictionary-from-lindera-dev.)
+lindera = { version = "=6.2.0", optional = true }
+lindera-dictionary = { version = "=6.2.0", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 toml = "0.8"
 unicode-normalization = "0.1"

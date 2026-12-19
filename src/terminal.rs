@@ -2,11 +2,13 @@
 //!
 //! A terminal is an *executing* sink: an OSC sequence writes the operator's
 //! clipboard, a CSI/CR run moves the cursor and erases what was printed. mask
-//! prints document text in exactly two places — the confirmation prompt's value
-//! and context (`crate::judge::confirm`) and `check --explain`'s raw-value list —
-//! and both are slices of a document the operator was sent. Left unescaped, a
-//! document can choose what the human reads while their answer is bound to the
-//! value behind the redraw, which is the failure mask exists to prevent.
+//! prints document text in exactly three places — the confirmation prompt's
+//! value and context (`crate::judge::confirm`), `check --explain`'s raw-value
+//! list, and `restore`'s restored text and repair warnings — and all are
+//! slices of a document the operator was sent or of a working copy an agent
+//! edited. Left unescaped, a document can choose what the human reads while
+//! their answer is bound to the value behind the redraw, which is the failure
+//! mask exists to prevent.
 //!
 //! So: every C0 byte (0x00–0x1f, 0x7f) and every C1 byte (0x80–0x9f) leaves
 //! here escaped. ESC becomes `\e`, anything else control becomes `\u{XXXX}`.

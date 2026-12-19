@@ -262,6 +262,55 @@ mod with_the_feature {
         assert!(stderr.contains("did not answer"), "{stderr}");
         assert!(!stderr.contains("山田太郎"), "{stderr}");
     }
+
+    #[test]
+    fn document_brackets_do_not_blind_the_kana_gate() {
+        // The run-4 finding structure-document-brackets-blind-kana-gate: the
+        // gates re-derived their token regions from the text, so a document
+        // that wrapped a kana name in its own ⟦…⟧ exempted that name —
+        // '⟦ひかる⟧' printed the name verbatim with exit 0 and a clean
+        // report. The regions now come from the run's own tracking, so
+        // document-supplied brackets exempt nothing and the kana gate masks
+        // the name inside them.
+        for (text, name) in [("⟦ひかる⟧", "ひかる"), ("⟦まあ⟧、そう", "まあ")]
+        {
+            let (output, stdout, stderr) = run(text);
+            assert_eq!(output.status.code(), Some(0), "{text}: {stderr}");
+            assert!(!stdout.contains(name), "{text}: {stdout}");
+            assert!(stderr.contains("kana           masked"), "{text}: {stderr}");
+        }
+        // The unbracketed controls behave as they always did.
+        let (output, stdout, stderr) = run("ひかる");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(!stdout.contains("ひかる"), "{stdout}");
+    }
+
+    #[test]
+    fn a_one_character_bound_value_that_survives_refuses_the_run() {
+        // The run-4 finding structure-value-gate-skips-single-character-spans:
+        // '案案' masked the first 案 (binding the one-character value 案) and
+        // left the second standing in a kept class — '⟦その他名詞…⟧案' with
+        // exit 0 and no gate line — because the value gate's MIN_VALUE_LEN
+        // floor never searched for one-character values. Structure mode now
+        // scans with a floor of 1 over the text outside its own tokens, so
+        // the survival refuses the whole output.
+        let (output, stdout, stderr) = run("案案");
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stdout.is_empty(), "nothing may be printed: {stdout}");
+        assert!(
+            stderr.contains("[output gate] refusing to write"),
+            "{stderr}"
+        );
+        // The report carries line numbers and hashes, never the value.
+        assert!(!stderr.contains('案'), "{stderr}");
+
+        // The control: the same character alone is fully masked, and the run
+        // succeeds — one-character nouns are legitimate bindings in this mode.
+        let (output, stdout, stderr) = run("案");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(!stdout.contains('案'), "{stdout}");
+        assert!(stdout.contains('⟦'), "{stdout}");
+    }
 }
 
 /// The union layer, driven through the real CLI and a real child process.
@@ -432,6 +481,49 @@ esac
     }
 
     #[test]
+    fn a_label_that_equals_a_bound_value_refuses_the_run() {
+        // The run-4 finding structure-token-label-reproduces-value-and-gate-excuses-it:
+        // with types=["ABC"] and a structurer labeling 確認 as ABC, the document
+        // 'ABC、確認' produced '⟦組織…⟧、⟦ABCyrpfs78t⟧' — the bound value ABC
+        // verbatim inside the second token, exit 0 — because the value gate's
+        // whole-word rule excused a value flanked by the suffix's word
+        // characters. A label that normalizes to a value this run bound now
+        // refuses the output instead of printing it.
+        let script = structurer(
+            "label-collision.sh",
+            r#"#!/bin/sh
+text=$(cat)
+case "$text" in
+  *確認*) printf '{"nouns":[{"surface":"確認","label":"ABC"}]}\n' ;;
+  *) printf '{"nouns":[]}\n' ;;
+esac
+"#,
+        );
+        let dictionary = common::dict_file::<&str, &str>(&[]);
+        let extra = format!(
+            "\n[structure]\ncommand = [\"sh\", {:?}]\ntypes = [\"ABC\"]\n",
+            script.display().to_string()
+        );
+        let config = common::config_file("structure-label.toml", &dictionary, &extra);
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(&config)
+            .args(["structure", "ABC、確認"])
+            .output()
+            .expect("cannot run mask");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stdout.is_empty(), "nothing may be printed: {stdout}");
+        assert!(
+            stderr.contains("[output gate] refusing to write"),
+            "{stderr}"
+        );
+        // The report carries line numbers and hashes, never the value.
+        assert!(!stderr.contains("ABC"), "{stderr}");
+    }
+
+    #[test]
     fn the_tokenizer_names_a_span_the_model_also_claims() {
         // Overlapping spans merge into one hull, and the deterministic layer
         // names it: the model may not relabel what the tokenizer settled.
@@ -447,6 +539,104 @@ esac
         assert!(
             stderr.contains("union          tokenizer 1, model 1, new 0, missed_by_model 0"),
             "{stderr}"
+        );
+    }
+
+    #[test]
+    fn a_structurer_that_never_reads_stdin_is_stopped_at_the_deadline() {
+        // The run-4 finding structure-structurer-timeout-does-not-cover-stdin-write:
+        // the question was written with a blocking write_all before the deadline
+        // existed, so a structurer that never reads stdin blocked the parent
+        // past its configured timeout once the question exceeded the pipe
+        // capacity (~64 KiB) — the run hung until something outside killed it.
+        // The write now happens on a helper thread inside the one deadline.
+        let dictionary = common::dict_file::<&str, &str>(&[]);
+        let extra = "\n[structure]\ncommand = [\"sleep\", \"30\"]\ntimeout_seconds = 0.5\n";
+        let config = common::config_file("structure-blocking-write.toml", &dictionary, extra);
+        // 30_000 あ = 90_000 bytes: over the pipe capacity, under the argv cap.
+        let text = "あ".repeat(30_000);
+        let started = std::time::Instant::now();
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(&config)
+            .args(["structure", &text])
+            .output()
+            .expect("cannot run mask");
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("did not answer"), "{stderr}");
+        // Two asks at 0.5s each plus overhead: the run must not hang on the
+        // write (it used to block until something outside killed it).
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the write outlived the deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipe_cannot_extend_the_run() {
+        // The run-4 finding structure-structurer-output-collection-unbounded:
+        // the answer was collected with wait_with_output after the deadline
+        // loop, reading the pipe to EOF with no bound in time or bytes — a
+        // grandchild holding the pipe open kept the run alive seconds past its
+        // own timeout, and the answer was accepted anyway. The read now happens
+        // on a capped helper thread inside the same deadline.
+        let script = structurer(
+            "pipe-holder.sh",
+            r#"#!/bin/sh
+( sleep 6 ) &
+printf '{"nouns":[]}\n'
+exit 0
+"#,
+        );
+        let config = config_with_key(&script, "timeout_seconds = 0.5");
+        let started = std::time::Instant::now();
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(&config)
+            .args(["structure", "山田太郎です"])
+            .output()
+            .expect("cannot run mask");
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("did not answer"), "{stderr}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the held pipe outlived the deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_structurer_streaming_past_the_answer_cap_is_refused() {
+        // The other half of structure-structurer-output-collection-unbounded: a
+        // grandchild streaming into the held pipe was buffered whole (404 MB
+        // peak RSS in the finding's reproduction). The answer is capped, and a
+        // breach refuses at once instead of costing the full timeout.
+        let script = structurer(
+            "streamer.sh",
+            r#"#!/bin/sh
+cat >/dev/null
+head -c 1000000 /dev/zero | tr '\0' 'a'
+printf '{"nouns":[]}\n'
+"#,
+        );
+        let config = config_with_key(&script, "timeout_seconds = 10.0");
+        let started = std::time::Instant::now();
+        let output = binary()
+            .args(["--no-color", "--config"])
+            .arg(&config)
+            .args(["structure", "山田太郎です"])
+            .output()
+            .expect("cannot run mask");
+        let elapsed = started.elapsed();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("did not answer"), "{stderr}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the cap breach waited out the timeout: {elapsed:?}"
         );
     }
 }

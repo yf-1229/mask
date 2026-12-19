@@ -90,6 +90,9 @@ pub fn export_tree(
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", src.display()))?;
     validate_destination(&src_canon, dst, options.force)?;
+    // Only a destination this run creates is placed at mode 0700; a
+    // pre-existing one keeps the mode its owner chose.
+    let dst_preexisting = std::fs::symlink_metadata(dst).is_ok();
     // Create and resolve the destination root exactly once. Everything written
     // below it is then walked one component at a time, because
     // `validate_destination` can only vouch for the root: with `--force` into a
@@ -99,8 +102,40 @@ pub fn export_tree(
     let dst_root = dst
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", dst.display()))?;
+    // Re-run the destination controls against the path the kernel actually
+    // resolved. `validate_destination` judged a lexically normalized spelling,
+    // and the kernel expands symlinks before applying the remaining components
+    // — the opposite order — so the two can diverge (a symlink swapped between
+    // the check and the creation, a platform whose resolution differs). The
+    // controls must govern the path that is written, not only the spelling
+    // that was checked.
+    if dst_root.starts_with(&src_canon) {
+        bail!(
+            "destination {} resolves inside the source tree (the working copy must be a \
+             separate tree)",
+            dst.display()
+        );
+    }
+    refuse_non_empty_destination(&dst_root, dst, options.force)?;
+    #[cfg(unix)]
+    if !dst_preexisting {
+        use std::os::unix::fs::PermissionsExt;
+        // Mode 0700 before anything is written into it: the working copy sits
+        // next to the operator's own tree and nothing in it owes group/other
+        // access. Set after creation rather than at it because
+        // `create_dir_all` also creates the parents, which are not ours to
+        // chmod; the directory is still empty here.
+        std::fs::set_permissions(&dst_root, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot set permissions on {}", dst_root.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dst_preexisting;
 
     let mut report = ExportReport::default();
+    // Every relative path this export writes. The per-file name gate sees only
+    // the bindings current at that moment, so the names are re-checked against
+    // the final bindings before the report goes out (see below).
+    let mut written: Vec<PathBuf> = Vec::new();
     let mut images = image_support(options.ocr_models, options.ocr_engine.clone());
 
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_canon.clone(), PathBuf::new())];
@@ -155,6 +190,7 @@ pub fn export_tree(
                     refuse_if_leaked(session, &label, &masked)?;
                     refuse_if_name_leaked(session, &rel_path)?;
                     write_private(&dst_root, &rel_path, masked.as_bytes())?;
+                    written.push(rel_path.clone());
                     report.masked.push(label);
                 }
                 Err(_) => match images.extract(&label, &bytes, session)? {
@@ -165,6 +201,7 @@ pub fn export_tree(
                         refuse_if_leaked(session, &target.to_string_lossy(), &masked)?;
                         refuse_if_name_leaked(session, &target)?;
                         write_private(&dst_root, &target, masked.as_bytes())?;
+                        written.push(target);
                         report.masked.push(format!("{label}.txt"));
                         report.excluded.push(ExcludedFile {
                             path: label,
@@ -176,6 +213,7 @@ pub fn export_tree(
                         if options.copy_unknown {
                             refuse_if_name_leaked(session, &rel_path)?;
                             write_private(&dst_root, &rel_path, &bytes)?;
+                            written.push(rel_path.clone());
                             report.copied_unknown.push(label);
                         } else {
                             report.excluded.push(ExcludedFile {
@@ -187,6 +225,15 @@ pub fn export_tree(
                 },
             }
         }
+    }
+    // Delivery-time name gate. The per-file check above ran against the
+    // bindings current at that moment, but bindings grow as later files are
+    // masked: a value first detected in a later-processed file's content is
+    // invisible to an earlier file's check, yet the delivered tree carries it
+    // in a file name — with a clean report. Re-scan every name this export
+    // wrote against the session's final bindings before anything is handed on.
+    for rel_path in &written {
+        refuse_if_name_leaked_at_delivery(session, rel_path)?;
     }
     Ok(report)
 }
@@ -230,6 +277,34 @@ fn refuse_if_name_leaked(session: &Session, rel_path: &Path) -> Result<()> {
          create — nothing further was written.\n{}\n\
          the export stopped there: the destination tree is incomplete and the vault was not \
          updated, so do not use or share it",
+        crate::gate::render(&hits, false)
+    )
+}
+
+/// The name gate at delivery time, over a name this export already wrote.
+///
+/// [`refuse_if_name_leaked`] runs per file against the bindings current at
+/// that moment, but the invariant the gate enforces is delivery-time: no value
+/// the session ever detected may survive in what mask wrote. A value first
+/// bound by a later-processed file's content is invisible to an earlier
+/// file's check, so every written name is re-scanned here against the final
+/// binding set before `export_tree` returns. A hit means the tree on disk
+/// already carries the value in a name, so the message says that plainly
+/// rather than claiming nothing was written; the export still fails and the
+/// caller never merges the session into the vault.
+fn refuse_if_name_leaked_at_delivery(session: &Session, rel_path: &Path) -> Result<()> {
+    let names: Vec<String> = rel_path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let hits = crate::gate::scan_names(&names, &session.pseudonyms.raw_values());
+    if hits.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "output gate: a detected value is part of a file name this export wrote — the working \
+         copy on disk carries it and must not be used or shared.\n{}\n\
+         delete the destination tree and run the export again; the vault was not updated",
         crate::gate::render(&hits, false)
     )
 }
@@ -447,6 +522,23 @@ fn validate_destination(src_canon: &Path, dst: &Path, force: bool) -> Result<()>
     if dst.as_os_str().is_empty() {
         bail!("destination must not be empty");
     }
+    // Refuse a spelling that contains `..` outright. The kernel expands
+    // symlinks *before* applying `..` — the opposite order from the lexical
+    // normalization below — so a spelling like `link/../out`, with `link` a
+    // symlink into the source tree, is validated as one path and written as
+    // another. The two resolvers cannot be reconciled after the fact; the
+    // destination must be spelled without `..`.
+    if dst
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "destination {} contains a '..' component — spell the destination without it \
+             (the kernel resolves symlinks before applying '..', so the path checked would not \
+             be the path written)",
+            dst.display()
+        );
+    }
     let dst_abs = if dst.is_absolute() {
         normalize_lexically(dst)
     } else {
@@ -463,19 +555,28 @@ fn validate_destination(src_canon: &Path, dst: &Path, force: bool) -> Result<()>
             dst_abs.display()
         );
     }
-    if dst_resolved.exists() {
-        if !dst_resolved.is_dir() {
-            bail!("{} exists and is not a directory", dst_abs.display());
+    refuse_non_empty_destination(&dst_resolved, &dst_abs, force)
+}
+
+/// The new-or-empty rule, applied to a resolved destination path.
+///
+/// Runs twice: in [`validate_destination`] against the lexically resolved
+/// spelling, and in [`export_tree`] again against the kernel-resolved root
+/// that is actually written, because the two resolvers can diverge.
+fn refuse_non_empty_destination(resolved: &Path, spelled: &Path, force: bool) -> Result<()> {
+    if resolved.exists() {
+        if !resolved.is_dir() {
+            bail!("{} exists and is not a directory", spelled.display());
         }
-        let empty = std::fs::read_dir(&dst_resolved)
-            .with_context(|| format!("cannot read {}", dst_abs.display()))?
+        let empty = std::fs::read_dir(resolved)
+            .with_context(|| format!("cannot read {}", spelled.display()))?
             .next()
             .is_none();
         if !empty && !force {
             bail!(
                 "{} is not empty (refusing to merge into it — a half-masked mixed tree is \
                  the one output that looks complete and is not; pass --force to write into it)",
-                dst_abs.display()
+                spelled.display()
             );
         }
     }
@@ -563,11 +664,20 @@ fn write_private(dst_root: &Path, rel_path: &Path, bytes: &[u8]) -> Result<()> {
                 .unwrap_or_default(),
             crate::replace::random_hex(8)
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut options = std::fs::OpenOptions::new();
+        // Exclusive creation: an existing entry at that name is never opened
+        // or followed, so there is no temp path to pre-occupy.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Mode 600 from the moment of creation: the payload is on disk
+            // from the first write, and leaving the mode to the umask would
+            // keep it group/other readable for the whole write+fsync window.
+            // The post-write proof below stays — it verifies what landed.
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && collided < 16 => {
                 collided += 1;
@@ -648,7 +758,17 @@ fn create_dir_all_below_root(root: &Path, dir: &Path) -> Result<()> {
             ),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current)
+                // Directories this export creates are mode 0700 from the moment
+                // of creation: nothing in the working copy owes group/other
+                // access, whatever the umask would leave.
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder
+                    .create(&current)
                     .with_context(|| format!("cannot create {}", current.display()))?;
             }
             Err(error) => {

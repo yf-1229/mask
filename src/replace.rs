@@ -316,11 +316,41 @@ pub fn compute_replacements(
 }
 
 /// Build the masked text. Replacements are sorted so spans never shift.
+///
+/// Defense in depth: the detection pipeline hands over non-overlapping,
+/// in-bounds spans, but a span that overlapped the one before it used to slice
+/// backwards and panic the whole process on crafted document text (stacked
+/// honorifics produced overlapping suspect spans). Overlaps are therefore
+/// merged into their union here — the first token covers it, so every claimed
+/// byte is masked; over-masking is the fail-closed direction — and spans are
+/// clamped to the text instead of slicing out of bounds.
 pub fn apply_replacements(text: &str, mut replacements: Vec<Replacement>) -> String {
     replacements.sort_by_key(|r| r.start);
+    let mut merged: Vec<Replacement> = Vec::with_capacity(replacements.len());
+    for r in replacements {
+        let start = r.start.min(text.len());
+        let end = r.end.min(text.len()).max(start);
+        // Empty, inverted or entirely out-of-bounds span: nothing to mask, and
+        // the old code would have sliced out of bounds. No pipeline path
+        // constructs one; skip rather than panic.
+        if start == end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start < last.end {
+                last.end = last.end.max(end);
+                continue;
+            }
+        }
+        merged.push(Replacement {
+            start,
+            end,
+            token: r.token,
+        });
+    }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for r in replacements {
+    for r in merged {
         out.push_str(&text[cursor..r.start]);
         out.push_str(&r.token);
         cursor = r.end;
@@ -388,5 +418,64 @@ mod tests {
             first.token
         );
         assert_eq!(map.restore_value(&first.token), Some("山田太郎"));
+    }
+
+    fn replacement(start: usize, end: usize, token: &str) -> Replacement {
+        Replacement {
+            start,
+            end,
+            token: token.to_string(),
+        }
+    }
+
+    #[test]
+    fn overlapping_replacements_merge_into_their_union() {
+        // The run-4 panic: stacked honorifics handed apply_replacements
+        // overlapping spans and the backward slice aborted the process. The
+        // defense merges them: the first token covers the union, so every
+        // claimed byte is masked and nothing panics.
+        let text = "丼丼君様";
+        let out = apply_replacements(
+            text,
+            vec![replacement(0, 6, "⟦人名1⟧"), replacement(0, 9, "⟦人名2⟧")],
+        );
+        assert_eq!(out, "⟦人名1⟧様");
+
+        // A partial overlap and a chain merge the same way (spans are byte
+        // ranges on character boundaries, as the detectors produce them).
+        let out = apply_replacements(
+            text,
+            vec![replacement(0, 6, "⟦人名1⟧"), replacement(3, 9, "⟦人名2⟧")],
+        );
+        assert_eq!(out, "⟦人名1⟧様");
+        let out = apply_replacements(
+            text,
+            vec![
+                replacement(0, 6, "⟦人名1⟧"),
+                replacement(3, 9, "⟦人名2⟧"),
+                replacement(6, 12, "⟦人名3⟧"),
+            ],
+        );
+        assert_eq!(out, "⟦人名1⟧");
+
+        // Non-overlapping spans are untouched.
+        let out = apply_replacements(
+            "山田と佐藤",
+            vec![replacement(0, 6, "⟦人名1⟧"), replacement(9, 15, "⟦人名2⟧")],
+        );
+        assert_eq!(out, "⟦人名1⟧と⟦人名2⟧");
+    }
+
+    #[test]
+    fn out_of_bounds_replacements_are_clamped_not_sliced() {
+        // Defense in depth: a span past the end used to slice out of bounds.
+        let out = apply_replacements("abc", vec![replacement(2, 100, "⟦X⟧")]);
+        assert_eq!(out, "ab⟦X⟧");
+        // Entirely out of bounds or inverted: nothing to mask, no panic.
+        let out = apply_replacements(
+            "abc",
+            vec![replacement(10, 100, "⟦X⟧"), replacement(2, 1, "⟦Y⟧")],
+        );
+        assert_eq!(out, "abc");
     }
 }

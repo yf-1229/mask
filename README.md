@@ -278,9 +278,15 @@ mask structure < notes.md                      # …or on stdin
 ```
 
 - **It is a build feature, not a flag.** `--features structure` adds a pure-Rust
-  morphological segmenter (Lindera with an embedded IPADIC dictionary): no model
-  download, no runtime, the single-binary promise holds. A build without it
-  answers `error: this build has no structure mode` and exits 1 — it does not
+  morphological segmenter (Lindera + IPADIC). Builds from this repository embed
+  the dictionary vendored under `packaging/vendor/ipadic/` (sha256-pinned in
+  `SHA256SUMS` there): no model download, no network, no runtime dependency,
+  and the single-binary promise holds — a cold `--offline` build needs nothing
+  but the repository. Packages that exclude `packaging/` (the crates.io
+  package) carry no dictionary: `mask structure` then loads one from the
+  directory named by `MASK_STRUCTURE_DICTIONARY`, and refuses with a clear
+  error when it is unset. A build without the feature answers
+  `error: this build has no structure mode` and exits 1 — it does not
   quietly mask less
 - **What it keeps, on purpose.** Predicates and their noun stems (`退院` `解雇`
   `確認`), demonstratives (`それ` `その`), suffixes and non-independent nouns
@@ -908,16 +914,23 @@ and the ones that still work are: `MASK_CONFIG`, `MASK_USE_NER`,
 `MASK_JUDGE_ENDPOINT`, `MASK_JUDGE_MODEL`, `MASK_JUDGE_COMMAND`,
 `MASK_JUDGE_TIMEOUT_SECONDS`, `MASK_JUDGE_CONTEXT_CHARS`,
 `MASK_JUDGE_ALLOW_REMOTE`, `MASK_STRUCTURE_COMMAND`,
-`MASK_STRUCTURE_TIMEOUT_SECONDS`, and `MASK_UPDATE_URL` (which points `mask update`'s
+`MASK_STRUCTURE_TIMEOUT_SECONDS`, `MASK_STRUCTURE_DICTIONARY` (the compiled
+dictionary directory `mask structure` loads from, in builds whose package does
+not carry the vendored one), and `MASK_UPDATE_URL` (which points `mask update`'s
 crates.io lookup at a mirror or a test server — the answer is a version number,
 so a wrong URL can only produce a wrong number). Every 1.x variable that governed
 the relay is gone; the [migration section](#migrating-from-1x) lists them.
 
 Resolution order, first match wins: `--config <path>`, `$MASK_CONFIG`,
 `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml`, or
-`%APPDATA%\mask\mask.toml` on Windows), then `./mask.toml`. The config directory
-outranks the working directory on purpose: a checkout is somewhere an agent
-writes. Keep the real file there with mode 600.
+`%APPDATA%\mask\mask.toml` on Windows). A config sitting in the working
+directory is **refused, not read**: a checkout is somewhere an agent writes,
+and a planted config chooses the dictionary (its `keep` lines would leave real
+values visible) and the judge command (which receives real values on stdin).
+The refusal names the migration path — pass `--config <path>` explicitly if you
+trust the file, or run `mask setup` to write the operator config outside the
+checkout. The config directory outranks the working directory on purpose.
+Keep the real file there with mode 600.
 
 A 1.x file is refused by name rather than half-read (`[server]`, `[upstream]`,
 `[gateway]`, and `[session] scope = "request"`), so an old posture cannot look

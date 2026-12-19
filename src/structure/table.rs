@@ -29,6 +29,7 @@
 //!   the working directory is where an agent writes (see `crate::config`).
 
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -183,15 +184,70 @@ pub struct ProjectTypes {
 }
 
 impl ProjectTypes {
+    /// The most a project type file may hold: a label list, not a document.
+    const MAX_PROJECT_FILE_BYTES: u64 = 64 * 1024;
+
     /// Read the file when it exists. A file that exists but does not parse is
     /// an error: silently ignoring it would run with a smaller table than the
     /// operator wrote.
+    ///
+    /// The read is bounded and does not follow symlinks (the run-4 finding
+    /// structure-project-types-read-unbounded-follows-symlinks): the working
+    /// directory is where an untrusted checkout or an agent writes, and a
+    /// project file that was a symlink to /dev/zero used to hang the command
+    /// with no bound and ~1 GB/s of memory growth. A path that is not a small
+    /// regular file is a load error, reported without echoing any content.
     pub fn load(path: &Path) -> Result<Option<Self>> {
-        if !path.exists() {
-            return Ok(None);
+        // lstat, not stat: a symlink is refused, never followed.
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot stat {}", path.display()))
+            }
+        };
+        if !metadata.file_type().is_file() {
+            bail!(
+                "{} is not a regular file — a project type file must be one; symlinks and \
+                 special files are refused",
+                path.display()
+            );
         }
-        let text = std::fs::read_to_string(path)
+        if metadata.len() > Self::MAX_PROJECT_FILE_BYTES {
+            bail!(
+                "{} is {} bytes; a project type file may hold at most {} bytes (it is a label \
+                 list, not a document)",
+                path.display(),
+                metadata.len(),
+                Self::MAX_PROJECT_FILE_BYTES
+            );
+        }
+        // Re-judge what was actually opened, not the path: a file swapped
+        // between the lstat and the open is caught by the descriptor's own
+        // metadata, and the read itself is capped, so no swap can turn this
+        // into an unbounded read.
+        let file =
+            std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let opened = file
+            .metadata()
+            .with_context(|| format!("cannot stat {}", path.display()))?;
+        if !opened.is_file() || opened.len() > Self::MAX_PROJECT_FILE_BYTES {
+            bail!(
+                "{} changed between the check and the open — run the command again",
+                path.display()
+            );
+        }
+        let mut text = String::new();
+        file.take(Self::MAX_PROJECT_FILE_BYTES + 1)
+            .read_to_string(&mut text)
             .with_context(|| format!("cannot read {}", path.display()))?;
+        if text.len() as u64 > Self::MAX_PROJECT_FILE_BYTES {
+            bail!(
+                "{} grew past the {} byte cap while being read — run the command again",
+                path.display(),
+                Self::MAX_PROJECT_FILE_BYTES
+            );
+        }
         let project: ProjectTypes = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("invalid {}: {e}", path.display()))?;
         Ok(Some(project))
@@ -331,5 +387,68 @@ mod tests {
     fn a_duplicate_after_normalization_is_refused() {
         let error = TypeTable::from_config(&s(&["ＡＢ", "AB"]), &[]).unwrap_err();
         assert!(error.to_string().contains("twice"), "{error}");
+    }
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mask-project-types-{}-{unique}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the scratch directory");
+        dir
+    }
+
+    #[test]
+    fn a_missing_project_file_loads_as_none() {
+        let dir = scratch("missing");
+        let loaded = ProjectTypes::load(&dir.join("mask.types.toml")).expect("loads");
+        assert!(loaded.is_none(), "{loaded:?}");
+    }
+
+    #[test]
+    fn a_small_project_file_loads() {
+        let dir = scratch("small");
+        let path = dir.join("mask.types.toml");
+        std::fs::write(&path, "types = [\"疾患\"]\n").expect("writes");
+        let loaded = ProjectTypes::load(&path).expect("loads").expect("present");
+        assert_eq!(loaded.types, s(&["疾患"]));
+    }
+
+    #[test]
+    fn an_oversized_project_file_is_refused() {
+        // The run-4 finding structure-project-types-read-unbounded-follows-symlinks:
+        // the read had no bound. A label list never needs 64 KiB.
+        let dir = scratch("oversized");
+        let path = dir.join("mask.types.toml");
+        std::fs::write(&path, vec![b'a'; 64 * 1024 + 1]).expect("writes");
+        let error = ProjectTypes::load(&path).unwrap_err();
+        assert!(error.to_string().contains("at most"), "{error}");
+    }
+
+    #[test]
+    fn a_directory_is_refused_as_a_project_file() {
+        let dir = scratch("directory");
+        let error = ProjectTypes::load(&dir).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_file_is_refused() {
+        // The finding's shape: a link in the working directory used to be
+        // followed with no bound (to /dev/zero it hung the command). The target
+        // here is a small real file, so a regression fails fast instead of
+        // hanging the suite.
+        let dir = scratch("symlink");
+        let target = dir.join("real.toml");
+        std::fs::write(&target, "types = [\"疾患\"]\n").expect("writes");
+        let link = dir.join("mask.types.toml");
+        std::os::unix::fs::symlink(&target, &link).expect("symlinks");
+        let error = ProjectTypes::load(&link).unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 }

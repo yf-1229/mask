@@ -179,3 +179,69 @@ fn the_operator_config_directory_outranks_the_working_directory() {
     std::env::remove_var("XDG_CONFIG_HOME");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Isolate the operator's own config (HOME and XDG_CONFIG_HOME point at empty
+/// scratch directories) and remove MASK_CONFIG, so the working-directory branch
+/// of the resolution is the one under test. Returns the previous values to
+/// restore.
+fn isolate_operator_config(name: &str) -> (Option<String>, Option<String>) {
+    let home = temp_path(name);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("mkdir");
+    let previous_home = std::env::var("HOME").ok();
+    let previous_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", home.join("xdg"));
+    std::env::remove_var("MASK_CONFIG");
+    (previous_home, previous_xdg)
+}
+
+fn restore_operator_config(previous: (Option<String>, Option<String>)) {
+    match previous.0 {
+        Some(value) => std::env::set_var("HOME", value),
+        None => std::env::remove_var("HOME"),
+    }
+    match previous.1 {
+        Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+        None => std::env::remove_var("XDG_CONFIG_HOME"),
+    }
+}
+
+#[test]
+fn a_working_directory_config_is_refused_not_loaded() {
+    // The run-4 finding dictionary-keep-unmask-via-config-provenance: a config
+    // an agent planted in a checkout chose the dictionary (its `keep` lines
+    // leave real values visible in every later run, invisible to the output
+    // gate) and the judge command (which receives real candidate values on
+    // stdin). The working-directory file is now a loud refusal with the
+    // migration path — and the same file loads when the operator names it
+    // explicitly, which is the trust decision the provenance bound records.
+    let _guard = env_lock();
+    let previous = isolate_operator_config("cwd-config-home");
+    let dir = temp_path("cwd-config");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let local = dir.join(DEFAULT_CONFIG_NAME);
+    std::fs::write(&local, "[session]\ncapacity = 77\n").expect("write");
+
+    let previous_cwd = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir(&dir).expect("chdir");
+    let refused = Config::load(None);
+    let target = mask::cli::setup_target(None);
+    std::env::set_current_dir(&previous_cwd).expect("restore cwd");
+
+    let message = format!("{:#}", refused.unwrap_err());
+    assert!(message.contains("refusing to load"), "{message}");
+    assert!(message.contains("--config"), "{message}");
+    let message = target.unwrap_err().to_string();
+    assert!(message.contains("refusing to write"), "{message}");
+
+    // The same file, named explicitly, is the operator's choice and loads.
+    let loaded = Config::load(Some(&local)).expect("the explicit path loads");
+    assert_eq!(loaded.session_capacity, 77);
+    let target = mask::cli::setup_target(Some(&local)).expect("the explicit target");
+    assert_eq!(target, local);
+
+    restore_operator_config(previous);
+    let _ = std::fs::remove_dir_all(&dir);
+}

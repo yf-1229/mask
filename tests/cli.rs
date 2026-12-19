@@ -268,14 +268,18 @@ fn help_lists_the_vault_workflow() {
 
 /// A value the session detected must not survive into what the command writes.
 ///
-/// The evasion here is real: the dictionary registers the ASCII form, detection
-/// matches raw bytes only, and a full-width copy of the same value stays in the
-/// text. The gate normalizes both sides, so the output is refused instead of
-/// written — which is exactly the guarantee the outbound leak gate used to give.
+/// The surviving copy here is a width variant: the email rule matches raw
+/// bytes only, so the full-width rendering of the same address stays in the
+/// text while the ASCII form is masked and bound. (A dictionary term's width
+/// variants no longer survive: the dictionary shares the crate's NFKC value
+/// identity and detects them directly, so the backstop is pinned here with
+/// the rule layer.) The gate normalizes both sides, so the output is refused
+/// instead of written — which is exactly the guarantee the outbound leak gate
+/// used to give.
 #[test]
 fn the_output_gate_refuses_a_value_that_survived_masking() {
     let dir = common::temp_dir("gate-check");
-    let dictionary = common::dict_file(&[("ABC123", "org")]);
+    let dictionary = common::dict_file(&[] as &[(&str, &str)]);
     let config = common::config_file("gate.toml", &dictionary, "");
 
     let output = run(
@@ -285,7 +289,7 @@ fn the_output_gate_refuses_a_value_that_survived_masking() {
             "--config",
             config.to_str().expect("path"),
             "check",
-            "連絡先は ABC123 と ＡＢＣ１２３ です",
+            "連絡先は tanaka@example.com と ｔａｎａｋａ@example.com です",
         ],
     );
     assert_eq!(output.status.code(), Some(1), "the gate must fail closed");
@@ -298,8 +302,8 @@ fn the_output_gate_refuses_a_value_that_survived_masking() {
     assert!(stderr.contains(":1"), "the report names the line: {stderr}");
     assert!(stderr.contains("value sha256:"), "{stderr}");
     // The report never repeats the value it is reporting.
-    assert!(!stderr.contains("ABC123"), "{stderr}");
-    assert!(!stderr.contains("ＡＢＣ"), "{stderr}");
+    assert!(!stderr.contains("tanaka"), "{stderr}");
+    assert!(!stderr.contains("ｔａｎａｋａ"), "{stderr}");
 }
 
 #[test]
@@ -653,13 +657,19 @@ mod quick {
     }
 
     /// The gate fires before the file is written, so a masked file that still
-    /// carries a real value never reaches the disk.
+    /// carries a real value never reaches the disk. The surviving value is the
+    /// full-width rendering of the address the email rule masked and bound
+    /// (the same backstop as `the_output_gate_refuses_a_value_that_survived_masking`).
     #[test]
     fn a_gated_quick_mask_writes_no_file() {
         let dir = crate::common::temp_dir("quick-gate");
-        let dictionary = crate::common::dict_file(&[("ABC123", "org")]);
+        let dictionary = crate::common::dict_file(&[] as &[(&str, &str)]);
         let config = crate::common::config_file("quick-gate.toml", &dictionary, "");
-        std::fs::write(dir.join("notes.txt"), "連絡先は ABC123 と ＡＢＣ１２３\n").expect("write");
+        std::fs::write(
+            dir.join("notes.txt"),
+            "連絡先は tanaka@example.com と ｔａｎａｋａ@example.com\n",
+        )
+        .expect("write");
 
         let output = run(
             &dir,

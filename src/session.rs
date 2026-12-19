@@ -2,7 +2,7 @@
 //! restore -> audit).
 
 use crate::detect::suspect::{self, Suspicion};
-use crate::detect::{detect, dictionary::UserDictionary, ner::NativeNer};
+use crate::detect::{detect, dictionary::UserDictionary, merge, ner::NativeNer};
 use crate::judge::{Adjudicator, JudgeStats};
 use crate::replace::{mask_text, PseudonymMap, SessionFull, DEFAULT_SESSION_CAPACITY};
 use crate::restore::{audit_output, restore, RestoreResult};
@@ -80,7 +80,17 @@ impl Session {
         let mut result = detect(text, Some(&self.dictionary), self.ner.as_ref());
         let suspicions = suspect::scan(text, &result);
         if !suspicions.is_empty() {
-            result.entities.extend(suspect::entities(text, &suspicions));
+            // The suspect layer checks each span only against *detected*
+            // entities, never against the suspicions already found, so stacked
+            // honorifics hand over overlapping spans ('丼丼君様' produced (0,6)
+            // and (0,9)) that used to panic the replacement slicing. Re-run the
+            // same overlap merge `detect` uses over the new spans before
+            // extending: detect's accepted set is untouched (a suspicion never
+            // overlaps it), and the suspicions cannot overlap each other or
+            // anything else after this.
+            result
+                .entities
+                .extend(merge(suspect::entities(text, &suspicions)));
             result
                 .entities
                 .sort_by_key(|entity| (entity.start, entity.end));

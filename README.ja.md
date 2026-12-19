@@ -220,10 +220,15 @@ mask structure < notes.md                      # …または stdin
 ```
 
 - **フラグではなくビルドのフィーチャです。** `--features structure` で、純 Rust の
-  形態素解析器（Lindera + 埋め込み IPADIC 辞書）が入ります。モデルのダウンロードも
-  実行時依存も無く、単一バイナリの約束は保たれます。フィーチャ無しのビルドは
-  `error: this build has no structure mode` を出して exit 1 — 黙ってマスクを減らす
-  ことはしません
+  形態素解析器（Lindera + IPADIC）が入ります。このリポジトリからのビルドは
+  `packaging/vendor/ipadic/` に vendor した辞書（`SHA256SUMS` で sha256 固定）を
+  バイナリに埋め込むので、モデルのダウンロードもネットワークも実行時依存も無く、
+  単一バイナリの約束は保たれます（`--offline` のコールドビルドがリポジトリだけで
+  完了します）。`packaging/` を含まないパッケージ（crates.io 版）には辞書が
+  入らないため、`mask structure` は環境変数 `MASK_STRUCTURE_DICTIONARY` が指す
+  ディレクトリから読み込み、未設定なら明示的に拒否します。フィーチャ無しの
+  ビルドは `error: this build has no structure mode` を出して exit 1 —
+  黙ってマスクを減らすことはしません
 - **残すもの（意図的）**: 述語とその名詞語幹（`退院` `解雇` `確認`）、指示詞（`それ`
   `その`）、接尾辞と非自立名詞（`さん` `こと` `ため`）、副詞的名詞（`来週` `今日`）。
   地名の接尾辞は名前側に畳むので、`東京都港区` は `⟦場所…⟧都⟦場所…⟧区` ではなく
@@ -721,14 +726,22 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
 ```
 
 - 解決順（最初に見つかったもの）: `--config <path>` → `$MASK_CONFIG` →
-  `$XDG_CONFIG_HOME/mask/mask.toml`（`~/.config/mask/mask.toml`）→ `./mask.toml`。
-  設定ディレクトリが優先なのは、チェックアウトがエージェントの動く場所だからです
+  `$XDG_CONFIG_HOME/mask/mask.toml`（`~/.config/mask/mask.toml`）。
+  作業ディレクトリにある設定ファイルは**読みません（拒否します）**:
+  チェックアウトはエージェントが書く場所で、植え付けられた設定が辞書
+  （`keep` 行は実値を見えたままにする）や judge コマンド（実値を stdin で受け取る）
+  を選べてしまうからです。拒否メッセージに移行パスが示されます — ファイルを
+  信頼するなら `--config <path>` を明示するか、`mask setup` で設定ディレクトリに
+  書いてください。設定ディレクトリが優先なのは、チェックアウトがエージェントの
+  動く場所だからです
 - 有効な環境変数: `MASK_CONFIG`（読むファイルを選ぶ）。以下はファイルの値を
   上書きします — `MASK_USE_NER`、`MASK_DICTIONARY`、`MASK_SESSION_CAPACITY`、
   `MASK_OCR_MODELS`、`MASK_JUDGE_ENDPOINT`、`MASK_JUDGE_MODEL`、
   `MASK_JUDGE_COMMAND`、`MASK_JUDGE_TIMEOUT_SECONDS`、`MASK_JUDGE_CONTEXT_CHARS`、
   `MASK_JUDGE_ALLOW_REMOTE`、`MASK_STRUCTURE_COMMAND`、
-  `MASK_STRUCTURE_TIMEOUT_SECONDS`、`MASK_UPDATE_URL`（`mask update` の照会先）
+  `MASK_STRUCTURE_TIMEOUT_SECONDS`、`MASK_STRUCTURE_DICTIONARY`（vendor 辞書を
+  含まないパッケージで `mask structure` が読む辞書ディレクトリ）、
+  `MASK_UPDATE_URL`（`mask update` の照会先）
 - 1.x のファイルにある `[server]`、`[upstream]`、`[gateway]` は名前で拒否されます。
   `[gateway]` の `ocr_models` は `[mask] ocr_models` に移しました
 - 辞書のタイプ: `person` / `org` / `location` / `address` / `phone` / `email` /

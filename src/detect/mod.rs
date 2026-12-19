@@ -30,9 +30,22 @@ pub fn detect(
     if let Some(ner) = ner {
         entities.extend(ner.scan(text));
     }
+    DetectionResult::new(text.to_string(), accepted(text, entities, dictionary))
+}
+
+/// The accepted set both [`detect`] and [`explain`] report: the per-layer
+/// matches with the keep windows subtracted, *then* the overlap merge — in
+/// that order, in one function, so the two can never diverge again. The order
+/// matters: merge is not monotone under pre-filtering, so subtracting keeps
+/// after the merge (as `explain` once did) reports spans that were not masked
+/// and omits spans that were.
+fn accepted(text: &str, entities: Vec<Entity>, dictionary: Option<&UserDictionary>) -> Vec<Entity> {
     let keeps = keep_spans(text, dictionary);
-    entities.retain(|entity| !contained_in(&keeps, (entity.start, entity.end)));
-    DetectionResult::new(text.to_string(), merge(entities))
+    let entities = entities
+        .into_iter()
+        .filter(|entity| !contained_in(&keeps, (entity.start, entity.end)))
+        .collect();
+    merge(entities)
 }
 
 /// One detected span plus the layer/rule that accepted it.
@@ -47,8 +60,9 @@ pub struct Explanation {
 }
 
 /// Detection with reasons attached, in the same order and with the same spans
-/// as [`detect`]. Adds no behaviour: the accepted set is computed by `detect`'s
-/// merge rule over the same per-layer matches.
+/// as [`detect`]. Adds no behaviour: the accepted set is [`accepted`], the same
+/// function `detect` uses, over the same per-layer matches; this only attaches
+/// the accepting layer's label to each survivor.
 pub fn explain(
     text: &str,
     dictionary: Option<&UserDictionary>,
@@ -68,10 +82,8 @@ pub fn explain(
     }
 
     let entities: Vec<Entity> = raw.iter().map(|(entity, _)| entity.clone()).collect();
-    let keeps = keep_spans(text, dictionary);
-    merge(entities)
+    accepted(text, entities, dictionary)
         .into_iter()
-        .filter(|entity| !contained_in(&keeps, (entity.start, entity.end)))
         .map(|entity| {
             let reason = raw
                 .iter()
