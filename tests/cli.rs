@@ -468,6 +468,45 @@ mod quick {
     }
 
     #[test]
+    fn quick_mask_refuses_a_name_that_only_a_later_file_binds() {
+        // The per-file name gate runs against the bindings current at that
+        // moment, so a value first bound by a LATER file can sit in an EARLIER
+        // file's name. The delivery-time re-check (the run-4 finding
+        // name-gate-checked-before-the-value-is-bound, quick-mask half) must
+        // catch it before the run reports success.
+        let dir = crate::common::temp_dir("quick-name-gate");
+        let dictionary = crate::common::dict_file(&[("山田太郎", "person")]);
+        let config = crate::common::config_file("quick-name-gate.toml", &dictionary, "");
+        // Processed first, while nothing is bound yet: its NAME carries the
+        // value but its content does not.
+        std::fs::write(dir.join("A-山田太郎.txt"), "just a note\n").expect("write");
+        // Processed second: its content binds the value.
+        std::fs::write(dir.join("b.txt"), "山田太郎さんへ。\n").expect("write");
+
+        let output = binary()
+            .current_dir(&dir)
+            .args(["--no-color", "--config"])
+            .arg(&config)
+            .args(["A-山田太郎.txt", "b.txt"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("cannot run mask");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the delivery-time re-check refuses: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (stdout, stderr) = super::text(&output);
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("[output gate]"), "{stderr}");
+        assert!(stderr.contains("delete"), "{stderr}");
+        // The bail is non-destructive: the file was already written, and the
+        // message says to delete it rather than silently removing files.
+        assert!(dir.join("A-山田太郎_masked.txt").exists());
+    }
+
+    #[test]
     fn quick_mask_writes_a_masked_file_and_leaves_the_original_alone() {
         let dir = crate::common::temp_dir("quick-file");
         let original = dir.join("notes.md");

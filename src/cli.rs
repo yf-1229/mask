@@ -1430,6 +1430,8 @@ fn cmd_quick_mask(
     let mut session = session_for(config, interactive)?;
     let mut suspicious = 0usize;
     let mut refused = false;
+    // Files this run actually wrote, for the delivery-time name re-check below.
+    let mut written: Vec<PathBuf> = Vec::new();
     if !files.is_empty() && !flags.stdout && !flags.force {
         // Refuse before masking anything: a stale `_masked` file is a delivery
         // mistake, and half a run would leave the rest missing.
@@ -1519,12 +1521,30 @@ fn cmd_quick_mask(
                     );
                 } else {
                     write_file_atomic(&target, &masked, 0o600)?;
+                    written.push(target.clone());
                     eprintln!(
                         "{}",
                         render_quick_mask(&label, Some(&target), &text, &result, &hints, colorize)
                     );
                 }
             }
+        }
+    }
+    // Delivery-time name re-check: the per-file check above ran against the
+    // bindings current at that moment, so a value first bound by a LATER file
+    // can still sit in an EARLIER file's name. Re-check every written target
+    // against the session's final bindings before reporting success. The bail
+    // is deliberately non-destructive (the files are already on disk) and
+    // value-free: the gate report above identifies the value by hash only, so
+    // the message never repeats it — delete the `_masked` files this run wrote
+    // before sharing anything.
+    for target in &written {
+        if name_gate_refused(target, &session, colorize) {
+            eprintln!(
+                "error: a file this run already wrote has a name carrying a value bound later \
+                 in the same run — delete the `_masked` files from this run before sharing them"
+            );
+            return Ok(1);
         }
     }
     if let Some(line) = judge_line(&session.judge_stats(), colorize) {
@@ -1982,6 +2002,13 @@ pub fn render_update(
         ));
     }
     for (index, entry) in entries.iter().enumerate() {
+        // A version string comes from executing another binary on PATH, so it
+        // is rendered escaped like every other externally sourced byte.
+        let version = entry
+            .version
+            .as_deref()
+            .map(crate::terminal::escape)
+            .unwrap_or_else(|| "?".to_string());
         let marker = if entry.current {
             paint("  (this binary)", DIM, colorize)
         } else if index == 0 {
@@ -1997,7 +2024,7 @@ pub fn render_update(
             "  {}. {}  {}{}",
             index + 1,
             paint(&entry.path.display().to_string(), DIM, colorize),
-            entry.version.as_deref().unwrap_or("?"),
+            version,
             marker
         ));
     }
@@ -2007,14 +2034,21 @@ pub fn render_update(
         (false, Some(error), _) => lines.push(format!(
             "{} crates.io   {}",
             light(false, colorize),
-            paint(&format!("could not be queried: {error}"), YELLOW, colorize)
+            paint(
+                &crate::terminal::escape(&format!("could not be queried: {error}")),
+                YELLOW,
+                colorize
+            )
         )),
         (false, None, Some(latest)) => {
             let behind = is_behind(installed, latest);
+            // The feed's version string is network data: escape it like every
+            // other externally sourced byte (the run-4 finding
+            // mask-update-feed-string-unescaped-to-terminal).
             lines.push(format!(
                 "{} crates.io   latest {}  {}",
                 light(!behind, colorize),
-                paint(latest, BOLD, colorize),
+                paint(&crate::terminal::escape(latest), BOLD, colorize),
                 if behind {
                     paint("— behind", YELLOW, colorize)
                 } else {
@@ -2035,7 +2069,7 @@ pub fn render_update(
                 light(false, colorize),
                 paint(&first.path.display().to_string(), YELLOW, colorize),
                 match first.version.as_deref() {
-                    Some(version) => format!(" ({version})"),
+                    Some(version) => format!(" ({})", crate::terminal::escape(version)),
                     None => " (it does not answer --version)".to_string(),
                 }
             ));
@@ -3210,6 +3244,41 @@ mod tests {
             let mode = std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
             assert_eq!(mode & 0o022, 0, "{} is writable by others", path.display());
         }
+    }
+
+    #[test]
+    fn the_update_panel_escapes_externally_sourced_strings() {
+        // The feed's version string and the versions reported by other
+        // binaries on PATH are external data: they must reach the terminal
+        // escaped (the run-4 finding
+        // mask-update-feed-string-unescaped-to-terminal).
+        let hostile = "9.9.9\u{1b}[31m\u{7}";
+        let entries = vec![PathEntry {
+            path: PathBuf::from("/tmp/mask"),
+            version: Some(format!("2.0.0{hostile}")),
+            current: true,
+        }];
+        let with_feed = render_update("2.0.0", Some(hostile), None, &entries, false, false);
+        assert!(
+            !with_feed.contains('\u{1b}') && !with_feed.contains('\u{7}'),
+            "{with_feed:?}"
+        );
+        let with_error = render_update(
+            "2.0.0",
+            None,
+            Some("boom\u{1b}[2J\u{7}"),
+            &entries,
+            false,
+            false,
+        );
+        assert!(
+            !with_error.contains('\u{1b}') && !with_error.contains('\u{7}'),
+            "{with_error:?}"
+        );
+        // Legitimate version strings render unchanged.
+        let clean = render_update("2.0.0", Some("2.0.1"), None, &[], false, false);
+        assert!(clean.contains("2.0.1"), "{clean}");
+        assert!(clean.contains("— behind"), "{clean}");
     }
 
     fn args(raw: &[&str]) -> Vec<String> {
