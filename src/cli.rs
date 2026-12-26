@@ -175,6 +175,9 @@ enum Command {
         /// (counts only, never values) — the contract `mask-guard` parses
         #[arg(long)]
         json: bool,
+        /// exit 1 when a likely miss is found (the same gate `mask audit --strict` gives a docs CI)
+        #[arg(long)]
+        strict: bool,
     },
     /// dry-run over files: mask, then point at likely detection misses
     Audit {
@@ -382,7 +385,8 @@ async fn run(mut cli: Cli) -> Result<i32> {
                     text,
                     explain,
                     json,
-                } => cmd_check(&text, explain, json, &config, interactive, colorize),
+                    strict,
+                } => cmd_check(&text, explain, json, strict, &config, interactive, colorize),
                 Command::Audit {
                     files,
                     strict,
@@ -942,6 +946,7 @@ fn cmd_check(
     args: &[String],
     explain: bool,
     json: bool,
+    strict: bool,
     config: &Config,
     interactive: bool,
     colorize: bool,
@@ -1013,6 +1018,17 @@ fn cmd_check(
                 );
             }
         }
+    }
+    if strict && !suspicions.is_empty() {
+        eprintln!(
+            "{}",
+            paint(
+                "[mask check] --strict: a likely miss was found — register the term before sharing",
+                YELLOW,
+                colorize
+            )
+        );
+        return Ok(1);
     }
     Ok(if refused { 1 } else { 0 })
 }

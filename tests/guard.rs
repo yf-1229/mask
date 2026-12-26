@@ -6,6 +6,9 @@
 
 use std::process::{Command, Stdio};
 
+// Only the Linux-only test below reads the markers; gating the import keeps
+// non-Linux targets free of an unused-import warning.
+#[cfg(target_os = "linux")]
 use mask::guard::AGENT_MARKERS;
 
 fn binary() -> Command {
@@ -142,6 +145,45 @@ fn dict_add_refuses_an_agent_shell_and_writes_nothing() {
         !dictionary.exists(),
         "a refused dict add must not write the dictionary"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_override_lets_dict_add_through_and_writes_the_term() {
+    // The other half of the dict gate: the refusal must be an agent-host
+    // refusal, not a blanket block — the documented override still writes.
+    let dir = temp("dict-add-override");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let config = dir.join("mask.toml");
+    std::fs::write(&config, "").expect("write the config");
+    let dictionary = dir.join("terms.tsv");
+
+    let output = agent_shell(
+        &dir,
+        &[
+            "--no-color",
+            "--allow-agent-host",
+            "--config",
+            config_str(&config),
+            "dict",
+            "add",
+            "山田太郎",
+            "--type",
+            "person",
+            "--file",
+            dictionary.to_str().expect("path"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::fs::read_to_string(&dictionary).expect("the override writes the term");
+    assert!(text.contains("山田太郎\tperson"), "{text}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

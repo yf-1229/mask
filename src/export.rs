@@ -761,6 +761,9 @@ fn create_dir_all_below_root(root: &Path, dir: &Path) -> Result<()> {
                 // Directories this export creates are mode 0700 from the moment
                 // of creation: nothing in the working copy owes group/other
                 // access, whatever the umask would leave.
+                // `mut` is only needed for the unix-only `builder.mode(0o700)`
+                // below; allow it elsewhere so non-unix targets stay warning-free.
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {

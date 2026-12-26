@@ -166,6 +166,22 @@ mod with_the_feature {
     }
 
     #[test]
+    fn kana_names_that_look_like_grammar_are_masked_whole() {
+        // Guarantee pin, fail-closed: つる = つ+る, くに = く+に, てる = て+る would
+        // pass the kana gate if the verb endings were ever added to the keep
+        // list, and ゆきの ends in the particle の — a trailing-particle trim
+        // would leave it visible. Both changes were rejected: zero misses first.
+        // Every one of these names must disappear whole, with no structurer.
+        for name in ["つる", "つぐ", "くに", "てる", "ゆきの", "まさる"] {
+            let (output, stdout, stderr) = run(&format!("{name}。"));
+            assert_eq!(output.status.code(), Some(0), "{name}: {stderr}");
+            assert!(stdout.contains('⟦'), "{name}: {stdout}");
+            assert!(!stdout.contains(name), "{name} survived: {stdout}");
+            assert!(!stderr.contains(name), "{name} in the report: {stderr}");
+        }
+    }
+
+    #[test]
     fn a_registered_term_is_masked_though_the_tokens_are_kept() {
         // 退院 is a サ変接続 stem: the tokenizer keeps it as part of the
         // predicate frame. Registered, it is masked anyway — the dictionary is

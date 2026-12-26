@@ -211,6 +211,16 @@ pub const KEEP_KANA: &[&str] = &[
 /// Only the kana ones can ever appear inside a hiragana run.
 pub const HONORIFICS: &[&str] = &["ちゃん", "さん", "くん", "さま", "たん"];
 
+// Fail-closed note, kept on purpose: the verb endings く/ぐ/す/つ/ぶ/む/る/て and a
+// trailing-particle trim were both considered and rejected. Adding the endings
+// to KEEP_KANA would let a kana name that decomposes into them — つる = つ+る,
+// くに = く+に, てる = て+る — survive unmasked, and no context check can prove
+// otherwise (a kana given name after a kanji surname, 佐藤つる, has exactly the
+// shape of a kanji-stem verb). Trimming a particle-looking tail would leave part
+// of a name whose own tail is a particle — ゆきの ends in の — visible. A run
+// that fails the keep list is therefore masked whole, always: zero misses
+// outranks keeping the predicate frame readable (行く's く is masked too).
+
 /// Hiragana, or the prolonged sound mark that can sit inside a kana name.
 fn is_hiragana(c: char) -> bool {
     ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー'
@@ -306,5 +316,36 @@ mod tests {
         assert_eq!(name[0].2, "人名");
         let plain = violations("まあ、そう");
         assert!(plain.iter().any(|(_, _, label)| label == "その他名詞"));
+    }
+
+    #[test]
+    fn a_kana_name_is_masked_whole_even_when_it_looks_like_grammar() {
+        // Guarantee pin, fail-closed: the keep list deliberately does NOT hold
+        // the verb endings く/ぐ/す/つ/ぶ/む/る/て, because a kana name that
+        // decomposes into them (つる = つ+る, くに = く+に, てる = て+る) would
+        // then pass unmasked. Every run that fails the keep list is masked
+        // whole — including a name whose own tail is a particle (ゆきの ends
+        // in の): no suffix is ever trimmed off a failed run.
+        for name in ["つる", "つぐ", "くに", "てる", "ゆきの", "まさる"] {
+            assert!(!is_kept(name), "{name} must not decompose into keep words");
+            let text = format!("{name}。");
+            let hits = violations(&text);
+            assert_eq!(hits.len(), 1, "{name}");
+            let (start, end, _) = &hits[0];
+            assert_eq!(&text[*start..*end], name, "{name} must be masked whole");
+        }
+    }
+
+    #[test]
+    fn a_particle_after_a_name_is_masked_with_the_name() {
+        // Guarantee pin, fail-closed: まあちゃんが is one run and is masked
+        // whole — trimming が off it would be the D2 change, rejected because
+        // a name can itself end in a particle. Over-masking the particle is
+        // the accepted cost of zero misses.
+        let hits = violations("まあちゃんが来た。");
+        assert_eq!(hits.len(), 1);
+        let (start, end, label) = &hits[0];
+        assert_eq!(&"まあちゃんが来た。"[*start..*end], "まあちゃんが");
+        assert_eq!(label, "人名");
     }
 }
