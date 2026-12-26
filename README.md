@@ -122,6 +122,8 @@ The original file is never modified. The masked text is written atomically as
   is a usage error (exit 2) instead of being ignored
 - `--strict` exits 1 when the conservative layer had to mask a likely miss — the
   same gate `mask audit --strict` gives a docs CI
+- `mask check --strict` runs that same gate on a one-off text: a likely miss turns
+  the exit code into 1 while the masked text is still printed
 - **A first argument that names a subcommand is always the subcommand**, so a
   file called `check` is masked as `mask ./check`. A single directory argument
   (`mask RAW/`) is a usage error that names the destination form
@@ -355,7 +357,7 @@ this table cell by cell.
 | `mask '…'` / `mask --text '…'` | masked text | report, judge line, one-way note, `no such file` note | printed (finding a value is the tool working) | the output gate refused; `--strict` had to mask a likely miss | `--force` or `--stdout` given for text; `--text` without text |
 | `mask < file` | masked text | report, judge line, one-way note | printed | the output gate refused; `--strict` had to mask a likely miss | no input (stdin is a terminal, or empty) |
 | `mask RAW/ WORK/` | — | counts, excluded paths and reasons, likely-miss lines, vault summary, judge line | written | no vault; the destination is not empty and `--force` was not given; the destination is inside the source; the output gate stopped it; a token clash; `--strict` had to mask a likely miss; the shell belongs to an agent | `mask RAW/` with no destination |
-| `mask check` | masked text | `[mask check]` panel (entities by type, length), judge line — or one JSON line with `--json` | printed (finding a value is the tool working) | the output gate refused; no text given | unknown flag |
+| `mask check` | masked text | `[mask check]` panel (entities by type, length), judge line — or one JSON line with `--json` | printed (finding a value is the tool working) | the output gate refused; `--strict` found a likely miss; no text given | unknown flag |
 | `mask check --explain` | masked text | the same, plus the accepted span table (offsets, layer, rule) and the raw values — local opt-in | printed | the output gate refused; no text given | unknown flag |
 | `mask audit` | masked text (`==> file <==` per file; nothing with `--no-output`) | per-file report: entities, suspicious spans, line numbers | reported | `--strict` had to report a suspicious span; the output gate refused; no input | unknown flag |
 | `mask dict add` | one line (`added person …`, `updated …`, `already registered as …`) | a note when the config points somewhere else, or at the next run picking it up | written | the file cannot be read back | unknown type; a term the validator refuses |

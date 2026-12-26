@@ -4,6 +4,18 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
+### New — `mask check --strict`
+
+- `mask check --strict` exits 1 when a likely miss was found in the text — the
+  same gate `mask audit --strict` gives a docs CI, now available on a one-off
+  text. The masked text is still printed; only the exit code moves. Documented
+  in `README.md` / `README.ja.md`
+- The kana gate's keep list was deliberately **not** grown (no verb endings
+  く/ぐ/す/つ/ぶ/む/る/て, no trailing-particle trim): either change could let a
+  kana name slip through (つる = つ+る, ゆきの ends in の), and zero misses
+  outranks keeping the predicate frame readable. The guarantee pins in
+  `src/structure/kana.rs` and `tests/structure.rs` lock this in
+
 ### Security — the fourth audit, closed fail-closed
 
 Every confirmed finding of the run-4 audit that this code could fix is fixed

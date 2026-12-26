@@ -117,6 +117,42 @@ fn binary_check_masks_what_the_detectors_could_not_vouch_for() {
     assert_eq!(counts["by_type"]["secret"], 1, "{stderr}");
 }
 
+/// `--strict` is the same gate `mask audit --strict` gives a docs CI: a likely
+/// miss in the text turns the exit code into 1.
+#[test]
+fn binary_check_strict_exits_1_on_a_likely_miss() {
+    let output = binary()
+        .args([
+            "check",
+            "--no-color",
+            "--strict",
+            "api_key=ghp_A1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWx",
+        ])
+        .output()
+        .expect("cannot run mask");
+    assert_eq!(output.status.code(), Some(1));
+    let (stdout, stderr) = text(&output);
+    // The masked text is still printed; the gate only moves the exit code.
+    assert!(!stdout.contains("ghp_A1b2"), "stdout: {stdout}");
+    assert!(stderr.contains("--strict"), "stderr: {stderr}");
+}
+
+#[test]
+fn binary_check_strict_passes_when_nothing_is_suspicious() {
+    let output = binary()
+        .args([
+            "check",
+            "--no-color",
+            "--strict",
+            "山田太郎さんと090-1234-5678の件",
+        ])
+        .output()
+        .expect("cannot run mask");
+    assert!(output.status.success());
+    let (stdout, _) = text(&output);
+    assert!(stdout.contains('⟦'), "stdout: {stdout}");
+}
+
 #[test]
 fn binary_check_explain_names_the_rule_without_changing_the_output() {
     let output = binary()
