@@ -1,0 +1,9 @@
+# The vendored IPADIC dictionary under packaging/vendor/ipadic/ is embedded
+# into the binary with include_bytes! and pinned byte-for-byte by the
+# SHA256SUMS manifest next to it (checked by
+# structure::ipadic::embedded::tests::the_embedded_bytes_match_the_sha256_manifest).
+# A line-ending conversion on checkout (Windows core.autocrlf=true converts
+# text-detected files such as metadata.json to CRLF) changes the embedded
+# bytes and breaks that pin on Windows only. Treat every file in this
+# directory as binary so git never rewrites line endings, on any platform.
+packaging/vendor/ipadic/** binary
