@@ -86,8 +86,7 @@ jobs:
         run: |
           cargo run --quiet -- --version
           cargo run --quiet -- --no-color check "山田太郎さんと090-1234-5678の件"
-          cargo run --quiet -- --no-color \
-            structure "東京都港区の山田太郎さんに確認します。"
+          cargo run --quiet -- --no-color structure "東京都港区の山田太郎さんに確認します。"
 
   no-default-features:
     name: cargo test --no-default-features (ubuntu)
