@@ -228,7 +228,7 @@ enum Command {
         #[arg(long, default_value_t = 5.0)]
         timeout: f64,
     },
-    /// mask every noun and keep the predicate frame (built with `--features structure`)
+    /// mask every noun and keep the predicate frame
     Structure {
         /// text to structure (or pipe via stdin)
         text: Vec<String>,
@@ -937,7 +937,9 @@ fn cmd_structure(
     _colorize: bool,
 ) -> Result<i32> {
     eprintln!(
-        "error: this build has no structure mode — rebuild with `cargo build --features structure`"
+        "error: this build has no structure mode — it is part of the default build, and this \
+         one was built with --no-default-features. Rebuild without --no-default-features, \
+         or add --features structure"
     );
     Ok(1)
 }

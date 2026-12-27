@@ -27,9 +27,11 @@ and no vault: it writes its own temporary directories and fake judges.
 The default build runs 280 tests: 93 in the library, and the rest spread over
 sixteen integration binaries (`tests/pipeline.rs`, `tests/cli.rs`,
 `tests/dictionary.rs`, `tests/export.rs`, `tests/vault_cli.rs` and the others).
-`cargo test --features structure` adds the all-noun mode's own suite (317 in
+`cargo test` already includes the all-noun mode's own suite (317 in
 total on Linux and macOS; four of those drive a real structurer process, so they
-are Unix-only), and `cargo test --features ocr` the image path. There is one `#[ignore]`d
+are Unix-only) — structure mode is in the default build, and
+`cargo test --no-default-features` pins the opt-out;
+`cargo test --features ocr` adds the image path. There is one `#[ignore]`d
 test — the real PP-OCRv4 engine on a rendered page — which needs `--features ocr`,
 a model directory in `MASK_OCR_MODELS`, and `cargo test -- --ignored`.
 

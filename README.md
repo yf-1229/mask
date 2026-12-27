@@ -38,7 +38,7 @@ the mapping stays on this machine.
   (`mask RAW/ WORK/`) writes a masked working copy and records the mapping in
   the vault, so `mask restore` can resolve it next week
 - **A second question to ask of text you cannot afford to miss in.**
-  `mask structure` (`--features structure`) masks **every noun** and keeps the
+  `mask structure` masks **every noun** and keeps the
   predicate frame, so a name no lexicon ever saw is masked because it is a noun,
   not because a detector recognized it. See [structure mode](#structure-mode-mask-every-noun)
 - **The vault** (`mask setup --vault`): argon2id at 256 MiB per attempt plus
@@ -72,7 +72,7 @@ lookup in `mask update`.
 | `mask check` | dry run over text: masked text on stdout, counts and types on stderr. Nothing is written, nothing is sent |
 | `mask audit` | dry run over whole files: mask them, then point at the lines that look like names your dictionary does not have |
 | `mask dict` | `add` registers a term (or corrects its type), `list` prints `term<TAB>type`, `check` validates the file by counts and line numbers |
-| `mask structure` | masks every noun and keeps the predicate frame (a build feature: `--features structure`). Text in, masked text out, one-way — nothing can be restored |
+| `mask structure` | masks every noun and keeps the predicate frame (in the default build; `--no-default-features` removes it and the command then refuses). Text in, masked text out, one-way — nothing can be restored |
 | `mask setup` | writes the config and the dictionary the first time; `--check` is the doctor; `--vault` creates the vault (and `--import DIR` seals originals into it) |
 | `mask restore` | resolves pseudonyms back to real values from the vault — a human's terminal, a passphrase you type |
 | `mask update` | is this binary the newest one, and which `mask` on `PATH` actually wins? |
@@ -279,16 +279,20 @@ mask structure < notes.md                      # …or on stdin
 ⟦人名jwf6dmbh⟧が契約書を確認した。
 ```
 
-- **It is a build feature, not a flag.** `--features structure` adds a pure-Rust
+- **It is in the default build, not a flag you opt into.** Structure mode is
+  compiled in unless you build with `--no-default-features`, using a pure-Rust
   morphological segmenter (Lindera + IPADIC). Builds from this repository embed
   the dictionary vendored under `packaging/vendor/ipadic/` (sha256-pinned in
   `SHA256SUMS` there): no model download, no network, no runtime dependency,
   and the single-binary promise holds — a cold `--offline` build needs nothing
-  but the repository. Packages that exclude `packaging/` (the crates.io
-  package) carry no dictionary: `mask structure` then loads one from the
-  directory named by `MASK_STRUCTURE_DICTIONARY`, and refuses with a clear
-  error when it is unset. A build without the feature answers
-  `error: this build has no structure mode` and exits 1 — it does not
+  but the repository. The price is size: the embedded dictionary is about
+  46 MB, so the release binary is about 46 MB larger than a
+  `--no-default-features` build. Packages that exclude `packaging/` (the
+  crates.io package) carry no dictionary — `cargo install mask-gateway`
+  therefore ships the structure code but not the dictionary: `mask structure`
+  then loads one from the directory named by `MASK_STRUCTURE_DICTIONARY`, and
+  refuses with a clear error when it is unset. A `--no-default-features` build
+  answers `error: this build has no structure mode` and exits 1 — it does not
   quietly mask less
 - **What it keeps, on purpose.** Predicates and their noun stems (`退院` `解雇`
   `確認`), demonstratives (`それ` `その`), suffixes and non-independent nouns
@@ -756,11 +760,14 @@ dictionary; `mask.toml.example` stays the reference for every key, and a
 hand-written file is read the same way. The config lives outside the checkout on
 purpose — that is where coding agents run.
 
-Two Cargo features are opt-in and change nothing in the default build:
-`--features structure` adds `mask structure` (the all-noun mode), `--features ocr`
-adds the image path. `cargo build --release --features structure` and
-`cargo install mask-gateway --features structure` are the two ways to get the
-first one.
+Structure mode is in the default build, so `cargo build --release` and
+`cargo install mask-gateway` both ship `mask structure` — and the release,
+deb and install.sh binaries embed the vendored IPADIC dictionary (about 46 MB
+of binary size). Build with `--no-default-features` to leave structure mode
+out (`mask structure` then refuses with exit 1); `--features structure` still
+works and is a no-op on top of the default. The one opt-in Cargo feature left
+is `--features ocr`, which adds the image path and changes nothing else in the
+default build.
 
 Resolution order, first match wins: `--config <path>`, `$MASK_CONFIG`,
 `$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default). A
@@ -860,7 +867,7 @@ Every message here names the fix, so a refusal never looks like a broken build.
 | `download failed …` / `cannot fetch … — refusing to install an unverified binary` | the release asset never arrived: no route, a proxy in between, or a tag with no such asset | retry over `https`; or skip the downloader — `cargo install mask-gateway`, or the `.deb` |
 | `checksum mismatch for mask-… — nothing was installed` | what arrived is not what the release's `SHA256SUMS` recorded | download again; do not reach for `--no-verify` — if it repeats, take the `.deb` or build from source |
 | `no prebuilt binary for <target> — build from source` | releases cover x86_64 and aarch64 only | `cargo install mask-gateway`, or build from source in a checkout |
-| `error: this build has no structure mode — rebuild with cargo build --features structure` | `mask structure` ships behind a Cargo feature, and this binary was built without it | build with `--features structure` (`cargo install mask-gateway --features structure`), or use the detector-based commands on the same text |
+| `error: this build has no structure mode …` | this binary was built with `--no-default-features`; structure mode is in the default build | rebuild without `--no-default-features` (or add `--features structure`), or use the detector-based commands on the same text |
 | `error: structure mode: the structurer … did not answer (…)` | `[structure] command` is configured and produced no answer: a non-zero exit, no JSON, or a timeout | fix the command, or remove the key to run tokenizer-only. Nothing was written |
 | `[noun gate] refusing to write` + `noun survived  line N  (label)` | the masker left a maskable noun in its own output, and the gate caught it | nothing was written. Report that span — the line and the label are all the report carries; `[structure] command` is usually what closes the case |
 
@@ -901,7 +908,8 @@ capacity = 256     # entities one command can bind before it refuses more. Going
 # allow_remote = false     # true only if that really is your own machine's address
 
 [structure]
-# Read only by `mask structure`, and only in a build with --features structure.
+# Read only by `mask structure` (in the default build; a --no-default-features
+# build refuses the command).
 # The built-in labels are fixed: 人名 / 組織 / 場所 / 数 / その他名詞.
 # command = ["my-local-structurer", "--one-shot"]
 #   The text goes in on stdin, one JSON object comes back on stdout; the two
@@ -969,8 +977,10 @@ conservative layer is registered as (`⟦秘密7⟧`).
   needless pseudonym appears in the report and in `restore`'s output, while a
   missed value appears nowhere — but it is a cost to readability, and the
   reported line numbers are how you see it happening
-- **Structure mode is its own build.** `--features structure` is opt-in, so the
-  binary most people install refuses the command rather than pretending it ran
+- **Structure mode needs its dictionary.** A `--no-default-features` build
+  refuses the command rather than pretending it ran, and a crates.io-installed
+  binary (`cargo install mask-gateway`) carries no embedded dictionary: it
+  needs `MASK_STRUCTURE_DICTIONARY` to name one, and refuses without it
 - **Structure mode keeps the predicate frame.** `解雇された` `退院した` `離婚した`
   stay readable, and together with department, role, date and order they can
   narrow a small team down to one person. Masking every noun raises the bar a

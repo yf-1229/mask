@@ -4,8 +4,8 @@ The morphological dictionary `mask structure` walks, in the compiled form
 `lindera-dictionary` 6.2.0 loaders read. Committed so that a build from this
 repository never fetches anything: the run-4 audit finding
 `structure-feature-build-downloads-dictionary-from-lindera-dev` showed that
-`lindera = { features = ["embed-ipadic"] }` made every cold `--features
-structure` build download `mecab-ipadic-2.7.0-20250920.tar.gz` from
+`lindera = { features = ["embed-ipadic"] }` made every cold structure
+build download `mecab-ipadic-2.7.0-20250920.tar.gz` from
 Lindera.dev, checked only against a hardcoded MD5, contradicting the
 documented "no model download, no network" promise and leaving air-gapped
 operators unable to cold-build the feature at all.

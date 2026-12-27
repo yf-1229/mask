@@ -2,6 +2,12 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: mask
 Upstream-Contact: Yuta Fujiwara
 Source: https://github.com/yf-1229/mask
+Comment: packaging/vendor/ipadic/ carries compiled files of the MeCab IPADIC
+ dictionary (mecab-ipadic-2.7.0-20250920), vendored so that builds from this
+ repository fetch nothing over the network. Provenance and the sha256
+ integrity pins are recorded in packaging/vendor/ipadic/README.md and
+ SHA256SUMS in that directory; the dictionary's own license terms are those
+ of the upstream IPADIC distribution, not of this package.
 
 Files: *
 Copyright: 2026 Yuta Fujiwara

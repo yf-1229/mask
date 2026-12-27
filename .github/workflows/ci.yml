@@ -82,17 +82,21 @@ jobs:
         run: cargo test
 
       - name: Smoke test the binary
+        # The default build carries structure mode: the smoke runs it too.
         run: |
           cargo run --quiet -- --version
           cargo run --quiet -- --no-color check "山田太郎さんと090-1234-5678の件"
+          cargo run --quiet -- --no-color \
+            structure "東京都港区の山田太郎さんに確認します。"
 
-  structure:
-    name: cargo test --features structure (ubuntu)
+  no-default-features:
+    name: cargo test --no-default-features (ubuntu)
     runs-on: ubuntu-latest
-    # Structure mode is an opt-in feature that changes what the binary does, so
-    # the default build would never exercise it. One host is enough here: the
-    # segmenter is pure Rust and the assertions are about masking, not about a
-    # platform.
+    # Structure mode is in the default build; this job pins the opt-out: a
+    # --no-default-features build must still compile, lint and pass the suite,
+    # and its `mask structure` must refuse fail-closed (exit 1, a clear error,
+    # nothing masked). One host is enough here: the segmenter is pure Rust and
+    # the assertions are about masking, not about a platform.
     steps:
       - uses: actions/checkout@v4
 
@@ -105,15 +109,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --all-targets --features structure -- -D warnings
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
 
       - name: Test
-        run: cargo test --features structure
+        run: cargo test --no-default-features
 
-      - name: Smoke test the all-noun mode
+      - name: Smoke test the fail-closed refusal
         run: |
-          cargo run --quiet --features structure -- --no-color \
-            structure "東京都港区の山田太郎さんに確認します。"
+          if cargo run --quiet --no-default-features -- --no-color \
+              structure "東京都港区の山田太郎さんに確認します。" 2>refusal.txt; then
+            echo "structure must be refused in a --no-default-features build" >&2
+            exit 1
+          fi
+          grep -q "no structure mode" refusal.txt
 
   packaging:
     name: deb + install.sh
