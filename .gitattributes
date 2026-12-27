@@ -7,3 +7,20 @@
 # bytes and breaks that pin on Windows only. Treat every file in this
 # directory as binary so git never rewrites line endings, on any platform.
 packaging/vendor/ipadic/** binary
+
+# Text data files embedded with include_str! or pinned by an exact string
+# comparison. Their bytes are compile-time input, so a line-ending
+# conversion on checkout (Windows core.autocrlf=true rewrites text-detected
+# files to CRLF) must never happen: tests/structure_kana.rs compares
+# tests/structure/kana_snapshot.txt byte-for-byte against content joined with
+# "\n", and a CRLF checkout fails that assertion on Windows only. The
+# lexicon and corpus files are parsed line-wise today, which tolerates CRLF,
+# but they are data, not code — pinning them keeps the embedded bytes
+# identical on every platform so a future strict reader cannot regress the
+# same way. `-text` (not `binary`) keeps normal diff/merge for these files;
+# only the end-of-line conversion is disabled.
+tests/structure/kana_snapshot.txt -text
+tests/corpus/canary.txt -text
+tests/corpus/false_positive.txt -text
+src/detect/surnames.txt -text
+src/detect/stoplist.txt -text
