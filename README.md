@@ -82,7 +82,7 @@ Quick mask needs no subcommand at all:
 ```sh
 mask notes.md                     # notes_masked.md next to it, one way
 mask '090-1234-5678'              # masked text on stdout, like `mask check`
-mask < notes.md                   # stdin; --force overwrites, --stdout prints
+mask < notes.md                   # stdin (a terminal is never read; --force/--stdout are file-only)
 mask RAW/ WORK/                   # cp-shaped export of a masked working copy (needs a vault)
 ```
 
@@ -763,9 +763,10 @@ adds the image path. `cargo build --release --features structure` and
 first one.
 
 Resolution order, first match wins: `--config <path>`, `$MASK_CONFIG`,
-`$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default), then
-`./mask.toml`. A checkout-local `mask.toml` still works — it is gitignored — but
-it puts your dictionary path inside the tree an agent works in.
+`$XDG_CONFIG_HOME/mask/mask.toml` (`~/.config/mask/mask.toml` by default). A
+checkout-local `mask.toml` is **refused, not read** — pass `--config
+./mask.toml` explicitly if you trust the file (see
+[Configuration](#configuration)).
 
 Requires the [Rust toolchain](https://rustup.rs) (1.88+). Nothing else: TLS is
 rustls with the system root store, crypto is pure Rust, and the release profile

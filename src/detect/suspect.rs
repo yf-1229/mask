@@ -97,9 +97,11 @@ pub fn scan(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
 /// Entities for the suspicions a masking entrance is about to mask.
 ///
 /// `Source::Suspect` because these are guesses, not findings: the local judge
-/// gets to disagree, and a human gets to decide. These spans never overlap a
-/// detected entity, so the low rank only decides between two conservative
-/// claims.
+/// gets to disagree, and a human gets to decide. A span may partially overlap
+/// a detected entity (a phone rule that matched only the digit tail of a
+/// key-shaped run); the masking entrances merge overlaps into their union, so
+/// the whole span is masked either way. The low rank only decides between two
+/// conservative claims.
 pub fn entities(text: &str, suspicions: &[Suspicion]) -> Vec<Entity> {
     suspicions
         .iter()
@@ -129,10 +131,15 @@ fn scan_names(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
         if !(MIN_NAME..=MAX_NAME).contains(&length) {
             continue;
         }
+        // Skip only when a detected entity *fully covers* the candidate run.
+        // A partial overlap (a phone rule that matched the digit tail of a
+        // longer key-shaped run, a dictionary hit on the surname half of a
+        // name) says nothing about the uncovered part, so the whole candidate
+        // stays a suspicion and the masking entrances mask all of it.
         if detected
             .entities
             .iter()
-            .any(|entity| entity.start < index && entity.end > start)
+            .any(|entity| entity.start <= start && entity.end >= index)
         {
             continue;
         }
@@ -164,10 +171,14 @@ fn scan_secrets(text: &str, detected: &DetectionResult) -> Vec<Suspicion> {
         if !looks_generated(&text[begin..index]) {
             continue;
         }
+        // Skip only when a detected entity *fully covers* the candidate run.
+        // A partial overlap — a phone rule that matched only the digit tail of
+        // a key-shaped run — leaves the rest of the run unverified, so the
+        // whole run is reported and the masking entrances mask all of it.
         if detected
             .entities
             .iter()
-            .any(|entity| entity.start < index && entity.end > begin)
+            .any(|entity| entity.start <= begin && entity.end >= index)
         {
             continue;
         }
@@ -348,6 +359,47 @@ mod tests {
             let hints = scan(text, &detection(text, &[]));
             assert!(hints.is_empty(), "{text:?} -> {hints:?}");
         }
+    }
+
+    #[test]
+    fn a_partially_detected_secret_run_is_flagged_whole() {
+        // Reproduction: a phone rule matches only the digit tail of a longer
+        // key-shaped run. The old skip-on-any-overlap left the alphabetic
+        // prefix unmasked and unreported; the suspicion must span the whole
+        // run so the masking entrances mask all of it.
+        let text = "鍵はAb3dEf6hIjKlMnOpQrStUvWxYz0123456789です。";
+        let run = "Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789";
+        let run_start = text.find(run).unwrap();
+        let phone_start = text.find("0123456789").unwrap();
+        let hints = scan(text, &detection(text, &[(phone_start, phone_start + 10)]));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].kind, SuspicionKind::HighEntropy);
+        assert_eq!(hints[0].start, run_start);
+        assert_eq!(hints[0].end, run_start + run.len());
+        assert_eq!(&text[hints[0].start..hints[0].end], run);
+    }
+
+    #[test]
+    fn a_fully_covered_secret_run_is_not_flagged() {
+        let text = "鍵はAb3dEf6hIjKlMnOpQrStUvWxYz0123456789です。";
+        let run = "Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789";
+        let run_start = text.find(run).unwrap();
+        let hints = scan(
+            text,
+            &detection(text, &[(run_start, run_start + run.len())]),
+        );
+        assert!(hints.is_empty(), "{hints:?}");
+    }
+
+    #[test]
+    fn a_partially_detected_name_before_an_honorific_is_flagged_whole() {
+        // A dictionary hit on the surname half of a name must not clear the
+        // rest of the run before the honorific.
+        let text = "山田太郎様";
+        let hints = scan(text, &detection(text, &[(0, 6)]));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].kind, SuspicionKind::HonorificName);
+        assert_eq!(&text[hints[0].start..hints[0].end], "山田太郎");
     }
 
     #[test]

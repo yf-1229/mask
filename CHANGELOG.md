@@ -207,6 +207,29 @@ speech and the output can be re-checked by machine.
   kana gates, and the rule families end to end, and CI gained a
   `--features structure` job
 
+### Fixed
+
+- **a partially detected key-shaped run no longer leaks its rest.** The
+  suspicion layer skipped a candidate on *any* overlap with a detected entity,
+  so a phone rule matching only the digit tail of a longer key left the
+  alphabetic prefix unmasked and unreported. A candidate is now skipped only
+  when a detected entity fully covers it; a partial overlap is flagged and
+  masked as a whole (`src/detect/suspect.rs`, `tests/detect_context.rs`)
+- **the local judge command's timeout covers the whole interaction.** One
+  deadline now spans spawning the judge, writing the prompt to its stdin (on a
+  helper thread, so a judge that never reads cannot block past it) and
+  collecting its stdout (on a reader thread, capped at 64 KiB; a cap breach
+  kills the child at once). Every failure stays `ambiguous` — fail-closed
+  (`src/judge/command.rs`)
+- **`mask update`'s version probe is bounded.** `version_of` runs `--version`
+  under a 2 s deadline with a 4 KiB output cap, so a stale, hanging or flooding
+  `mask` earlier on `PATH` reads as "unknown" instead of hanging the update or
+  growing memory (`src/cli.rs`)
+- **help and README match the behavior.** `--config`'s help no longer names
+  `./mask.toml` as a default (a working-directory config is refused), and the
+  quick-mask examples no longer attach `--force`/`--stdout` to stdin — those
+  flags are file-only and exit 2 on text or stdin (`src/cli.rs`, `README.md`)
+
 ## 2.0.0 — 2026-12-09
 
 `mask` is no longer a gateway. It is a CLI that turns sensitive data into data
