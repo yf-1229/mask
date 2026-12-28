@@ -157,9 +157,20 @@ struct Cli {
     #[arg(long, short = 'y', visible_alias = "no-interactive", global = true)]
     yes: bool,
 
+    /// print the third-party license notices (IPADIC dictionary, Lindera) and exit
+    #[arg(long)]
+    licenses: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
+
+/// The license notices of the third-party components the default build embeds
+/// or links, printed verbatim by `mask --licenses`. Embedded at compile time
+/// (not behind a feature) so `--no-default-features` builds answer too; the
+/// file is pinned against line-ending conversion in .gitattributes because its
+/// bytes are compile-time input.
+const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.md");
 
 #[derive(Subcommand, Debug)]
 enum Command {
@@ -282,6 +293,13 @@ pub fn main() -> i32 {
 async fn run(mut cli: Cli) -> Result<i32> {
     let colorize = !cli.no_color;
     let interactive = !cli.yes;
+    // `--licenses` answers a question about the binary, not about a config, so
+    // it runs before anything loads one — like `update`, it must work when
+    // the config is missing or broken.
+    if cli.licenses {
+        print!("{THIRD_PARTY_NOTICES}");
+        return Ok(0);
+    }
     // The quick-mask flags are global, so they also apply to the form with no
     // positional argument at all (`mask --strict < notes.md`).
     let global_flags = QuickFlags {

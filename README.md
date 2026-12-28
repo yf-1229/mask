@@ -1007,3 +1007,7 @@ do not open a public issue for a security report.
 ## License
 
 [MIT](https://github.com/yf-1229/mask/blob/main/LICENSE) © 2026 Yuta Fujiwara
+
+The IPADIC dictionary embedded in the default build is not covered by the MIT
+license: © 2000–2003 Nara Institute of Science and Technology (including the
+ICOT Free Software terms). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
