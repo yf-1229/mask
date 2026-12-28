@@ -24,3 +24,6 @@ tests/corpus/canary.txt -text
 tests/corpus/false_positive.txt -text
 src/detect/surnames.txt -text
 src/detect/stoplist.txt -text
+# THIRD_PARTY_NOTICES.md is embedded with include_str! for `mask --licenses`;
+# the bytes the binary prints are compile-time input, same as the files above.
+THIRD_PARTY_NOTICES.md -text

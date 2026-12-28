@@ -802,3 +802,7 @@ mask を使うのに必要なものは何もありません。
 ## ライセンス
 
 [MIT](https://github.com/yf-1229/mask/blob/main/LICENSE) © 2026 Yuta Fujiwara
+
+既定ビルドに同梱されるIPADIC辞書はMITライセンスの対象外です（© 2000–2003
+Nara Institute of Science and Technology。ICOT Free Softwareの条項を含みます）。
+詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

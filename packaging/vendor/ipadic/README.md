@@ -23,6 +23,8 @@ operators unable to cold-build the feature at all.
   bytes, so a corrupted or swapped file fails the suite. The upstream MD5 is
   recorded here for provenance only; the pin that governs this repository is
   the sha256 manifest.
+- License: see `COPYING` in this directory (NAIST / ICOT terms). The dictionary
+  is not covered by this repository's MIT license.
 
 ## Regenerating
 
