@@ -29,10 +29,18 @@
     --soft: #171717;
     --mid: #737373;
     --line: #e5e5e5;
+    /* 角丸3段: 面=8px / 操作要素=6px / 小要素=4px（50% は意味のある円のみ）
+       罫線3段: strong=面の縁 / line=内部の区切り / faint=気配だけの薄線 */
+    --r-surface: 8px;
+    --r-control: 6px;
+    --r-small: 4px;
+    --border-strong: 1px solid rgba(10, 10, 10, 0.25);
+    --border-line: 1px solid var(--line);
+    --border-faint: 1px solid rgba(10, 10, 10, 0.10);
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
       "Liberation Mono", monospace;
-    --sans: system-ui, -apple-system, "Segoe UI", "Hiragino Sans",
-      "Hiragino Kaku Gothic ProN", "Noto Sans JP", "Yu Gothic UI", Meiryo,
+    --sans: "Geist", "Noto Sans JP", system-ui, -apple-system, "Segoe UI",
+      "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo,
       sans-serif;
   }
 
@@ -98,7 +106,7 @@
   .btn {
     display: inline-flex;
     padding: 10px 20px;
-    border-radius: 999px;
+    border-radius: var(--r-control);
     background: var(--ink);
     /* 正本値: 塗りボタンの文字は #fafafa（DESIGN.md Primary Filled Button）。 */
     color: #fafafa;
@@ -113,7 +121,7 @@
     font-size: 15px;
     color: var(--mid);
     text-decoration: none;
-    border-bottom: 1px solid var(--line);
+    border-bottom: var(--border-faint);
     padding-bottom: 2px;
   }
   .link:hover { color: var(--ink); border-color: var(--ink); }
