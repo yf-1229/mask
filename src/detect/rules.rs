@@ -136,12 +136,20 @@ fn bank_account_re() -> Regex {
 }
 
 fn card_re() -> Regex {
-    let pattern = format!(r"(?:{D}{{4}}[{SEP}]){{3}}{D}{{4}}");
+    // The group separator is optional: a card number is most often typed as
+    // one contiguous 16-digit run (`4242424242424242`), and requiring a
+    // separator left exactly that form in plaintext. The boundary guards
+    // still reject a match inside a longer digit run, and the right-guard
+    // extension in `run_rule_detection_explained` masks the whole run.
+    let pattern = format!(r"(?:{D}{{4}}[{SEP}]?){{3}}{D}{{4}}");
     Regex::new(&pattern).unwrap()
 }
 
 fn mynumber_re() -> Regex {
-    let pattern = format!(r"(?:{D}{{4}}[{SEP}]){{2}}{D}{{4}}");
+    // Same as the card rule: a MyNumber is 12 digits and is frequently written
+    // without separators (`123456789012`), which the mandatory separator
+    // left unmasked.
+    let pattern = format!(r"(?:{D}{{4}}[{SEP}]?){{2}}{D}{{4}}");
     Regex::new(&pattern).unwrap()
 }
 
