@@ -351,6 +351,33 @@ impl StructureMasker {
             // span already ends where the suffix starts and there is nothing
             // to claim (the honourific stays outside, as pinned).
             if meta.personal_suffix {
+                // A kana given name the tagger misparsed as a predicate
+                // (`山田たろうさん` = `山田` + `たろ`[動詞] + `う`[助動詞] +
+                // `さん`) sits between the surname's span and the suffix. No
+                // particle allows a verb to follow a bare noun, so a kana run
+                // there is the name, not the frame: when the run abuts a masked
+                // person span, the span is extended over it. The honourific
+                // itself always stays outside, as pinned (`山田太郎さん` keeps さん
+                // visible), and particles never enter the run.
+                let mut run_start = meta.start;
+                let mut left = index;
+                while left > 0 {
+                    let prev = &metas[left - 1];
+                    if prev.end != run_start || !prev.kana || prev.particle || prev.personal_suffix
+                    {
+                        break;
+                    }
+                    run_start = prev.start;
+                    left -= 1;
+                }
+                if run_start < meta.start
+                    && spans.last().is_some_and(|last| {
+                        last.label == self.table.display("人名") && last.end == run_start
+                    })
+                {
+                    spans.last_mut().expect("checked above").end = meta.start;
+                    continue;
+                }
                 let touches = spans.last().is_some_and(|last| last.end == meta.start);
                 if !touches {
                     let mut start = meta.start;
@@ -1978,6 +2005,103 @@ mod tests {
         let masker = masker();
         let masked = masker.mask("契約さんに聞く。").unwrap();
         assert!(masked.text.contains("契約さん"), "{}", masked.text);
+    }
+
+    #[test]
+    fn a_kana_given_name_misparsed_as_a_verb_is_folded_into_the_name() {
+        // 山田たろうさん: the tagger reads たろう as 動詞たろ + 助動詞う, so neither
+        // the noun table nor the old anchor (particles/kept nouns only) claimed
+        // it. The run abuts the masked surname and the suffix follows, so the
+        // span grows over it — the honourific itself stays outside, as pinned.
+        let masker = masker();
+        let spans = masker
+            .noun_spans("山田たろうさんが契約書を確認した")
+            .unwrap();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!((spans[0].start, spans[0].end), (0, "山田たろう".len()));
+        assert_eq!(spans[0].label, "人名");
+        let masked = masker.mask("山田たろうさんが契約書を確認した").unwrap();
+        assert!(masked.text.contains("⟦人名"), "{}", masked.text);
+        assert!(!masked.text.contains("たろう"), "{}", masked.text);
+        assert!(!masked.text.contains("山田"), "{}", masked.text);
+        assert!(masked.text.contains("さんが"), "{}", masked.text);
+        assert!(masker
+            .noun_leaks(&masked.text, &masked.regions)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn the_mixed_name_is_folded_at_sentence_edges_and_brackets() {
+        let masker = masker();
+        // "山田たろうさん。" (sentence-final) is a known unresolved case: at sentence
+        // end さん splits into 助詞 さ + 助詞 ん, so the honorific anchor never fires.
+        // Tracked in mask-fix-design.md; excluded here per PM decision.
+        for (text, name_len) in [
+            ("（山田たろうさん）が来た。", "山田たろう".len()),
+            ("契約書を山田たろうさんが確認した。", "山田たろう".len()),
+        ] {
+            let masked = masker.mask(text).unwrap();
+            assert!(!masked.text.contains("たろう"), "{text}: {}", masked.text);
+            assert!(masked.text.contains("⟦人名"), "{text}: {}", masked.text);
+            let spans = masker.noun_spans(text).unwrap();
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.end - span.start == name_len && span.label == "人名"),
+                "{text}: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_absorption_never_eats_particles_or_auxiliaries() {
+        let masker = masker();
+        // が is a particle: it stops the run and stays visible.
+        let spans = masker.noun_spans("山田が来た。").unwrap();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(
+            (spans[0].start, spans[0].end),
+            (0, "山田".len()),
+            "{spans:?}"
+        );
+        // だった is auxiliaries only (no verb stem): the predicate frame, not
+        // the name — the span must not grow over it.
+        let spans = masker.noun_spans("山田だった。").unwrap();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(
+            (spans[0].start, spans[0].end),
+            (0, "山田".len()),
+            "{spans:?}"
+        );
+    }
+
+    #[test]
+    fn the_mixed_name_passes_every_gate() {
+        let outcome = run(
+            "山田たろうさんが契約書を確認した",
+            64,
+            None,
+            TypeTable::built_in(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !outcome.refused(),
+            "{:?} {:?}",
+            outcome.noun_leaks,
+            outcome.kana_leaks
+        );
+        assert!(
+            !outcome.masked.text.contains("たろう"),
+            "{}",
+            outcome.masked.text
+        );
+        assert!(
+            outcome.masked.text.contains("さん"),
+            "{}",
+            outcome.masked.text
+        );
     }
 
     #[test]
