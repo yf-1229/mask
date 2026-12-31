@@ -20,10 +20,13 @@
 use unicode_normalization::UnicodeNormalization;
 
 use crate::detect::dictionary::UserDictionary;
+use crate::detect::htmlent::HtmlEntityView;
 use crate::detect::json::JsonEscapeView;
 use crate::detect::ner::NativeNer;
 use crate::detect::rules;
 use crate::detect::suspect::{self, Suspicion};
+use crate::detect::urlenc::UrlPercentView;
+use crate::normalize::is_digit;
 use crate::types::{DetectionResult, Entity};
 
 /// A normalized rendering of a text plus the map back to original byte offsets.
@@ -75,6 +78,20 @@ impl NormalizedView {
         let mut i = 0usize;
         while i < emitted.len() {
             let (c, start, end) = emitted[i];
+            // A CSV writer escapes a quote inside a quoted field by doubling
+            // it; used as a digit separator (`4242""4242…`) the raw rules
+            // cannot see the number. A `""` pair flanked by digits is dropped
+            // from the view, so the digit run reads as one token; the pair's
+            // bytes stay inside the mapped span of any match over the run.
+            if c == '"'
+                && emitted.get(i + 1).is_some_and(|(n, _, _)| *n == '"')
+                && emitted.get(i + 2).is_some_and(|(n, _, _)| is_digit(*n))
+                && i > 0
+                && is_digit(emitted[i - 1].0)
+            {
+                i += 2;
+                continue;
+            }
             if (c == ' ' || c == '-')
                 && emitted
                     .get(i + 1)
@@ -147,14 +164,20 @@ impl NormalizedView {
 /// original span still covers the break, and masking it consumes the break.
 fn is_dropped(c: char) -> bool {
     matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{0085}' | '\u{180E}'
+        // C0 controls (incl. tab/line breaks) and DEL: invisible in the
+        // rendered text, so a value split by one is one token in the view.
+        '\u{0000}'..='\u{001F}' | '\u{007F}'
+        | '\u{00AD}' | '\u{061C}' | '\u{0085}' | '\u{180E}'
         | '\u{200B}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{2064}'
         | '\u{2066}'..='\u{206F}'
         | '\u{FEFF}'
         | '\u{FFF9}'..='\u{FFFB}'
-        | '\t' | '\n' | '\r' | '\u{000B}' | '\u{000C}'
+        // Variation selectors (VS1-VS16 and the ideographic block):
+        // formatting-only, they must not break a token apart.
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -347,6 +370,36 @@ pub fn scan_explained(
                 decoded
                     .to_original_span(s, e)
                     .and_then(|(s, e)| json.to_original_span(s, e))
+            },
+        ));
+    }
+    // URL percent-encoding (`%40` for `@`, `%E5%B1%B1…` for a name): the same
+    // layers run on the percent-decoded view, and a hit maps back over the
+    // whole escape run.
+    let url = UrlPercentView::build(text);
+    if !url.is_identity(text) {
+        let decoded = NormalizedView::build(url.text());
+        out.extend(remap(
+            layers_on_explained(decoded.text(), dictionary, ner),
+            text,
+            |s, e| {
+                decoded
+                    .to_original_span(s, e)
+                    .and_then(|(s, e)| url.to_original_span(s, e))
+            },
+        ));
+    }
+    // XML/HTML character references (`&#64;`, `&#x40;`, `&commat;`): same idea.
+    let html = HtmlEntityView::build(text);
+    if !html.is_identity(text) {
+        let decoded = NormalizedView::build(html.text());
+        out.extend(remap(
+            layers_on_explained(decoded.text(), dictionary, ner),
+            text,
+            |s, e| {
+                decoded
+                    .to_original_span(s, e)
+                    .and_then(|(s, e)| html.to_original_span(s, e))
             },
         ));
     }

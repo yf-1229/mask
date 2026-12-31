@@ -1744,7 +1744,7 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
     }
     refuse_agent_host(
         "write the config",
-        &Config::from_env(),
+        &Config::from_env()?,
         opts.allow_agent_host,
     )?;
 
@@ -1828,7 +1828,7 @@ fn cmd_setup(opts: SetupOptions, config: Option<&Path>, colorize: bool) -> Resul
             paint(&format!("not verified: {reason}"), RED, colorize)
         )),
     }
-    lines.push(judge_check_line(&Config::from_env(), colorize).render(colorize));
+    lines.push(judge_check_line(&Config::from_env()?, colorize).render(colorize));
     println!("{}", lines.join("\n"));
     eprintln!("{}", paint("[mask setup] next", DIM, colorize));
     eprintln!(
@@ -2072,13 +2072,47 @@ pub fn version_from_output(text: &str) -> Option<String> {
         .then(|| version.to_string())
 }
 
-/// Numeric components, so `1.10.0` compares above `1.9.3`.
+/// Numeric components, so `1.10.0` compares above `1.9.3`. A component too
+/// large for `u64` saturates at `u64::MAX` instead of wrapping to 0, so an
+/// overflowing "latest" still reads as newer (fail closed to "behind").
 fn version_key(version: &str) -> Vec<u64> {
     version
         .trim_start_matches('v')
         .split(['.', '-', '+'])
-        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .map(|part| match part.parse::<u64>() {
+            Ok(n) => n,
+            Err(e) if e.kind() == &std::num::IntErrorKind::PosOverflow => u64::MAX,
+            Err(_) => 0,
+        })
         .collect()
+}
+
+/// Does `restore --out` collide with the run's input or with an existing file?
+///
+/// The restored text carries every real value, so its destination is never
+/// allowed to silently overwrite anything: not the masked input (the only
+/// other copy), and not a file that already exists. `Ok(())` means the path
+/// is fresh and distinct; `Err` refuses the run before anything is written.
+pub fn restore_out_conflict(input: Option<&Path>, out: &Path) -> Result<()> {
+    if let Some(input) = input {
+        let same = match (std::fs::canonicalize(input), std::fs::canonicalize(out)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => input == out,
+        };
+        if same {
+            bail!(
+                "--out {} is the input file: restoring over the masked input would destroy it",
+                out.display()
+            );
+        }
+    }
+    if out.exists() {
+        bail!(
+            "--out {} already exists: refusing to overwrite an existing file with restored text",
+            out.display()
+        );
+    }
+    Ok(())
 }
 
 pub fn is_behind(installed: &str, latest: &str) -> bool {
@@ -2286,6 +2320,82 @@ const CRATES_IO_USER_AGENT: &str = concat!(
     " (update check; +https://github.com/yf-1229/mask)"
 );
 
+/// Read a version out of an update-feed response body (pure, so the failure
+/// modes are unit-testable without a network).
+///
+/// Any answer that is not a well-formed JSON object carrying a version-shaped
+/// string under `crate.max_version` (or the 1.x-era `crate.newest_version`)
+/// is an error: the caller treats an error as "unknown, look closer", which is
+/// the fail-closed direction — a garbage answer must never read as a valid
+/// version and report "up to date".
+pub fn parse_latest_version(body: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(body).context("update feed returned invalid JSON")?;
+    let version = value
+        .pointer("/crate/max_version")
+        .or_else(|| value.pointer("/crate/newest_version"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("update feed answered without crate.max_version"))?;
+    // The answer must be version-shaped: a leading digit after an optional
+    // `v`, and nothing but digits and `.`/`-`/`+` separators. Anything else
+    // (a word, an embedded newline) is refused rather than trusted.
+    let candidate = version.trim_start_matches('v');
+    let shaped = !candidate.is_empty()
+        && candidate.starts_with(|c: char| c.is_ascii_digit())
+        && candidate
+            .split(['.', '-', '+'])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !shaped {
+        bail!("update feed answered with a malformed version string");
+    }
+    Ok(version.to_string())
+}
+
+/// Latest published version of the package at `url`.
+///
+/// `MASK_UPDATE_URL` points the default at a mirror or at a test server: the
+/// response carries a version number and nothing else, so a wrong URL can only
+/// produce a wrong number, never a leak. The body is read under a hard size
+/// cap: the feed is network data, and a multi-megabyte answer must be refused,
+/// not held in memory.
+pub async fn fetch_latest_version_from(url: &str, timeout: f64) -> Result<String> {
+    crate::install_crypto_provider();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs_f64(timeout.max(0.1)))
+        .user_agent(CRATES_IO_USER_AGENT)
+        .build()
+        .context("cannot build HTTP client")?;
+    let mut response = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .context("update feed unreachable")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("update feed returned {}", status.as_u16());
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("update feed body unreadable")?
+    {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_UPDATE_BODY_BYTES {
+            bail!(
+                "update feed response too large ({} bytes, limit {MAX_UPDATE_BODY_BYTES})",
+                body.len()
+            );
+        }
+    }
+    let text = String::from_utf8(body).context("update feed returned invalid UTF-8")?;
+    parse_latest_version(&text)
+}
+
+/// The largest update-feed response read into memory. A real crates.io answer
+/// is a few kilobytes; anything past this cap is not the feed.
+const MAX_UPDATE_BODY_BYTES: usize = 256 * 1024;
+
 /// Latest published version of the package.
 ///
 /// `MASK_UPDATE_URL` points this at a mirror or at a test server: the response
@@ -2293,30 +2403,7 @@ const CRATES_IO_USER_AGENT: &str = concat!(
 /// wrong number, never a leak.
 async fn fetch_latest_version(timeout: f64) -> Result<String> {
     let url = std::env::var("MASK_UPDATE_URL").unwrap_or_else(|_| CRATES_IO_API.to_string());
-    crate::install_crypto_provider();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs_f64(timeout.max(0.1)))
-        .user_agent(CRATES_IO_USER_AGENT)
-        .build()
-        .context("cannot build HTTP client")?;
-    let response = client
-        .get(&url)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .context("crates.io unreachable")?;
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("crates.io returned {}", status.as_u16());
-    }
-    let value: Value = serde_json::from_str(&body).context("crates.io returned invalid JSON")?;
-    value
-        .pointer("/crate/max_version")
-        .or_else(|| value.pointer("/crate/newest_version"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("crates.io answered without crate.max_version"))
+    fetch_latest_version_from(&url, timeout).await
 }
 
 /// One line of the `mask setup --check` report.
@@ -2578,7 +2665,7 @@ fn cmd_setup_vault(
 ) -> Result<i32> {
     // The vault holds the re-identification key, so creating it is a human's
     // action: one process, one passphrase, one sealed table.
-    refuse_agent_host("create the vault", &Config::from_env(), allow_agent_host)?;
+    refuse_agent_host("create the vault", &Config::from_env()?, allow_agent_host)?;
     let vault = vault_at(dir);
     // One advisory lock for the whole command, taken at the first moment a
     // vault read or write is about to happen and held to the end (flock is
@@ -2904,6 +2991,15 @@ struct RestoreOptions {
 }
 
 fn cmd_restore(opts: RestoreOptions, config: &Config, colorize: bool) -> Result<i32> {
+    // The `--out` destination is vetted before anything else — before the
+    // agent-host gate, before the passphrase prompt, before the vault is
+    // locked or read: a conflicting destination must fail without producing,
+    // or asking for, anything. The check is a pure path comparison and its
+    // error names only the paths the caller put on the command line, so
+    // running it first discloses nothing.
+    if let Some(out) = opts.out.as_deref() {
+        restore_out_conflict(opts.file.as_deref(), out)?;
+    }
     // Restoring is the human's side of the vault: it produces the values
     // themselves, so it belongs to a human's terminal.
     refuse_agent_host("restore the mapping table", config, opts.allow_agent_host)?;

@@ -204,13 +204,13 @@ impl Config {
                 let text = std::fs::read_to_string(&path)
                     .with_context(|| format!("cannot read config {}", path.display()))?;
                 let mut config = Self::from_toml(&text)?;
-                config.apply_env();
+                config.apply_env()?;
                 config.validate()?;
                 Ok(config)
             }
             None => {
                 let mut config = Config::default();
-                config.apply_env();
+                config.apply_env()?;
                 config.validate()?;
                 Ok(config)
             }
@@ -221,11 +221,12 @@ impl Config {
     ///
     /// `mask setup` needs this: it has to answer before a config exists, and the
     /// environment is half of the effective configuration (the precedence is
-    /// defaults < the file < `MASK_*` < CLI flags).
-    pub fn from_env() -> Self {
+    /// defaults < the file < `MASK_*` < CLI flags). An override that is present
+    /// but not a valid value is an error, not a silent ignore.
+    pub fn from_env() -> Result<Self> {
         let mut config = Config::default();
-        config.apply_env();
-        config
+        config.apply_env()?;
+        Ok(config)
     }
 
     /// Parse a TOML document (no environment overrides). Useful for tests.
@@ -313,7 +314,11 @@ impl Config {
         self.structure.validate()
     }
 
-    fn apply_env(&mut self) {
+    /// Apply the `MASK_*` overrides. A variable that is set but does not hold
+    /// a valid value is an error: silently keeping the default would turn an
+    /// operator's typo (a boundary value included) into a different posture
+    /// than the one they asked for.
+    fn apply_env(&mut self) -> Result<()> {
         if let Ok(value) = std::env::var("MASK_USE_NER") {
             self.use_ner = env_bool(&value);
         }
@@ -323,11 +328,14 @@ impl Config {
             }
         }
         if let Ok(value) = std::env::var("MASK_SESSION_CAPACITY") {
-            if let Ok(capacity) = value.trim().parse::<u32>() {
-                if capacity >= 1 {
-                    self.session_capacity = capacity;
-                }
+            let capacity = value
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("MASK_SESSION_CAPACITY={value:?} is not a number"))?;
+            if capacity < 1 {
+                bail!("MASK_SESSION_CAPACITY must be >= 1 (got {capacity})");
             }
+            self.session_capacity = capacity;
         }
         if let Ok(value) = std::env::var("MASK_OCR_MODELS") {
             if !value.trim().is_empty() {
@@ -344,11 +352,13 @@ impl Config {
             }
         }
         if let Ok(value) = std::env::var("MASK_STRUCTURE_TIMEOUT_SECONDS") {
-            if let Ok(seconds) = value.trim().parse::<f64>() {
-                if seconds > 0.0 {
-                    self.structure.timeout_seconds = seconds;
-                }
+            let seconds = value.trim().parse::<f64>().with_context(|| {
+                format!("MASK_STRUCTURE_TIMEOUT_SECONDS={value:?} is not a number")
+            })?;
+            if seconds <= 0.0 || seconds.is_nan() {
+                bail!("MASK_STRUCTURE_TIMEOUT_SECONDS must be > 0 (got {value:?})");
             }
+            self.structure.timeout_seconds = seconds;
         }
         if let Ok(value) = std::env::var("MASK_JUDGE_ENDPOINT") {
             self.judge.endpoint = Some(value);
@@ -366,20 +376,26 @@ impl Config {
             }
         }
         if let Ok(value) = std::env::var("MASK_JUDGE_TIMEOUT_SECONDS") {
-            if let Ok(seconds) = value.trim().parse::<f64>() {
-                if seconds > 0.0 {
-                    self.judge.timeout_seconds = seconds;
-                }
+            let seconds = value
+                .trim()
+                .parse::<f64>()
+                .with_context(|| format!("MASK_JUDGE_TIMEOUT_SECONDS={value:?} is not a number"))?;
+            if seconds <= 0.0 || seconds.is_nan() {
+                bail!("MASK_JUDGE_TIMEOUT_SECONDS must be > 0 (got {value:?})");
             }
+            self.judge.timeout_seconds = seconds;
         }
         if let Ok(value) = std::env::var("MASK_JUDGE_CONTEXT_CHARS") {
-            if let Ok(chars) = value.trim().parse::<usize>() {
-                self.judge.context_chars = chars;
-            }
+            let chars = value
+                .trim()
+                .parse::<usize>()
+                .with_context(|| format!("MASK_JUDGE_CONTEXT_CHARS={value:?} is not a number"))?;
+            self.judge.context_chars = chars;
         }
         if let Ok(value) = std::env::var("MASK_JUDGE_ALLOW_REMOTE") {
             self.judge.allow_remote = env_bool(&value);
         }
+        Ok(())
     }
 
     /// The path a load would read, or `None` when no config exists yet.

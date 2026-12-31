@@ -359,11 +359,53 @@ pub fn apply_replacements(text: &str, mut replacements: Vec<Replacement>) -> Str
     out
 }
 
+/// Token-shaped spans (`⟦…⟧`) already present in the *input* text. They are
+/// not products of this session, but if one survives into the masked output
+/// verbatim a downstream consumer cannot tell it apart from a real binding —
+/// and restoring it must never resurrect a value. Masking them like any other
+/// occurrence removes the shape from the output; the binding restores to the
+/// very string that was in the input, never to a different raw value.
+fn input_token_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    let mut base = 0usize;
+    while let Some(open) = rest.find(TOKEN_OPEN) {
+        let open_at = base + open;
+        match rest[open + TOKEN_OPEN.len_utf8()..].find(TOKEN_CLOSE) {
+            Some(close) => {
+                let close_at = open_at + TOKEN_OPEN.len_utf8() + close + TOKEN_CLOSE.len_utf8();
+                spans.push((open_at, close_at));
+                base = close_at;
+                rest = &text[close_at..];
+            }
+            None => break,
+        }
+    }
+    spans
+}
+
 pub fn mask_text(
     result: &DetectionResult,
     pseudonyms: &mut PseudonymMap,
 ) -> Result<String, SessionFull> {
-    let replacements = compute_replacements(result, pseudonyms)?;
+    let mut replacements = compute_replacements(result, pseudonyms)?;
+    for (start, end) in input_token_spans(&result.text) {
+        // A token-shaped span overlapping a detected entity is covered by that
+        // entity's replacement already; only standalone ones need a binding.
+        if replacements.iter().any(|r| start < r.end && r.start < end) {
+            continue;
+        }
+        let raw = result
+            .text
+            .get(start..end)
+            .expect("span came from char-boundary scan");
+        let rec = pseudonyms.assign(EntityType::Secret, raw)?;
+        replacements.push(Replacement {
+            start,
+            end,
+            token: rec.token,
+        });
+    }
     Ok(apply_replacements(&result.text, replacements))
 }
 
