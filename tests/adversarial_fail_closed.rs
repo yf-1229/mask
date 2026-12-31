@@ -322,10 +322,10 @@ fn detection_is_deterministic_across_fresh_sessions() {
         .len();
     assert_eq!(n1, n2);
     assert_eq!(n1, 3);
-    assert_eq!(
-        run_rule_detection(input).len(),
-        run_rule_detection(input).len()
-    );
+    // Pin rule detection to a fixed expected count: comparing two runs against
+    // each other cannot catch nondeterminism, but a fixed value fails on it.
+    assert_eq!(run_rule_detection(input).len(), 2, "phone + email");
+    assert_eq!(run_rule_detection(input).len(), 2, "repeat run, same count");
 }
 
 // --- conservative / fail-closed library behavior --------------------------------
@@ -373,8 +373,31 @@ fn isolated_config() -> std::path::PathBuf {
     common::temp_file("adv-isolated.toml", "")
 }
 
+/// Every `MASK_*` variable the product code reads (from `grep -rhoE "MASK_[A-Z_]+" src/`),
+/// removed from the child environment so it never inherits the host's own settings.
+const MASK_ENV_VARS: &[&str] = &[
+    "MASK_CONFIG",
+    "MASK_DICTIONARY",
+    "MASK_JUDGE_ALLOW_REMOTE",
+    "MASK_JUDGE_COMMAND",
+    "MASK_JUDGE_CONTEXT_CHARS",
+    "MASK_JUDGE_ENDPOINT",
+    "MASK_JUDGE_MODEL",
+    "MASK_JUDGE_TIMEOUT_SECONDS",
+    "MASK_OCR_MODELS",
+    "MASK_SESSION_CAPACITY",
+    "MASK_STRUCTURE_COMMAND",
+    "MASK_STRUCTURE_DICTIONARY",
+    "MASK_STRUCTURE_TIMEOUT_SECONDS",
+    "MASK_UPDATE_URL",
+    "MASK_USE_NER",
+];
+
 fn binary_with_config(config: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mask"));
+    for var in MASK_ENV_VARS {
+        command.env_remove(var);
+    }
     command.env("MASK_CONFIG", config);
     command
 }
