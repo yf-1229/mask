@@ -19,6 +19,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod constitutive;
 pub mod detect;
 pub mod export;
 pub mod gate;

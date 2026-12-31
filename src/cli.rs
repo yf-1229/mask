@@ -247,6 +247,15 @@ enum Command {
         #[arg(long)]
         calibrate: bool,
     },
+    /// constitutive mask: replace all content with tokens (language-agnostic, one-way)
+    Constitutive {
+        /// masking mode: a (UTF-8 text), b (raw bytes), f (structured literals), auto
+        #[arg(value_parser = ["a", "b", "f", "auto"])]
+        mode: String,
+        /// maximum number of distinct tokens (default 65536, at most 1000000)
+        #[arg(long, value_name = "N")]
+        capacity: Option<u64>,
+    },
     /// restore pseudonyms to real values from the vault (a human's terminal)
     Restore {
         /// masked text file ('-' or none: stdin)
@@ -426,6 +435,9 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 },
                 Command::Structure { text, calibrate } => {
                     cmd_structure(&text, calibrate, &config, colorize)
+                }
+                Command::Constitutive { mode, capacity } => {
+                    cmd_constitutive(&mode, capacity, colorize)
                 }
                 Command::Restore {
                     file,
@@ -945,6 +957,62 @@ fn cmd_structure(args: &[String], calibrate: bool, config: &Config, colorize: bo
         "  one-way: this table lives in this process only — the masked text cannot be restored."
     );
     Ok(0)
+}
+
+/// Constitutive mode: read raw bytes from stdin (a terminal is never read),
+/// mask every content run, write the whole result to stdout at once. Any
+/// failure — invalid UTF-8 in mode `a`, capacity exceeded, a failed pre-write
+/// invariant check — prints nothing to stdout and exits non-zero
+/// (fail-closed). The token mapping lives in this process only: like
+/// `mask structure`, this mode is one-way.
+fn cmd_constitutive(mode: &str, capacity: Option<u64>, colorize: bool) -> Result<i32> {
+    let mode = match crate::constitutive::Mode::parse(mode) {
+        Some(mode) => mode,
+        None => {
+            eprintln!("error: unknown constitutive mode `{mode}` (expected a, b, f or auto)");
+            return Ok(2);
+        }
+    };
+    let capacity = match capacity {
+        None => crate::constitutive::DEFAULT_CAPACITY,
+        Some(n) => match crate::constitutive::check_capacity(n) {
+            Ok(c) => c,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(2);
+            }
+        },
+    };
+    let mut stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!("error: no input: pipe bytes via stdin (a terminal is never read)");
+        return Ok(1);
+    }
+    let mut input = Vec::new();
+    stdin.read_to_end(&mut input).context("cannot read stdin")?;
+    match crate::constitutive::run(mode, &input, capacity) {
+        Ok(result) => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&result.output)?;
+            stdout.flush()?;
+            eprintln!(
+                "{} constitutive {}  {} tokens  path {}",
+                light(true, colorize),
+                mode.as_str(),
+                result.mapping.len(),
+                result.path.as_str(),
+            );
+            eprintln!(
+                "  one-way: this table lives in this process only — the masked output cannot be restored."
+            );
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(1)
+        }
+    }
 }
 
 #[cfg(not(feature = "structure"))]
