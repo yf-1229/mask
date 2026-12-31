@@ -79,20 +79,24 @@ fn environment_overrides_the_file() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Boundary values (zero capacity, zero timeout) are refused, not silently
+/// ignored: an ignored boundary would quietly run with the default posture.
+/// This is a deliberate behavior change from the pre-adversarial-round 2
+/// "ignore nonsense" rule — the assertion was strengthened, not relaxed.
 #[test]
-fn nonsense_environment_values_are_ignored() {
+fn boundary_environment_values_are_refused_not_ignored() {
     let _guard = env_lock();
     let isolated = isolate("nonsense.toml");
     std::env::set_var("MASK_SESSION_CAPACITY", "0");
+    assert!(Config::load(None).is_err(), "capacity 0 must be refused");
+    std::env::remove_var("MASK_SESSION_CAPACITY");
     std::env::set_var("MASK_JUDGE_TIMEOUT_SECONDS", "0");
-    std::env::set_var("MASK_DICTIONARY", "   ");
+    assert!(Config::load(None).is_err(), "timeout 0 must be refused");
+    std::env::remove_var("MASK_JUDGE_TIMEOUT_SECONDS");
 
+    // A blank path override is still a no-op: no path is named.
+    std::env::set_var("MASK_DICTIONARY", "   ");
     let config = Config::load(None).expect("load");
-    assert_eq!(config.session_capacity, Config::default().session_capacity);
-    assert_eq!(
-        config.judge.timeout_seconds,
-        Config::default().judge.timeout_seconds
-    );
     assert!(config.dictionary_path.is_none());
 
     for key in [
@@ -117,7 +121,7 @@ fn gateway_environment_variables_have_no_effect() {
     std::env::set_var("MASK_GATEWAY_TOKEN", "env-token");
     std::env::set_var("MASK_AGENT_HOST_GUARD", "0");
 
-    let config = Config::from_env();
+    let config = Config::from_env().expect("from_env");
     assert_eq!(config.session_capacity, Config::default().session_capacity);
     assert!(config.use_ner);
     assert!(!config.judge.is_configured());
@@ -244,4 +248,68 @@ fn a_working_directory_config_is_refused_not_loaded() {
 
     restore_operator_config(previous);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- adversarial round 2, category C17: boundary env values must be refused --
+
+/// `MASK_SESSION_CAPACITY=0` must be refused, not silently ignored (an
+/// ignored boundary would quietly run with the default capacity).
+#[test]
+fn adversarial2_c17_env_capacity_zero_is_refused() {
+    let _guard = env_lock();
+    let isolated = isolate("adv2-cap0.toml");
+    std::env::set_var("MASK_SESSION_CAPACITY", "0");
+    assert!(
+        Config::load(None).is_err(),
+        "MASK_SESSION_CAPACITY=0 must be refused"
+    );
+    std::env::remove_var("MASK_SESSION_CAPACITY");
+    std::env::remove_var("MASK_CONFIG");
+    let _ = std::fs::remove_file(&isolated);
+}
+
+/// A non-numeric capacity is an operator typo: refuse it too, never ignore it.
+#[test]
+fn adversarial2_c17_env_capacity_garbage_is_refused() {
+    let _guard = env_lock();
+    let isolated = isolate("adv2-capx.toml");
+    std::env::set_var("MASK_SESSION_CAPACITY", "12x");
+    assert!(
+        Config::load(None).is_err(),
+        "a non-numeric MASK_SESSION_CAPACITY must be refused"
+    );
+    assert!(Config::from_env().is_err());
+    // A valid value still applies (control).
+    std::env::set_var("MASK_SESSION_CAPACITY", "7");
+    let config = Config::load(None).expect("valid capacity applies");
+    assert_eq!(config.session_capacity, 7);
+    std::env::remove_var("MASK_SESSION_CAPACITY");
+    std::env::remove_var("MASK_CONFIG");
+    let _ = std::fs::remove_file(&isolated);
+}
+
+/// The numeric timeout overrides follow the same rule: zero, negative and
+/// non-numeric values are refused instead of silently keeping the default.
+#[test]
+fn adversarial2_c17_env_timeout_boundaries_are_refused() {
+    let _guard = env_lock();
+    let isolated = isolate("adv2-timeout.toml");
+    for (key, bad) in [
+        ("MASK_JUDGE_TIMEOUT_SECONDS", "0"),
+        ("MASK_JUDGE_TIMEOUT_SECONDS", "-1"),
+        ("MASK_JUDGE_TIMEOUT_SECONDS", "abc"),
+        ("MASK_STRUCTURE_TIMEOUT_SECONDS", "0"),
+        ("MASK_STRUCTURE_TIMEOUT_SECONDS", "nan"),
+    ] {
+        std::env::set_var(key, bad);
+        assert!(Config::load(None).is_err(), "{key}={bad:?} must be refused");
+        std::env::remove_var(key);
+    }
+    // A valid value still applies (control).
+    std::env::set_var("MASK_JUDGE_TIMEOUT_SECONDS", "2.5");
+    let config = Config::load(None).expect("valid timeout applies");
+    assert_eq!(config.judge.timeout_seconds, 2.5);
+    std::env::remove_var("MASK_JUDGE_TIMEOUT_SECONDS");
+    std::env::remove_var("MASK_CONFIG");
+    let _ = std::fs::remove_file(&isolated);
 }

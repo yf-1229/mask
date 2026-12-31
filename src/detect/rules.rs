@@ -66,7 +66,10 @@ fn guard_keyword_right(c: char) -> bool {
 const SEP: &str = " 　\\-.‐‑‒–—―‐ー－−〜～・﹘";
 
 fn email_re() -> Regex {
-    Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap()
+    // Two local-part forms: the ordinary atom run, and a quoted string
+    // (`"taro yamada"@example.com`), which RFC 5322 allows and which the
+    // atom class cannot see because of the space.
+    Regex::new(r#"(?:"(?:[^"\\]|\\.)*"|[A-Za-z0-9._%+\-]+)@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#).unwrap()
 }
 
 fn phone_re() -> Regex {

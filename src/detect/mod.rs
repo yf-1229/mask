@@ -9,10 +9,12 @@
 //! 3. Tie on span -> source priority rule > dict > ner (exact/attested beats model).
 
 pub mod dictionary;
+pub mod htmlent;
 pub mod json;
 pub mod ner;
 pub mod rules;
 pub mod suspect;
+pub mod urlenc;
 pub mod view;
 
 use crate::types::{DetectionResult, Entity, Source};
