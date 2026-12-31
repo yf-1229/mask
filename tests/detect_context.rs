@@ -203,3 +203,24 @@ fn overlapping_suspect_spans_no_longer_panic() {
     assert_eq!(masked, "Hello world");
     assert!(result.entities.is_empty() && suspicions.is_empty());
 }
+
+#[test]
+fn a_partially_detected_secret_is_masked_whole() {
+    // The phone rule matches only the digit tail of this key-shaped run; the
+    // suspect layer must flag the whole run and the masking entrance must
+    // leave neither the alphabetic prefix nor the digit tail in plaintext.
+    let text = "鍵はAb3dEf6hIjKlMnOpQrStUvWxYz0123456789です。";
+    let mut session = Session::new(UserDictionary::new(), false);
+    let (masked, _result, suspicions) = session
+        .masked_conservatively(text)
+        .expect("the run must not fail");
+    assert_eq!(suspicions.len(), 1, "the whole run is one suspicion");
+    assert!(
+        !masked.contains("Ab3dEf6hIjKlMnOpQrStUvWxYz"),
+        "the prefix must not survive: {masked}"
+    );
+    assert!(
+        !masked.contains("0123456789"),
+        "the digit tail must not survive: {masked}"
+    );
+}

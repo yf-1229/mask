@@ -119,32 +119,29 @@ fn address_re() -> Regex {
 
 fn org_prefix_re() -> Regex {
     let pattern = format!(
-        r"(?:株式会社|有限会社|合同会社|合資会社|合名会社|学校法人|医療法人|社会福祉法人|一般社団法人|特定非営利活動法人)[{ORG_CHARS}]{{1,24}}",
-        ORG_CHARS = ORG_CHARS,
+        r"(?:株式会社|有限会社|合同会社|合資会社|合名会社|学校法人|医療法人|社会福祉法人|一般社団法人|特定非営利活動法人)[{ORG_CHARS}]{{1,24}}"
     );
     Regex::new(&pattern).unwrap()
 }
 
 fn org_suffix_re() -> Regex {
-    let pattern = format!(
-        r"[{ORG_CHARS}]{{1,16}}(?:株式会社|有限会社|銀行|信用金庫|大学|病院|クリニック)",
-        ORG_CHARS = ORG_CHARS,
-    );
+    let pattern =
+        format!(r"[{ORG_CHARS}]{{1,16}}(?:株式会社|有限会社|銀行|信用金庫|大学|病院|クリニック)");
     Regex::new(&pattern).unwrap()
 }
 
 fn bank_account_re() -> Regex {
-    let pattern = format!(r"(?:普通|当座|貯蓄|総合)[ \s　]*{D}{{4,8}}", D = D);
+    let pattern = format!(r"(?:普通|当座|貯蓄|総合)[ \s　]*{D}{{4,8}}");
     Regex::new(&pattern).unwrap()
 }
 
 fn card_re() -> Regex {
-    let pattern = format!(r"(?:{D}{{4}}[{sep}]){{3}}{D}{{4}}", D = D, sep = SEP);
+    let pattern = format!(r"(?:{D}{{4}}[{SEP}]){{3}}{D}{{4}}");
     Regex::new(&pattern).unwrap()
 }
 
 fn mynumber_re() -> Regex {
-    let pattern = format!(r"(?:{D}{{4}}[{sep}]){{2}}{D}{{4}}", D = D, sep = SEP);
+    let pattern = format!(r"(?:{D}{{4}}[{SEP}]){{2}}{D}{{4}}");
     Regex::new(&pattern).unwrap()
 }
 

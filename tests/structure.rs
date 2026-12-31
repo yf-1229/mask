@@ -1,9 +1,9 @@
 //! `mask structure` tests: the all-noun mode, driven through the binary.
 //!
-//! The mode is an opt-in feature, so both builds are pinned here — with it, the
-//! masking contract (every noun masked, the predicate frame kept, nothing
-//! written that could be restored); without it, the refusal to pretend the
-//! command works.
+//! The mode is in the default build, so both builds are pinned here — with it
+//! (the default), the masking contract (every noun masked, the predicate frame
+//! kept, nothing written that could be restored); without it
+//! (`--no-default-features`), the refusal to pretend the command works.
 
 mod common;
 
@@ -23,11 +23,11 @@ fn config() -> std::path::PathBuf {
     common::config_file("structure.toml", &dictionary, "")
 }
 
-/// The default build has no segmenter and says so instead of masking nothing
-/// and looking successful.
+/// A `--no-default-features` build has no segmenter and says so instead of
+/// masking nothing and looking successful.
 #[cfg(not(feature = "structure"))]
 #[test]
-fn the_default_build_refuses_instead_of_pretending() {
+fn the_no_default_features_build_refuses_instead_of_pretending() {
     let output = binary()
         .args(["--no-color", "--config"])
         .arg(config())

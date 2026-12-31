@@ -464,8 +464,8 @@ fn a_concurrent_export_refuses_cleanly_and_the_sequential_path_keeps_every_bindi
         .iter()
         .map(|record| record.value.as_str())
         .collect();
-    // The collect target is spelled out: with --features structure the rkyv
-    // crate (pulled in by lindera) adds another PartialEq impl for HashSet,
+    // The collect target is spelled out: the rkyv crate (pulled in by lindera,
+    // part of the default build) adds another PartialEq impl for HashSet,
     // and an unannotated collect no longer infers.
     assert_eq!(
         values,

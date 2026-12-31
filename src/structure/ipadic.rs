@@ -9,8 +9,8 @@
 //!   construction the upstream `embedded_dictionary!` macro generates, from
 //!   bytes this repository pins by sha256 (`SHA256SUMS` next to the files,
 //!   checked by the test at the bottom of this module). No dependency's build
-//!   script fetches anything: a cold `--features structure` build from this
-//!   repository needs no network, which is the promise the crate documents
+//!   script fetches anything: a cold build from this repository needs no
+//!   network, which is the promise the crate documents
 //!   (the run-4 finding
 //!   structure-feature-build-downloads-dictionary-from-lindera-dev had the
 //!   opposite behavior behind `embed-ipadic`).

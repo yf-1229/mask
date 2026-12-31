@@ -300,6 +300,42 @@ fn help_lists_the_vault_workflow() {
     assert!(stdout.contains("--no-interactive"), "{stdout}");
 }
 
+// --- --licenses ---------------------------------------------------------------
+
+#[test]
+fn licenses_prints_the_third_party_notices_verbatim_and_exits_zero() {
+    let output = binary()
+        .arg("--licenses")
+        .stdin(Stdio::null())
+        .output()
+        .expect("cannot run mask");
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.status);
+    let (stdout, _) = text(&output);
+    // The output is the repository's THIRD_PARTY_NOTICES.md, byte for byte.
+    let notices = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/THIRD_PARTY_NOTICES.md"
+    ))
+    .expect("cannot read THIRD_PARTY_NOTICES.md");
+    assert_eq!(stdout, notices);
+    // The IPADIC attribution and its NO WARRANTY section, and Lindera's MIT
+    // notice, are all in there.
+    assert!(stdout.contains("Nara Institute of Science"), "{stdout}");
+    assert!(stdout.contains("NO WARRANTY"), "{stdout}");
+    assert!(stdout.contains("MIT License"), "{stdout}");
+    assert!(
+        stdout.contains("Copyright (c) 2019 by the project authors."),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn help_lists_the_licenses_flag() {
+    let output = binary().arg("--help").output().expect("cannot run mask");
+    let (stdout, _) = text(&output);
+    assert!(stdout.contains("--licenses"), "{stdout}");
+}
+
 // --- the output gate ---------------------------------------------------------
 
 /// A value the session detected must not survive into what the command writes.

@@ -10,7 +10,7 @@
 //! Regenerate after a deliberate list change:
 //!
 //! ```text
-//! MASK_KANA_SNAPSHOT_WRITE=1 cargo test --features structure --test structure_kana
+//! MASK_KANA_SNAPSHOT_WRITE=1 cargo test --test structure_kana
 //! ```
 
 use mask::structure::kana;

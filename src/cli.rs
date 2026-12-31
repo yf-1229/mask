@@ -113,10 +113,10 @@ const REMOVED_COMMANDS: &[(&str, &str)] = &[
     // token that *is* a subcommand name always wins, so the existing commands
     // keep their meaning; a file called `check` is masked by naming it
     // `./check`, which is not a subcommand.
-    after_help = "Quick mask (no subcommand):\n  mask notes.md          # notes_masked.md next to it, one way\n  mask '090-1234-5678'   # masked text on stdout, like `mask check`\n  mask < notes.md        # stdin; --force overwrites, --stdout prints\n  mask RAW/ WORK/        # cp-shaped export of a masked working copy (needs a vault)"
+    after_help = "Quick mask (no subcommand):\n  mask notes.md          # notes_masked.md next to it, one way\n  mask '090-1234-5678'   # masked text on stdout, like `mask check`\n  mask < notes.md        # stdin (a terminal is never read)\n  mask RAW/ WORK/        # cp-shaped export of a masked working copy (needs a vault)"
 )]
 struct Cli {
-    /// path to mask.toml (default: $MASK_CONFIG or ./mask.toml)
+    /// path to mask.toml (default: $MASK_CONFIG, else $XDG_CONFIG_HOME/mask/mask.toml; a ./mask.toml in the working directory is refused)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -157,9 +157,20 @@ struct Cli {
     #[arg(long, short = 'y', visible_alias = "no-interactive", global = true)]
     yes: bool,
 
+    /// print the third-party license notices (IPADIC dictionary, Lindera) and exit
+    #[arg(long)]
+    licenses: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
+
+/// The license notices of the third-party components the default build embeds
+/// or links, printed verbatim by `mask --licenses`. Embedded at compile time
+/// (not behind a feature) so `--no-default-features` builds answer too; the
+/// file is pinned against line-ending conversion in .gitattributes because its
+/// bytes are compile-time input.
+const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.md");
 
 #[derive(Subcommand, Debug)]
 enum Command {
@@ -228,7 +239,7 @@ enum Command {
         #[arg(long, default_value_t = 5.0)]
         timeout: f64,
     },
-    /// mask every noun and keep the predicate frame (built with `--features structure`)
+    /// mask every noun and keep the predicate frame
     Structure {
         /// text to structure (or pipe via stdin)
         text: Vec<String>,
@@ -282,6 +293,13 @@ pub fn main() -> i32 {
 async fn run(mut cli: Cli) -> Result<i32> {
     let colorize = !cli.no_color;
     let interactive = !cli.yes;
+    // `--licenses` answers a question about the binary, not about a config, so
+    // it runs before anything loads one — like `update`, it must work when
+    // the config is missing or broken.
+    if cli.licenses {
+        print!("{THIRD_PARTY_NOTICES}");
+        return Ok(0);
+    }
     // The quick-mask flags are global, so they also apply to the form with no
     // positional argument at all (`mask --strict < notes.md`).
     let global_flags = QuickFlags {
@@ -937,7 +955,9 @@ fn cmd_structure(
     _colorize: bool,
 ) -> Result<i32> {
     eprintln!(
-        "error: this build has no structure mode — rebuild with `cargo build --features structure`"
+        "error: this build has no structure mode — it is part of the default build, and this \
+         one was built with --no-default-features. Rebuild without --no-default-features, \
+         or add --features structure"
     );
     Ok(1)
 }
@@ -1952,19 +1972,90 @@ pub fn path_entries() -> Vec<PathEntry> {
 }
 
 /// What `binary --version` says, as a bare version. `None` when it says
-/// nothing this understands — a stale copy that predates the flag, or a file
-/// that is not mask at all.
+/// nothing this understands — a stale copy that predates the flag, a file
+/// that is not mask at all, or one that hangs or floods: a broken or hostile
+/// `mask` earlier on `PATH` must not be able to hang `mask update` or grow its
+/// memory, so the probe runs under a short deadline and a small output cap,
+/// and both a timeout and a cap breach are `None`.
 fn version_of(binary: &Path) -> Option<String> {
-    let output = std::process::Command::new(binary)
+    const VERSION_DEADLINE: Duration = Duration::from_secs(2);
+    const VERSION_MAX_BYTES: usize = 4 * 1024;
+    let mut child = std::process::Command::new(binary)
         .arg("--version")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let deadline = std::time::Instant::now() + VERSION_DEADLINE;
+
+    // The reader thread: stdout is collected into a capped buffer. `None` on
+    // the channel means the cap was breached; a disconnected channel with no
+    // message means the reader died, which also fails closed.
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buffer: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buffer.extend_from_slice(&chunk[..n]);
+                        if buffer.len() > VERSION_MAX_BYTES {
+                            let _ = answer_tx.send(None);
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = answer_tx.send(Some(buffer));
+        });
+    }
+
+    // One loop, one deadline: the child's exit, the output's arrival and the
+    // clock are polled together.
+    let mut output: Option<Vec<u8>> = None;
+    let mut reader_gone = false;
+    let status = loop {
+        if output.is_none() && !reader_gone {
+            match answer_rx.try_recv() {
+                Ok(Some(bytes)) => output = Some(bytes),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => reader_gone = true,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if output.is_some() || reader_gone {
+                    break status;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = output?;
+    if !status.success() {
         return None;
     }
-    version_from_output(&String::from_utf8_lossy(&output.stdout))
+    version_from_output(&String::from_utf8_lossy(&output))
 }
 
 /// `mask 1.0.1` → `1.0.1`.
@@ -2771,10 +2862,7 @@ fn render_export_report(
         eprintln!("  excluded {} — {}", excluded.path, excluded.reason);
     }
     for copied in &report.copied_unknown {
-        eprintln!(
-            "  {} copied verbatim --copy-unknown — its contents were never examined",
-            copied
-        );
+        eprintln!("  {copied} copied verbatim --copy-unknown — its contents were never examined");
     }
     for (path, lines) in crate::export::group_suspicions(&report.suspicions) {
         let numbers: Vec<String> = lines.iter().map(usize::to_string).collect();

@@ -31,7 +31,7 @@ notes.md / RAW/ / 貼る前のテキスト        ⟦人名7⟧ ⟦電話12⟧
 - **判定 AI は任意で、ローカルのみ。** ルールで決まらない候補だけを、このマシン上の
   モデルかコマンドに尋ねる。無くても正しく動く
 - **取りこぼしが許されない文書には、別の問いを。** `mask structure`
-  （`--features structure` のビルド）は**名詞を全部**伏せ、述語の骨格だけを残します。
+  （既定ビルドに含まれます）は**名詞を全部**伏せ、述語の骨格だけを残します。
   辞書が見たことのない名前も「名詞だから」伏せられます — 検出器が認識したからでは
   ありません。詳しくは[構造化モード](#構造化モード--名詞を全部マスクする)
 
@@ -50,7 +50,7 @@ mask 2.0 が提供するのは 6 つのコマンドと、サブコマンドを�
 | `mask check` | テキストをドライラン。何が疑似名化されるかを出す。ネットワーク不要 |
 | `mask audit` | ファイル（または stdin）をまとめて点検し、取りこぼし候補を行番号で指す |
 | `mask dict` | 用語の登録 (`add`)、一覧 (`list`)、辞書ファイルの検証 (`check`) |
-| `mask structure` | 名詞を全部マスクし、述語の骨格を残す（`--features structure` のビルド）。テキストを入れるとマスク済みテキストが出る。片道 — 戻せない |
+| `mask structure` | 名詞を全部マスクし、述語の骨格を残す（既定ビルドに含まれる。`--no-default-features` ビルドでは拒否される）。テキストを入れるとマスク済みテキストが出る。片道 — 戻せない |
 | `mask setup` | 初回の設定を書く。`--check` は現状の点検、`--vault` は vault の作成 |
 | `mask update` | このバイナリが最新か、`PATH` 上のどの `mask` が勝つか |
 | `mask restore` | 疑似名を実値に戻す（vault のパスフレーズ、人間の端末） |
@@ -221,15 +221,19 @@ mask structure < notes.md                      # …または stdin
 ⟦人名jwf6dmbh⟧が契約書を確認した。
 ```
 
-- **フラグではなくビルドのフィーチャです。** `--features structure` で、純 Rust の
-  形態素解析器（Lindera + IPADIC）が入ります。このリポジトリからのビルドは
-  `packaging/vendor/ipadic/` に vendor した辞書（`SHA256SUMS` で sha256 固定）を
+- **既定ビルドに入ります（フラグではなく、外せるビルドの話です）。**構造化モードは
+  `--no-default-features` を外した既定ビルドに含まれ、純 Rust の
+  形態素解析器（Lindera + IPADIC）を使います。このリポジトリからのビルドは
+  `packaging/vendor/ipadic/` に vendor した辞書（`SHA256SUMS` で sha256 固定、約46MB）を
   バイナリに埋め込むので、モデルのダウンロードもネットワークも実行時依存も無く、
   単一バイナリの約束は保たれます（`--offline` のコールドビルドがリポジトリだけで
-  完了します）。`packaging/` を含まないパッケージ（crates.io 版）には辞書が
-  入らないため、`mask structure` は環境変数 `MASK_STRUCTURE_DICTIONARY` が指す
-  ディレクトリから読み込み、未設定なら明示的に拒否します。フィーチャ無しの
-  ビルドは `error: this build has no structure mode` を出して exit 1 —
+  完了します）。代償はサイズです — 埋め込んだ辞書の分、リリースバイナリは
+  `--no-default-features` ビルドより約46MB 大きくなります。`packaging/` を含まない
+  パッケージ（crates.io 版）には辞書が入らないため、`cargo install mask-gateway` で
+  入れたバイナリは構造化モードのコードを持ちながら辞書を持たず、`mask structure` は
+  環境変数 `MASK_STRUCTURE_DICTIONARY` が指すディレクトリから読み込み、未設定なら
+  明示的に拒否します。`--no-default-features` のビルドは
+  `error: this build has no structure mode` を出して exit 1 —
   黙ってマスクを減らすことはしません
 - **残すもの（意図的）**: 述語とその名詞語幹（`退院` `解雇` `確認`）、指示詞（`それ`
   `その`）、接尾辞と非自立名詞（`さん` `こと` `ため`）、副詞的名詞（`来週` `今日`）。
@@ -625,11 +629,13 @@ $EDITOR ~/.config/mask/mask.toml   # 辞書の場所、必要なら [judge] を�
 必要なのは [Rust ツールチェーン](https://rustup.rs) (1.88+) だけ。TLS は rustls、
 暗号は pure Rust、release プロファイルは LTO + strip 済みです。
 
-任意の Cargo フィーチャが 2 つあり、どちらも既定ビルドの挙動を変えません:
-`--features structure` で `mask structure`（名詞全マスク）が入り、`--features ocr` で
-画像の経路が入ります。前者を手に入れる方法は
-`cargo build --release --features structure` と
-`cargo install mask-gateway --features structure` の 2 つです。
+構造化モード（`mask structure`、名詞全マスク）は既定ビルドに含まれます。
+`cargo build --release` も `cargo install mask-gateway` も `mask structure` を持ちます —
+release・deb・install.sh のバイナリは vendor IPADIC 辞書（約 46 MB、バイナリサイズ換算）
+を埋め込みます。`--no-default-features` でビルドすると構造化モードは外れ、
+`mask structure` は明確に拒否して exit 1 になります。`--features structure` は互換の
+ため有効で、既定の上では no-op です。残ったオプトインの Cargo フィーチャは
+`--features ocr`（画像の経路）だけで、既定ビルドのそれ以外の挙動は変えません。
 
 ビルドしても `mask` は `PATH` に入りません — バイナリは `target/` に残ります。この
 README に出てくる `mask …` をそのまま使いたい場合は一度だけ:
@@ -684,7 +690,7 @@ vault と辞書はそのまま動きます。移行作業はありません。
 | `check` という名前のファイルを渡したのにサブコマンドが動く | サブコマンド名と同名の第 1 引数は常にサブコマンド | パスで指定する: `mask ./check` |
 | `mask setup` → `refusing to write the config: this shell belongs to an AI agent (…)` | エージェントのシェルから設定を書こうとした。vault 側のコマンドも同じく拒否する | 自分のターミナルで実行する。意図的なら `--allow-agent-host` |
 | `mask update` → `could not be queried: crates.io unreachable` | crates.io に届かない（経路なし、応答しないプロキシ） | 再試行する。`PATH` の診断だけなら `mask update --offline` |
-| `error: this build has no structure mode — rebuild with cargo build --features structure` | `mask structure` は Cargo フィーチャの向こう側で、このバイナリはそれ無しでビルドされている | `--features structure` でビルドする（`cargo install mask-gateway --features structure`）。または同じテキストを検出ベースのコマンドに渡す |
+| `error: this build has no structure mode …` | このバイナリは `--no-default-features` でビルドされた。構造化モードは既定ビルドに含まれる | `--no-default-features` 無しでビルドし直す（または `--features structure` を付ける）。または同じテキストを検出ベースのコマンドに渡す |
 | `error: structure mode: the structurer … did not answer (…)` | `[structure] command` は設定されているのに答えが返らない（終了コードが非 0、JSON が無い、タイムアウト） | コマンドを直す。tokenizer だけで走らせたいならキーを消す。何も書かれていない |
 | `[noun gate] refusing to write` と `noun survived  line N  (label)` | マスク側の出力にマスク対象の名詞が残り、ゲートが捕まえた。書かずに exit 1 | 何も書かれていない。その行とラベルを報告する（レポートが運ぶのはそこまで）。多くの場合 `[structure] command` で塞がる |
 
@@ -717,7 +723,8 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
 # allow_remote = false     # 本当に自分のマシンのアドレスのときだけ true
 
 [structure]
-# `mask structure` だけが読みます。`--features structure` のビルドでだけ効きます。
+# `mask structure` だけが読みます（既定ビルドで効きます。`--no-default-features`
+# ビルドではコマンド自体が拒否されます）。
 # 組み込みのラベルは固定です: 人名 / 組織 / 場所 / 数 / その他名詞。
 # command = ["my-local-structurer", "--one-shot"]
 #   テキストは stdin へ、JSON 1 個（{"nouns":[{"surface":"…","label":"…"}]}）が
@@ -768,8 +775,10 @@ capacity = 256     # 1 コマンドが束縛できる実体数。超えたらそ
   （渡せるならエージェントからも渡せるからです）
 - 接続先を差し替えられないサービス（ChatGPT の Web UI など）は対象外です。mask が
   作るのは成果物なので、その成果物を貼り付ける先が自由に選べる必要があります
-- 構造化モードは専用のビルドです。`--features structure` は任意なので、普通に配られて
-  いるバイナリはそのコマンドを拒否します（動いたように見せません）
+- 構造化モードは辞書を必要とします。`--no-default-features` ビルドはコマンドを
+  拒否します（動いたように見せません）。crates.io から入れたバイナリ
+  （`cargo install mask-gateway`）は埋め込み辞書を持たず、`MASK_STRUCTURE_DICTIONARY`
+  が辞書を指さない限り拒否します
 - 構造化モードは述語の骨格を残します。`解雇された` `退院した` `離婚した` は読め、
   部署・役職・日付・順序と組み合わされば 10 人のチームを 1 人に絞り込めます。名詞を
   全部伏せるのは大きな前進ですが、文書を匿名にするものではありません
@@ -793,3 +802,7 @@ mask を使うのに必要なものは何もありません。
 ## ライセンス
 
 [MIT](https://github.com/yf-1229/mask/blob/main/LICENSE) © 2026 Yuta Fujiwara
+
+既定ビルドに同梱されるIPADIC辞書はMITライセンスの対象外です（© 2000–2003
+Nara Institute of Science and Technology。ICOT Free Softwareの条項を含みます）。
+詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。

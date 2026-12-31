@@ -4,6 +4,22 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
+### Changed — structure mode is in the default build
+
+- `structure` moved from an opt-in Cargo feature to a default one
+  (`default = ["structure"]` in `Cargo.toml`). Every default build now ships
+  `mask structure`, and the release binaries, the .deb and the install.sh
+  builds all embed the vendored IPADIC dictionary (`packaging/vendor/ipadic/`,
+  about 46 MB of binary size). `--no-default-features` removes the mode and
+  `mask structure` then refuses clearly and exits 1 rather than masking less;
+  `--features structure` is still accepted and is a no-op on top of the
+  default. The crates.io package excludes `packaging/`, so
+  `cargo install mask-gateway` builds the mode without the dictionary and
+  `mask structure` refuses (fail-closed) unless `MASK_STRUCTURE_DICTIONARY`
+  names one. CI's default smoke now runs structure mode; the former
+  `--features structure` job was turned into a `--no-default-features` job
+  that pins the refusal
+
 ### New — `mask check --strict`
 
 - `mask check --strict` exits 1 when a likely miss was found in the text — the
@@ -23,7 +39,7 @@ here. The guarantees that changed, stated plainly: **a bound value never goes
 unsearched, a gate exempts only what mask itself wrote, the structurer's
 timeout governs the whole interaction, a config in a checkout is refused
 rather than loaded, dictionary writes are runtime-gated, and a cold
-`--features structure` build downloads nothing.**
+build downloads nothing.**
 
 - **a bound value never goes unsearched.** Structure mode binds one-character
   values (a one-kanji noun, a lone digit) but the value gate's `MIN_VALUE_LEN`
@@ -68,9 +84,9 @@ rather than loaded, dictionary writes are runtime-gated, and a cold
   bounded wait. The wiring is verified through the real binary under a
   pseudo-terminal (`tests/vault_pty.rs`), which also drives the first
   export/restore round trip and the restore terminal escaping at CLI level
-- **a cold `--features structure` build downloads nothing.** The
+- **a cold build downloads nothing.** The
   `embed-ipadic` feature made lindera-ipadic's build script fetch the IPADIC
-  tarball from Lindera.dev on every cold build, MD5-checked only — against the
+  tarball from Lindera.dev on every cold structure build, MD5-checked only — against the
   documented no-network promise. The dictionary is now vendored as compiled
   files under `packaging/vendor/ipadic/` (sha256-pinned, verified by a test
   over the embedded bytes), both lindera crates are pinned to `=6.2.0`, and a
@@ -151,12 +167,15 @@ finished. `mask structure` inverts the question: mask **every noun** and keep th
 predicate frame. "Is this a noun?" is closed, so the judgement moves to part of
 speech and the output can be re-checked by machine.
 
-- **A build feature, not a flag**: `--features structure` adds a pure-Rust
+- **In the default build, not behind a flag**: structure mode compiles into
+  every default build (`--no-default-features` removes it) and uses a pure-Rust
   segmenter (Lindera + IPADIC). Builds from this repository embed the vendored
   dictionary (`packaging/vendor/ipadic/`, sha256-pinned) — no model download,
-  no network, no runtime; packages without it load the directory named by
-  `MASK_STRUCTURE_DICTIONARY`. A build without the feature answers
-  `error: this build has no structure mode` and exits 1 rather than masking less
+  no network, no runtime; the crates.io package excludes `packaging/`, so it
+  loads the directory named by `MASK_STRUCTURE_DICTIONARY` and refuses when
+  that is unset. A `--no-default-features` build answers
+  `error: this build has no structure mode` and exits 1 rather than masking
+  less; `--features structure` is kept for compatibility
 - **Kept on purpose**: predicates and their noun stems (`退院` `解雇` `確認`),
   demonstratives, suffixes and non-independent nouns (`さん` `こと`), and
   adverbs-as-nouns (`来週`). A place suffix now joins the name it belongs to, so
@@ -204,8 +223,31 @@ speech and the output can be re-checked by machine.
   `mask structure --calibrate` measures this installation's model on synthetic
   kana names the rules cannot catch, numbers only, writing nothing
 - `tests/structure.rs` pins both builds, the union layer, the registration and
-  kana gates, and the rule families end to end, and CI gained a
-  `--features structure` job
+  kana gates, and the rule families end to end; CI runs structure mode in the
+  default smoke and pins the opt-out refusal in a `--no-default-features` job
+
+### Fixed
+
+- **a partially detected key-shaped run no longer leaks its rest.** The
+  suspicion layer skipped a candidate on *any* overlap with a detected entity,
+  so a phone rule matching only the digit tail of a longer key left the
+  alphabetic prefix unmasked and unreported. A candidate is now skipped only
+  when a detected entity fully covers it; a partial overlap is flagged and
+  masked as a whole (`src/detect/suspect.rs`, `tests/detect_context.rs`)
+- **the local judge command's timeout covers the whole interaction.** One
+  deadline now spans spawning the judge, writing the prompt to its stdin (on a
+  helper thread, so a judge that never reads cannot block past it) and
+  collecting its stdout (on a reader thread, capped at 64 KiB; a cap breach
+  kills the child at once). Every failure stays `ambiguous` — fail-closed
+  (`src/judge/command.rs`)
+- **`mask update`'s version probe is bounded.** `version_of` runs `--version`
+  under a 2 s deadline with a 4 KiB output cap, so a stale, hanging or flooding
+  `mask` earlier on `PATH` reads as "unknown" instead of hanging the update or
+  growing memory (`src/cli.rs`)
+- **help and README match the behavior.** `--config`'s help no longer names
+  `./mask.toml` as a default (a working-directory config is refused), and the
+  quick-mask examples no longer attach `--force`/`--stdout` to stdin — those
+  flags are file-only and exit 2 on text or stdin (`src/cli.rs`, `README.md`)
 
 ## 2.0.0 — 2026-12-09
 
