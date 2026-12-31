@@ -9,9 +9,11 @@
 //! 3. Tie on span -> source priority rule > dict > ner (exact/attested beats model).
 
 pub mod dictionary;
+pub mod json;
 pub mod ner;
 pub mod rules;
 pub mod suspect;
+pub mod view;
 
 use crate::types::{DetectionResult, Entity, Source};
 
@@ -30,6 +32,11 @@ pub fn detect(
     if let Some(ner) = ner {
         entities.extend(ner.scan(text));
     }
+    // Notation variants (full-width symbols, homoglyphs, zero-width insertions,
+    // separator variants, line-break splits, combining marks) are caught by
+    // running the same layers on a normalized view and masking the original
+    // span behind each view hit.
+    entities.extend(view::scan(text, dictionary, ner));
     DetectionResult::new(text.to_string(), accepted(text, entities, dictionary))
 }
 
@@ -80,6 +87,7 @@ pub fn explain(
     if let Some(ner) = ner {
         raw.extend(ner.scan_explained(text));
     }
+    raw.extend(view::scan_explained(text, dictionary, ner));
 
     let entities: Vec<Entity> = raw.iter().map(|(entity, _)| entity.clone()).collect();
     accepted(text, entities, dictionary)

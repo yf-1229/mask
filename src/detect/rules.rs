@@ -52,15 +52,18 @@ fn guard_keyword_right(c: char) -> bool {
 }
 
 /// Group separators that actually arrive between digit groups: ASCII
-/// hyphen-minus, the ideographic space, and the punctuation a Japanese keyboard
-/// or spreadsheet puts in its place (U+2010 `‐`, U+30FC `ー`, U+2013 `–`,
-/// U+FF0D `－`, U+2212 `−`).
+/// hyphen-minus and dot, the ideographic space, and the punctuation a Japanese
+/// keyboard or spreadsheet puts in its place (U+2010 `‐`, U+2011 `‑`,
+/// U+2012 `‒`, U+2013 `–`, U+2014 `―`, U+30FC `ー`, U+FF0D `－`, U+2212 `−`,
+/// U+301C `〜`, U+FF5E `～`, U+30FB `・`, U+FE58 `﹘`).
 ///
 /// NFKC folds U+FF0D onto `-` for *entity identity*, but detection runs on the
 /// raw text, so this class has to name it: a phone number pasted out of Excel
 /// or a web form arrives as `０９０－１２３４－５６７８`, and leaving it out
-/// meant the one layer that protects it never saw it.
-const SEP: &str = " 　\\-‐ー–－−";
+/// meant the one layer that protects it never saw it. The normalized view
+/// (`crate::detect::view`) maps the same variants onto `-` before matching, so
+/// the two layers cover the same set.
+const SEP: &str = " 　\\-.‐‑‒–—―‐ー－−〜～・﹘";
 
 fn email_re() -> Regex {
     Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap()
@@ -136,12 +139,20 @@ fn bank_account_re() -> Regex {
 }
 
 fn card_re() -> Regex {
-    let pattern = format!(r"(?:{D}{{4}}[{SEP}]){{3}}{D}{{4}}");
+    // The group separator is optional: a card number is most often typed as
+    // one contiguous 16-digit run (`4242424242424242`), and requiring a
+    // separator left exactly that form in plaintext. The boundary guards
+    // still reject a match inside a longer digit run, and the right-guard
+    // extension in `run_rule_detection_explained` masks the whole run.
+    let pattern = format!(r"(?:{D}{{4}}[{SEP}]?){{3}}{D}{{4}}");
     Regex::new(&pattern).unwrap()
 }
 
 fn mynumber_re() -> Regex {
-    let pattern = format!(r"(?:{D}{{4}}[{SEP}]){{2}}{D}{{4}}");
+    // Same as the card rule: a MyNumber is 12 digits and is frequently written
+    // without separators (`123456789012`), which the mandatory separator
+    // left unmasked.
+    let pattern = format!(r"(?:{D}{{4}}[{SEP}]?){{2}}{D}{{4}}");
     Regex::new(&pattern).unwrap()
 }
 

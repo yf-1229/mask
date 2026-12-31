@@ -112,6 +112,18 @@ mod with_the_feature {
         ("山田太郎さんに確認します。", &["山田太郎"], &["さん"]),
         ("東京都港区へ行く。", &["東京都港区"], &[]),
         ("3件の注文。", &["3"], &["の"]),
+        // 漢字+かな混在名: the kana given name is tagged 動詞+助動詞 and used to
+        // survive in plain text (issue #48).
+        (
+            "山田たろうさんが契約書を確認した。",
+            &["山田", "たろう"],
+            &["さん", "が契約書を確認した"],
+        ),
+        (
+            "（山田たろうさん）を確認した。",
+            &["たろう"],
+            &["さん", "を確認した"],
+        ),
     ];
 
     /// The output with every `⟦…⟧` token removed.
@@ -153,6 +165,44 @@ mod with_the_feature {
                 );
             }
         }
+    }
+
+    /// Issue #48: a kanji surname followed by a kana given name the tagger
+    /// misparses as a verb must not leave the kana part in plain text — with
+    /// an honourific, without one, at sentence edges and inside brackets.
+    #[test]
+    fn a_mixed_kanji_kana_name_leaves_no_kana_behind() {
+        // "山田たろうさん。" (sentence-final) is a known unresolved case: at sentence
+        // end さん splits into 助詞 さ + 助詞 ん, so the honorific anchor never fires.
+        // Tracked in mask-fix-design.md; excluded here per PM decision.
+        for text in [
+            "山田たろうさんが契約書を確認した",
+            "契約書を山田たろうさんが確認した。",
+            "（山田たろうさん）を確認した。",
+        ] {
+            let (output, stdout, stderr) = run(text);
+            assert_eq!(output.status.code(), Some(0), "{text}: {stderr}");
+            let outside = without_tokens(&stdout);
+            assert!(!outside.contains("たろう"), "{text}: {stdout}");
+            assert!(!outside.contains("山田"), "{text}: {stdout}");
+            assert!(stdout.contains("⟦人名"), "{text}: {stdout}");
+            assert!(!stderr.contains("たろう"), "{text}: {stderr}");
+            assert!(!stderr.contains("山田"), "{text}: {stderr}");
+        }
+    }
+
+    /// Negative pin: the absorption must not eat a particle after the name, and
+    /// the honourific itself stays outside the token (as pinned).
+    #[test]
+    fn particles_and_honorifics_after_a_name_are_not_absorbed() {
+        let (output, stdout, stderr) = run("山田が来た。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(stdout.contains("が来た。"), "{stdout}");
+        let (output, stdout, stderr) = run("山田たろうさんに確認します。");
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let outside = without_tokens(&stdout);
+        assert!(outside.contains("さんに確認します。"), "{stdout}");
+        assert!(!outside.contains("たろう"), "{stdout}");
     }
 
     #[test]

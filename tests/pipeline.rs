@@ -132,6 +132,98 @@ fn rule_card_and_account_stay_distinct() {
     );
 }
 
+/// Regression pin for issue #47: the card rule used to require a separator
+/// between every group of four digits, so a card number typed as one
+/// contiguous 16-digit run (`4242424242424242`) stayed in plaintext.
+#[test]
+fn rule_card_number_without_separators() {
+    for text in [
+        "カードは4242424242424242",
+        "4242424242424242はカードです", // at the start of the text
+        "カードは 4242424242424242。",  // at the end, next to punctuation
+        "（4242424242424242）",         // wrapped in punctuation
+    ] {
+        let found = types_with_text(&run_rule_detection(text));
+        assert!(
+            found.contains(&(EntityType::Card, "4242424242424242".into())),
+            "contiguous 16-digit card was not detected in {text:?}: {found:?}"
+        );
+    }
+
+    let mut session = Session::new(UserDictionary::default(), true);
+    let (masked, _result, _hints) = session
+        .masked_conservatively("カードは4242424242424242です")
+        .expect("masks");
+    assert!(!masked.contains("4242424242424242"), "{masked}");
+    assert!(!masked.contains("4242"), "{masked}");
+}
+
+/// Same regression for the MyNumber rule: 12 contiguous digits
+/// (`123456789012`) were left unmasked when the separator was mandatory.
+#[test]
+fn rule_mynumber_without_separators() {
+    for text in [
+        "マイナンバーは123456789012",
+        "123456789012が私の番号です", // at the start of the text
+        "私の番号は 123456789012。",  // at the end, next to punctuation
+    ] {
+        let found = types_with_text(&run_rule_detection(text));
+        assert!(
+            found.contains(&(EntityType::Account, "123456789012".into())),
+            "contiguous 12-digit MyNumber was not detected in {text:?}: {found:?}"
+        );
+    }
+
+    let mut session = Session::new(UserDictionary::default(), true);
+    let (masked, _result, _hints) = session
+        .masked_conservatively("マイナンバーは123456789012です")
+        .expect("masks");
+    assert!(!masked.contains("123456789012"), "{masked}");
+}
+
+/// The separated spellings must keep working exactly as before the fix:
+/// the separator became optional, not required.
+#[test]
+fn rule_card_and_mynumber_with_separators_still_detected() {
+    let found = types_with_text(&run_rule_detection(
+        "カードは4242-4242-4242-4242、番号は1234-5678-9012です",
+    ));
+    assert!(found.contains(&(EntityType::Card, "4242-4242-4242-4242".into())));
+    assert!(found.contains(&(EntityType::Account, "1234-5678-9012".into())));
+}
+
+/// A digit run longer than the pattern must be masked whole, never partially:
+/// the right-guard extension binds the entire run, so no tail of the number
+/// survives in plaintext.
+#[test]
+fn longer_digit_runs_are_masked_whole_not_partially() {
+    // 17 digits: the card pattern matches the first 16, the extension must
+    // swallow the 17th instead of leaving it in the clear.
+    let card17 = "42424242424242424";
+    let found = types_with_text(&run_rule_detection(&format!("カードは{card17}")));
+    assert!(
+        found.contains(&(EntityType::Card, card17.into())),
+        "the 17-digit run must be one Card span: {found:?}"
+    );
+
+    // 13 digits: same for the 12-digit MyNumber rule.
+    let my13 = "1234567890123";
+    let found = types_with_text(&run_rule_detection(&format!("番号は{my13}")));
+    assert!(
+        found.contains(&(EntityType::Account, my13.into())),
+        "the 13-digit run must be one span: {found:?}"
+    );
+
+    let mut session = Session::new(UserDictionary::default(), true);
+    let (masked, _result, _hints) = session
+        .masked_conservatively(&format!("カードは{card17}、番号は{my13}"))
+        .expect("masks");
+    assert!(!masked.contains(card17), "{masked}");
+    assert!(!masked.contains(my13), "{masked}");
+    assert!(!masked.contains("4242"), "{masked}");
+    assert!(!masked.contains("123456"), "{masked}");
+}
+
 /// A number re-mentioned with one more digit is the same number, not a
 /// different word: the rule extends over the digit run instead of dropping the
 /// occurrence, so the second mention is bound and masked too.
