@@ -4,6 +4,28 @@ Notable changes to `mask`. The guarantee is stable; the surface is versioned.
 
 ## Unreleased
 
+### New — `mask constitutive <a|b|f|auto>`, a language-agnostic deny-by-default mode
+
+- New subcommand `mask constitutive <a|b|f|auto> [--capacity N]`: bytes on stdin,
+  masked bytes on stdout, one-way like `mask structure`. Everything that is not
+  one of the four ASCII whitespace bytes is content, and every maximal content
+  run becomes one token `⟦T<n>⟧` / `⟦B<n>⟧` / `⟦V<n>⟧`, so the guarantee is
+  constitutive — a sensitive value containing any content character never
+  survives in the clear. `a` requires valid UTF-8, `b` masks raw bytes
+  (invalid UTF-8 included), `f` masks every literal of JSON / CSV / TSV / logfmt
+  (keys included) and falls back to `a`/`b` when the input is not certainly one
+  of those formats, `auto` picks the path and reports it on stderr. Token
+  identity is exact-match only, ids are drawn without replacement from a per-run
+  CSPRNG pool (lazy Fisher-Yates), capacity
+  defaults to 65536 (hard bound 1000000) and any failure — invalid UTF-8 in `a`,
+  capacity exceeded, failed pre-write invariant check — writes nothing to stdout
+  and exits 1. Known limits, documented in `README.md` / `README.ja.md`: a
+  whitespace-only value survives, whitespace layout (token count, repetition)
+  still leaks structure, and the CLI is one-way (the core API returns the
+  mapping; restoring with it reproduces the input byte-for-byte). No dictionary
+  or language data, so the mode is available in `--no-default-features` builds
+  too
+
 ### Changed — structure mode is in the default build
 
 - `structure` moved from an opt-in Cargo feature to a default one

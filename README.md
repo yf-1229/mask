@@ -73,6 +73,7 @@ lookup in `mask update`.
 | `mask audit` | dry run over whole files: mask them, then point at the lines that look like names your dictionary does not have |
 | `mask dict` | `add` registers a term (or corrects its type), `list` prints `term<TAB>type`, `check` validates the file by counts and line numbers |
 | `mask structure` | masks every noun and keeps the predicate frame (in the default build; `--no-default-features` removes it and the command then refuses). Text in, masked text out, one-way — nothing can be restored |
+| `mask constitutive` | language-agnostic, deny-by-default: every content run becomes one token. Bytes in on stdin, masked bytes out, one-way — nothing can be restored |
 | `mask setup` | writes the config and the dictionary the first time; `--check` is the doctor; `--vault` creates the vault (and `--import DIR` seals originals into it) |
 | `mask restore` | resolves pseudonyms back to real values from the vault — a human's terminal, a passphrase you type |
 | `mask update` | is this binary the newest one, and which `mask` on `PATH` actually wins? |
@@ -350,6 +351,60 @@ collapses a built-in one to `その他名詞`, a project-local `mask.types.toml`
 only add and coarsen). It is described key by key in
 [`mask.toml.example`](https://github.com/yf-1229/mask/blob/main/mask.toml.example).
 
+### Constitutive mode: mask every content run
+
+`mask constitutive` is the strategy for text where a miss is not acceptable and
+no language-specific model is wanted: everything that is not one of the four
+ASCII whitespace bytes (TAB / LF / CR / SPACE) is **content**, and every
+maximal run of content becomes one opaque token `⟦T<n>⟧` / `⟦B<n>⟧` /
+`⟦V<n>⟧`. The guarantee is constitutive — by construction the output can only
+contain allowlisted whitespace plus token markers — so a sensitive value that
+contains any content character never survives in the clear. Over-masking is
+accepted; a miss is not.
+
+```sh
+printf 'Call Alice now' | mask constitutive a      # three tokens, spaces kept
+mask constitutive auto < notes.md                  # picks the path, says so on stderr
+mask constitutive f < data.csv                     # structured literals, keys included
+mask constitutive b < blob.bin --capacity 1000000  # raw bytes, custom capacity
+```
+
+- **No dictionary, no model, no language data.** The mode is compiled into every
+  build, including `--no-default-features` builds
+- **Modes.** `a` requires valid UTF-8 — invalid UTF-8 is refused and nothing is
+  written; `b` works on raw bytes and masks invalid UTF-8 like any other content;
+  `f` masks every literal of JSON / CSV / TSV / logfmt and falls back to `a`
+  (or to `b` for invalid UTF-8) when the input is not certainly one of those
+  formats; `auto` is `b` on invalid UTF-8, else `f` when certainly structured,
+  else `a`. The path taken is printed on stderr
+- **Token identity is exact match only.** The same byte string always gets the
+  same token; a different spelling (even one NFKC folds to the same form) is a
+  different token. Token ids are drawn without replacement from a per-run CSPRNG
+  pool (lazy Fisher-Yates: one draw per issued id, none at startup), so they
+  reveal no position or order. A `⟦…⟧`-shaped string in the input is content like any
+  other and is masked, never confused with an issued token
+- **Mode `f` details.** Only syntax characters survive. In JSON the quotes,
+  brackets, colons and commas stay, every string's raw inner text (escapes
+  included) becomes `⟦V<n>⟧` inside the quotes, and numbers / `true` / `false`
+  / `null` become the quoted token `"⟦V<n>⟧"` so the output still parses as
+  JSON. Empty strings, empty CSV/TSV cells and empty logfmt values carry no
+  information and stay as they are. Format detection is deliberately
+  conservative — JSON only when the whole input is one JSON value, logfmt when
+  more than half the non-empty lines are `key=…` shaped, CSV/TSV only when
+  multiple records share a uniform field count of at least two — so prose is
+  never misread as a table (and even if it were, every cell would still be
+  masked)
+- **Capacity.** At most `--capacity` distinct tokens (default 65536, hard upper
+  bound 1000000; `0` and larger values are refused). Exceeding the capacity is
+  an error: nothing is written to stdout and the exit code is 1 — fail-closed,
+  never a partial output
+- **Limits, stated plainly.** A value made of allowlisted whitespace alone
+  survives as-is; the positions of the whitespace — and with them the token
+  count and repetition — still leak structure; and like `mask structure` this
+  mode is **one-way**: the token table lives in this process only, the CLI
+  cannot restore the output (the core API returns the mapping, and restoring with
+  it reproduces the input byte-for-byte). No vault entry is written
+
 ### CLI contract
 
 What a command writes where, and what its exit status means. `tests/cli.rs` pins
@@ -368,6 +423,7 @@ this table cell by cell.
 | `mask dict list` | `term<TAB>type` per line | the term count, or `(no terms in …)` | listed (an empty or missing file is an answer) | the file cannot be read | — |
 | `mask dict check` | the validation report (terms, skipped lines) | a warning that skipped lines never mask | every line parsed | skipped lines, or the file was not found | — |
 | `mask structure` | masked text | `● structure`, nouns by label, the union line when a structurer was asked, the one-way note | printed (finding a noun is the tool working) | no text given; the value gate refused; the noun gate refused (a maskable noun survived, line and label only); the structurer was configured but did not answer; this build has no `structure` feature | unknown flag |
+| `mask constitutive` | masked bytes | one summary line: mode, token count, path taken, the one-way note | masked | invalid UTF-8 in mode `a`; capacity exceeded or `--capacity` out of range; the pre-write invariant check failed; no input (stdin is a terminal) | unknown mode; unknown flag; invalid `--capacity` |
 | `mask setup` | the panel: config, dictionary, proxy env, the masking demonstration, judge line | next steps | written | the config already exists and `--force` was not given; the shell belongs to an agent | — |
 | `mask setup --check` | the doctor panel | — | nothing to fix | something to fix, a parse error, or no config found | — |
 | `mask setup --vault` | — | created / kept / import messages, next steps | created, or kept exactly as it was | the passphrases differ; a wrong passphrase; a write error; the shell belongs to an agent | `--check` together with `--vault`; `--import` or `--vault-path` without `--vault` |
