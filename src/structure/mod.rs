@@ -414,6 +414,40 @@ impl StructureMasker {
                 continue;
             }
             let Some(category) = meta.label else {
+                // The no-honourific anchor (issue #48 remainder): a kana run
+                // the tagger read as a predicate directly after a masked
+                // person span (`山田たろう` = `山田` + `たろ`[助動詞] +
+                // `う`[助動詞], no suffix to hook onto) is the given name. No
+                // particle allows a verb to follow a bare noun, so the span
+                // grows over the run — unless the run is made of predicate
+                // endings alone (`山田だった`: だった is the frame and stays
+                // outside, as pinned). A run the keep list cannot explain is
+                // left to the kana gate, which masks it whole. Particles and
+                // honourifics never enter the run.
+                if meta.kana
+                    && !meta.particle
+                    && spans.last().is_some_and(|last| {
+                        last.label == self.table.display("人名") && last.end == meta.start
+                    })
+                {
+                    let mut run_end = meta.end;
+                    let mut right = index;
+                    while right + 1 < metas.len() {
+                        let next = &metas[right + 1];
+                        if next.start != run_end
+                            || !next.kana
+                            || next.particle
+                            || next.personal_suffix
+                        {
+                            break;
+                        }
+                        run_end = next.end;
+                        right += 1;
+                    }
+                    if kana::is_name_shaped(&text[meta.start..run_end]) {
+                        spans.last_mut().expect("checked above").end = run_end;
+                    }
+                }
                 continue;
             };
             let label = self.table.display(category).to_string();

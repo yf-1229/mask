@@ -2,7 +2,7 @@
 //! restore -> audit).
 
 use crate::detect::suspect::{self, Suspicion};
-use crate::detect::{detect, dictionary::UserDictionary, merge, ner::NativeNer};
+use crate::detect::{detect, dictionary::UserDictionary, merge, ner::NativeNer, view};
 use crate::judge::{Adjudicator, JudgeStats};
 use crate::replace::{mask_text, PseudonymMap, SessionFull, DEFAULT_SESSION_CAPACITY};
 use crate::restore::{audit_output, restore, RestoreResult};
@@ -78,7 +78,20 @@ impl Session {
         text: &str,
     ) -> Result<(String, DetectionResult, Vec<Suspicion>), SessionFull> {
         let mut result = detect(text, Some(&self.dictionary), self.ner.as_ref());
-        let suspicions = suspect::scan(text, &result);
+        let mut suspicions = suspect::scan(text, &result);
+        // The same scan on the normalized view: a key-shaped string broken by
+        // zero-width characters or a name split by a line break is invisible
+        // to the raw-text scan, which stops the run at the invisible char.
+        // Spans come back in original-text coordinates, so the report lines
+        // and the replacement slicing see one coordinate system.
+        suspicions.extend(view::suspect_scan(
+            text,
+            Some(&self.dictionary),
+            self.ner.as_ref(),
+        ));
+        suspicions.sort_by_key(|suspicion| (suspicion.start, suspicion.end));
+        // The raw and view scans can flag the same span; report it once.
+        suspicions.dedup_by_key(|suspicion| (suspicion.start, suspicion.end, suspicion.kind));
         if !suspicions.is_empty() {
             // The suspect layer checks each span only against *detected*
             // entities, never against the suspicions already found, so stacked

@@ -226,12 +226,39 @@ fn is_hiragana(c: char) -> bool {
     ('\u{3041}'..='\u{3096}').contains(&c) || c == 'ー'
 }
 
-/// Can `run` be spelled entirely with [`KEEP_KANA`] entries?
+/// The keep-list spellings that can carry a predicate on their own: copula,
+/// past, polite and volitional endings. A hiragana run built only from these
+/// (`だった`, `ます`) is the sentence's frame; a run that needs anything
+/// else from the keep list (`たろう` = た+ろ+う, where ろ is a sentence-final
+/// particle, not an ending) is name-shaped. The split is what lets a kana
+/// given name the tagger misparsed as a predicate be told apart from the
+/// auxiliaries that really are the predicate (`山田だった` keeps だった).
+pub const PREDICATE_KANA: &[&str] = &[
+    "た",
+    "だ",
+    "だっ",
+    "ます",
+    "ませ",
+    "まし",
+    "ましょ",
+    "ましょう",
+    "ない",
+    "ぬ",
+    "う",
+    "よう",
+    "だろう",
+    "でしょ",
+    "でしょう",
+    "なかっ",
+    "なけれ",
+];
+
+/// Can `run` be spelled entirely with `words`?
 ///
 /// Ambiguity does not matter for the decision: if **one** complete
-/// decomposition exists, the run may stay. The DP is over character
-/// boundaries, so a partial match never counts.
-pub fn is_kept(run: &str) -> bool {
+/// decomposition exists, it counts. The DP is over character boundaries, so
+/// a partial match never counts.
+fn decomposes_with(run: &str, words: &[&str]) -> bool {
     let chars: Vec<char> = run.chars().collect();
     let mut reachable = vec![false; chars.len() + 1];
     reachable[0] = true;
@@ -239,7 +266,7 @@ pub fn is_kept(run: &str) -> bool {
         if !reachable[start] {
             continue;
         }
-        for word in KEEP_KANA {
+        for word in words {
             let len = word.chars().count();
             let end = start + len;
             if end > chars.len() || reachable[end] {
@@ -251,6 +278,22 @@ pub fn is_kept(run: &str) -> bool {
         }
     }
     reachable[chars.len()]
+}
+
+/// Can `run` be spelled entirely with [`KEEP_KANA`] entries?
+pub fn is_kept(run: &str) -> bool {
+    decomposes_with(run, KEEP_KANA)
+}
+
+/// A keep-list run that is not made of predicate endings alone.
+///
+/// This is the shape a kana given name has when the tagger misparses it as
+/// the predicate and the kana gate therefore lets it through: `たろう`
+/// decomposes into keep words, but not into endings only, so it is
+/// name-shaped and a masked person span may absorb it. A pure ending run
+/// (`だった`) is the frame and stays outside the span.
+pub fn is_name_shaped(run: &str) -> bool {
+    is_kept(run) && !decomposes_with(run, PREDICATE_KANA)
 }
 
 /// Every maximal hiragana run that cannot be explained by the keep list.
@@ -334,6 +377,22 @@ mod tests {
             let (start, end, _) = &hits[0];
             assert_eq!(&text[*start..*end], name, "{name} must be masked whole");
         }
+    }
+
+    #[test]
+    fn name_shaped_runs_are_told_apart_from_predicate_endings() {
+        // A kana given name the tagger read as a predicate decomposes into
+        // keep words but not into endings only (ろ is a final particle).
+        assert!(is_name_shaped("たろう"));
+        assert!(is_name_shaped("はな"));
+        // The auxiliaries that really are the frame decompose into endings
+        // alone and stay outside a name's span.
+        assert!(!is_name_shaped("だった"));
+        assert!(!is_name_shaped("ます"));
+        assert!(!is_name_shaped("なかった"));
+        // A run the keep list cannot explain at all is not name-shaped here;
+        // the kana gate masks it whole instead.
+        assert!(!is_name_shaped("はなこ"));
     }
 
     #[test]
